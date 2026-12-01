@@ -335,6 +335,74 @@ static void run_all(const char* label)
 		die("chdir /");
 }
 
+// Unlike differential comparisons, these assertions require the documented
+// *at directory-descriptor contract even when both resolver paths are wrong.
+static void check_dirfd_contract(void)
+{
+	char file[1400], link[1400], expected[1400];
+	snprintf(file, sizeof(file), "%s/etc/hosts", P);
+	snprintf(link, sizeof(link), "%s/lib", P);
+	snprintf(expected, sizeof(expected), "%s/etc/hosts", P);
+	int directory = open(P, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	int regular = open(file, O_RDONLY | O_CLOEXEC);
+	int path_directory = open(P, O_PATH | O_DIRECTORY | O_CLOEXEC);
+	int path_regular = open(file, O_PATH | O_CLOEXEC);
+	int path_link = open(link, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+	int original_cwd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	int pipefds[2];
+	if (directory < 0 || regular < 0 || path_directory < 0 || path_regular < 0 ||
+		path_link < 0 || original_cwd < 0 || pipe(pipefds) != 0 || fchdir(directory) != 0)
+		die("prepare directory-descriptor cases");
+
+	int checks = 0, prior_failures = failures;
+	for (int fast = 0; fast < 2; ++fast)
+		for (unsigned follow = 0; follow < 2; ++follow)
+		{
+			int closed = dup(directory);
+			if (closed < 0 || close(closed) != 0)
+				die("prepare closed directory descriptor");
+			const struct {
+				const char* description;
+				const char* path;
+				int fd;
+				int result;
+			} cases[] = {
+				{ "negative descriptor", "etc/hosts", -1, -EBADF },
+				{ "closed descriptor", "etc/hosts", closed, -EBADF },
+				{ "regular-file descriptor", "hosts", regular, -ENOTDIR },
+				{ "regular-file descriptor with dot-dot", "..", regular, -ENOTDIR },
+				{ "O_PATH regular-file descriptor", "hosts", path_regular, -ENOTDIR },
+				{ "O_PATH symlink descriptor", "hosts", path_link, -ENOTDIR },
+				{ "pipe descriptor", "hosts", pipefds[0], -ENOTDIR },
+				{ "directory descriptor", "etc/hosts", directory, 0 },
+				{ "O_PATH directory descriptor", "etc/hosts", path_directory, 0 },
+				{ "current working directory", "etc/hosts", LINUX_AT_FDCWD, 0 },
+				{ "absolute path ignores negative descriptor", "/etc/hosts", -1, 0 },
+				{ "absolute path ignores closed descriptor", "/etc/hosts", closed, 0 },
+				{ "absolute path ignores regular-file descriptor", "/etc/hosts", regular, 0 },
+			};
+			for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+			{
+				struct vchroot_expand_args args;
+				bool used = false;
+				int result;
+				run_expand(&args, cases[i].path, follow, cases[i].fd, fast, &used, &result);
+				++checks;
+				if (result != cases[i].result || (result == 0 && strcmp(args.path, expected) != 0))
+				{
+					++failures;
+					printf("FAIL dirfd %s fast=%d follow=%u: got %d expected %d\n",
+						cases[i].description, fast, follow, result, cases[i].result);
+				}
+			}
+		}
+	if (fchdir(original_cwd) != 0 || close(original_cwd) != 0 || close(directory) != 0 ||
+		close(regular) != 0 || close(path_directory) != 0 || close(path_regular) != 0 ||
+		close(path_link) != 0 || close(pipefds[0]) != 0 || close(pipefds[1]) != 0)
+		die("close directory-descriptor cases");
+	printf("DIRFD_CONTRACT_RESULT checks=%d failures=%d\n", checks, failures - prior_failures);
+}
+
 // /proc/<pid>/<file> reaches the right file in both layouts of the prefix's /proc: the procfs mounted on it (the file
 // below the prefix) and, without a PID namespace of its own, a link to the host's /proc (the host's file)
 static void check_proc_files(bool proc_is_link, bool proc_is_mount)
@@ -483,6 +551,7 @@ int main(int argc, char** argv)
 	char label[64];
 	snprintf(label, sizeof(label), "[%s%s%s%s]", overlay ? "overlay" : "plain", procmount ? "+procfs" : "", procsym ? "+proc-link" : "", devmount ? "+dev" : "");
 	run_all(label);
+	check_dirfd_contract();
 	check_proc_files(procsym, procmount);
 	expect_engaged_minimum();
 
