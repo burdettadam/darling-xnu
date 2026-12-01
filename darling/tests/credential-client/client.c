@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <darlingserver/rpc.h>
@@ -21,6 +22,9 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/setegid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/settid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/issetugid.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getgroups.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/setgroups.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/initgroups.h>
 
 _Static_assert(dserver_callnum_credentials == 118U && dserver_callnum_credential_taint == 119U,
 	"the matching server must append the taint query without renumbering credentials");
@@ -31,6 +35,35 @@ static unsigned calls, legacy_calls, checks, failures;
 static int reply_status;
 static uint32_t taint_reply;
 static unsigned taint_calls;
+static uint32_t groups[DSERVER_GROUPS_MAX] = {20, 42, 57};
+static uint64_t group_count = 3, last_new_count, last_old_space;
+static const uint32_t* last_new_groups;
+static uint32_t* last_old_groups;
+static unsigned group_calls;
+static int group_reply_status;
+
+int dserver_rpc_groups(const uint32_t* incoming, uint64_t incoming_count,
+	uint32_t* outgoing, uint64_t outgoing_space, uint64_t* outgoing_count)
+{
+	++group_calls;
+	last_new_groups = incoming;
+	last_new_count = incoming_count;
+	last_old_groups = outgoing;
+	last_old_space = outgoing_space;
+	if (group_reply_status) return group_reply_status;
+	if (incoming) {
+		if (incoming_count > DSERVER_GROUPS_MAX || outgoing || outgoing_space) return -22;
+		if (incoming_count) memcpy(groups, incoming, incoming_count * sizeof(*groups));
+		group_count = incoming_count;
+	} else {
+		if (outgoing_count) *outgoing_count = group_count;
+		if (outgoing_space) {
+			if (outgoing_space < group_count) return -22;
+			if (group_count) memcpy(outgoing, groups, group_count * sizeof(*groups));
+		}
+	}
+	return 0;
+}
 
 static void check(int condition, const char* description)
 {
@@ -86,8 +119,83 @@ static void expect_child(pid_t child, int expected, const char* description)
 		WIFEXITED(status) && WEXITSTATUS(status) == expected, description);
 }
 
-int main(void)
+static void test_groups(void)
 {
+	int output[DSERVER_GROUPS_MAX];
+	check(sys_getgroups(0, (int*)(uintptr_t)1) == 3 && group_calls == 1 &&
+		last_new_groups == NULL && last_new_count == 0 && last_old_space == 0,
+		"zero-capacity query uses the server count without accessing its buffer");
+	check(sys_getgroups(DSERVER_GROUPS_MAX, output) == 3 && output[0] == 20 && output[2] == 57,
+		"getgroups returns the complete server list");
+	groups[0] = 88;
+	groups[1] = 89;
+	group_count = 2;
+	check(sys_getgroups(DSERVER_GROUPS_MAX, output) == 2 && output[0] == 88 && output[1] == 89,
+		"a subsequent getter observes changed server state without a client setter");
+	unsigned before = group_calls;
+	check(sys_getgroups(UINT32_MAX, output) == -22 && group_calls == before,
+		"negative public capacity returns EINVAL before transport");
+	check(sys_getgroups(1, NULL) == -14 && group_calls == before,
+		"a nonzero getter with a null buffer returns EFAULT");
+	check(sys_setgroups(DSERVER_GROUPS_MAX + 1, output) == -22 && group_calls == before,
+		"oversized group list returns EINVAL before transport");
+	check(sys_setgroups(1, NULL) == -14 && group_calls == before,
+		"a nonzero setter with a null buffer returns EFAULT");
+	output[0] = 1234;
+	check(sys_getgroups(1, output) == -22 && last_old_space == 1 && output[0] == 1234,
+		"small capacity is sent for server validation instead of fetching into a hidden cache");
+	check(sys_setgroups(0, NULL) == 0 && last_new_groups != NULL && last_new_count == 0 &&
+		last_old_groups == NULL && last_old_space == 0 && group_count == 0,
+		"setgroups zero uses a non-null private marker and clears server state");
+	check(sys_getgroups(0, NULL) == 0, "empty group state is a valid result");
+	int incoming[] = {70, 80};
+	check(sys_setgroups(2, incoming) == 0 && last_new_groups == (uint32_t*)incoming &&
+		last_new_count == 2 && group_count == 2, "ordinary setgroups sends the caller's exact list");
+	check(sys_getgroups(2, output) == 2 && output[0] == 70 && output[1] == 80,
+		"readback comes from the resulting server state");
+	check(setenv("__FAKE_SETGID_ROOT", "1", 1) == 0, "spoof-variable fixture is installed");
+	before = group_calls;
+	check(sys_getgroups(2, output) == 2 && output[0] == 70 && group_calls == before + 1,
+		"the former environment override cannot fabricate group zero");
+	unsetenv("__FAKE_SETGID_ROOT");
+	group_reply_status = -1;
+	check(sys_setgroups(0, NULL) == -1 && group_count == 2,
+		"a denied clear returns EPERM without aborting or fabricating local state");
+	check(sys_initgroups(2, incoming, 501) == -1 && last_new_count == 2,
+		"initgroups uses the same server-validated setter and propagates denial");
+	group_reply_status = -11;
+	check(sys_getgroups(0, NULL) == -35 && sys_setgroups(2, incoming) == -35,
+		"getgroups and setgroups both convert Linux EAGAIN to Darwin EAGAIN");
+	group_reply_status = -14;
+	check(sys_getgroups(2, (int*)(uintptr_t)1) == -14 && last_old_groups == (uint32_t*)(uintptr_t)1,
+		"invalid non-null output address is passed to the server and returns EFAULT");
+	check(sys_setgroups(2, (int*)(uintptr_t)1) == -14 && last_new_groups == (uint32_t*)(uintptr_t)1,
+		"invalid non-null input address returns EFAULT without a local dereference");
+	group_reply_status = 0;
+	groups[0] = UINT32_MAX;
+	group_count = 1;
+	check(sys_getgroups(2, output) == 1 && (uint32_t)output[0] == UINT32_MAX,
+		"RPC group ID bit patterns are not interpreted as a cache terminator");
+	fflush(NULL);
+	pid_t child = fork();
+	if (child == 0) {
+		alarm(5);
+		groups[0] = 321;
+		groups[1] = 654;
+		group_count = 2;
+		_exit(sys_getgroups(2, output) == 2 && output[0] == 321 && output[1] == 654 ? 0 : 1);
+	}
+	expect_child(child, 0, "a fork child queries fresh group state without an inherited client cache lock");
+}
+
+int main(int argc, char** argv)
+{
+	if (argc == 2 && strcmp(argv[1], "groups") == 0) {
+		test_groups();
+		printf("GROUPS_CLIENT_RESULT checks=%u failures=%u\n", checks, failures);
+		return failures ? 1 : 0;
+	}
+	if (argc > 2 || (argc == 2 && strcmp(argv[1], "credentials") != 0)) return 2;
 	check(sys_getuid() == 501, "getuid selects the real UID");
 	check(sys_geteuid() == 0, "geteuid selects the effective UID");
 	check(sys_getgid() == 20, "getgid selects the real GID");

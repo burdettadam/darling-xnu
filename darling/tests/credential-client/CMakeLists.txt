@@ -12,5 +12,7 @@ endif()
 if(BUILD_TESTING)
     add_test(NAME xnu_credential_client
         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-host.sh" "${DSERVER_SOURCE_DIR}" "${HOST_CC}")
-    set_tests_properties(xnu_credential_client PROPERTIES TIMEOUT 60)
+    add_test(NAME xnu_supplementary_groups_client
+        COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-host.sh" "${DSERVER_SOURCE_DIR}" "${HOST_CC}" groups)
+    set_tests_properties(xnu_credential_client xnu_supplementary_groups_client PROPERTIES TIMEOUT 60)
 endif()
