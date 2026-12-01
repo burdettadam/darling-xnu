@@ -7,8 +7,9 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getuid.h>
 
 #include <darlingserver/rpc.h>
+#include <darlingserver/rpc-supplement.h>
 
 long sys_setuid(int uid)
 {
-	return __setuidgid(uid, -1);
+	return __set_credential(dserver_credential_setuid, (uint32_t)uid);
 }

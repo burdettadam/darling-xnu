@@ -1,86 +1,63 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getuid.h>
 
 #include <stddef.h>
-#include <libsimple/lock.h>
 
-#include <darling/emulation/common/base.h>
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/conversion/errno.h>
 
 #include <darlingserver/rpc.h>
+#include <darlingserver/rpc-supplement.h>
 
-// the UID and GID related calls are called frequently, so making a server call for them each time is expensive.
-// instead, since the server never changes our UID and GID on its own (we're always the ones that tell it to change it),
-// we can just cache the UID and GID and only inform the server when we want to change them.
+static void get_uidgid(int32_t* uid, int32_t* gid, int effective)
+{
+	uint32_t real_uid, effective_uid, real_gid, effective_gid;
 
-static libsimple_rwlock_t uidgid_rwlock = LIBSIMPLE_RWLOCK_INITIALIZER;
-static int32_t stored_uid = -1;
-static int32_t stored_gid = -1;
-
-void __getuidgid(int32_t* uid, int32_t* gid) {
-	int32_t tmp_uid = -1;
-	int32_t tmp_gid = -1;
-
-	libsimple_rwlock_lock_read(&uidgid_rwlock);
-	tmp_uid = stored_uid;
-	tmp_gid = stored_gid;
-	libsimple_rwlock_unlock_read(&uidgid_rwlock);
-
-	// if they're uninitialized, initialize them
-	if (tmp_uid == -1 && tmp_gid == -1) {
-		libsimple_rwlock_lock_write(&uidgid_rwlock);
-		// check again if they're still uninitialized
-		if (stored_uid == -1 && stored_gid == -1) {
-			// fetch them from the server
-
-			// NOTE: there's no possibility of deadlock here. the server needs the task lock to read/write
-			//       the UID and GID, but the task lock is only held while in a server call (i.e. it doesn't
-			//       remain locked after returning from a syscall). since the server doesn't even know about
-			//       the `uidgid_rwlock` here, there's no chance of someone holding the task lock in the
-			//       server while wanting the `uidgid_lock`.
-			if (dserver_rpc_uidgid(-1, -1, &stored_uid, &stored_gid) < 0) {
-				__simple_abort();
-			}
-		}
-		tmp_uid = stored_uid;
-		tmp_gid = stored_gid;
-		libsimple_rwlock_unlock_write(&uidgid_rwlock);
+	// The server owns process credentials. Read one snapshot rather than keeping
+	// a client cache that can become stale or inherit a held lock across fork.
+	if (dserver_rpc_credentials(dserver_credential_get, 0, 0,
+		&real_uid, &effective_uid, NULL, &real_gid, &effective_gid, NULL) < 0) {
+		// These getters have no documented error return. Preserve the existing
+		// fatal transport-error behavior instead of inventing a guest identity.
+		__simple_abort();
 	}
-
 	if (uid) {
-		*uid = tmp_uid;
+		*uid = (int32_t)(effective ? effective_uid : real_uid);
 	}
 	if (gid) {
-		*gid = tmp_gid;
+		*gid = (int32_t)(effective ? effective_gid : real_gid);
 	}
-};
+}
 
-long __setuidgid(int32_t uid, int32_t gid) {
-	int ret = 0;
+void __getuidgid(int32_t* uid, int32_t* gid)
+{
+	get_uidgid(uid, gid, 1);
+}
 
-	libsimple_rwlock_lock_write(&uidgid_rwlock);
-	// see note about impossibility of deadlocks in __getuidgid
-	ret = dserver_rpc_uidgid(uid, gid, NULL, NULL);
-	if (ret == 0) {
-		// only -1 means "unchanged"; other negative values are real ids (e.g. -2 is `nobody`)
-		if (uid != -1) {
-			stored_uid = uid;
-		}
-		if (gid != -1) {
-			stored_gid = gid;
-		}
-	} else {
-		ret = errno_linux_to_bsd(ret);
-	}
-	libsimple_rwlock_unlock_write(&uidgid_rwlock);
+void __getrealuidgid(int32_t* uid, int32_t* gid)
+{
+	get_uidgid(uid, gid, 0);
+}
 
-	return ret;
-};
+long __set_credential(uint32_t operation, uint32_t id)
+{
+	int result = dserver_rpc_credentials(operation, id, 0,
+		NULL, NULL, NULL, NULL, NULL, NULL);
+	return result < 0 ? errno_linux_to_bsd(result) : result;
+}
+
+long __setuidgid(int32_t uid, int32_t gid)
+{
+	// The legacy thread-identity entry point still uses the old collapsed-ID
+	// protocol. Its policy must be resolved before strict credential activation;
+	// do not use it as a fallback when a typed operation fails.
+	int result = dserver_rpc_uidgid(uid, gid, NULL, NULL);
+	return result < 0 ? errno_linux_to_bsd(result) : result;
+}
 
 long sys_getuid(void)
 {
 	int32_t uid;
-	__getuidgid(&uid, NULL);
+	__getrealuidgid(&uid, NULL);
 	// uid_t/gid_t are unsigned: return the value zero-extended, so that
 	// ids such as -2 (nobody) are not taken for -errno.
 	return (uint32_t) uid;

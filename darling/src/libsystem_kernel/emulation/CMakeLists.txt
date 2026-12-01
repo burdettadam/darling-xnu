@@ -439,5 +439,12 @@ set_target_properties(emulation_dyld PROPERTIES COMPILE_FLAGS "-ffunction-sectio
 add_dependencies(emulation rtsig_h generate_dserver_rpc_wrappers)
 add_dependencies(emulation_dyld rtsig_h generate_dserver_rpc_wrappers)
 
+# Compile the actual syscall adapters with a generated matching RPC interface
+# and a host transport fixture, including during guest cross builds.
+add_test(NAME xnu_credential_client
+	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/credential-client/run-host.sh"
+		"${CMAKE_SOURCE_DIR}/src/external/darlingserver" "${HOST_CC}")
+set_tests_properties(xnu_credential_client PROPERTIES TIMEOUT 60)
+
 make_fat(emulation)
 make_fat(emulation_dyld)
