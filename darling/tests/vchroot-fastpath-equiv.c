@@ -497,8 +497,20 @@ int main(int argc, char** argv)
 	if ((overlay || procmount || devmount) && mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL))
 		die("make / private (run under unshare -Urm)");
 
-	if (!realpath(dir, T))
+	/* A caller-provided realpath buffer must hold PATH_MAX bytes. Let the
+	 * library allocate it, then enforce this fixture's smaller path limit. */
+	char* resolved_dir = realpath(dir, NULL);
+	if (!resolved_dir)
 		die(dir);
+	size_t resolved_length = strlen(resolved_dir);
+	if (resolved_length >= sizeof(T))
+	{
+		free(resolved_dir);
+		errno = ENAMETOOLONG;
+		die("scratch directory path exceeds fixture capacity");
+	}
+	memcpy(T, resolved_dir, resolved_length + 1);
+	free(resolved_dir);
 	if (!access(P_PROBE(T), F_OK))
 		die("scratch directory is not empty");
 	snprintf(P, sizeof(P), "%s/prefix", T);
