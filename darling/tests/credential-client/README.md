@@ -13,17 +13,19 @@ credential changes.
 
 ## Dependencies and activation
 
-Build with the matching darlingserver `feature/credential-taint-query` branch,
-including its typed operations and serialization with task replacement. Both
+Build with matching darlingserver supplementary-group work, including the typed
+credential operations, taint query, serialization with task replacement and
+complete process-memory transfer checks. Both
 credential RPCs are appended to the existing protocol; this client requires the
 matching generated header and server. It deliberately has no permissive
 fallback when an operation or taint query fails.
 
 This is one component of the fork-only sudo replacement series. It is not a
-complete privilege implementation and is not selected by the integration branch
-yet. Coordinated activation still requires coherent Mach token readers,
-fork-time credential capture, supplementary groups, exec/set-ID and sticky taint
-handling, and the guest filesystem authority described by that series.
+complete privilege implementation. The supplementary-group changes still need
+matched guest testing before selection in the integration branch. Replacement
+qualification still requires fork-time credential capture, exec/set-ID and
+sticky-taint handling, and the guest filesystem authority described by that
+series.
 The companion server change rejects legacy `uidgid` mutations; this client
 also rejects unsupported thread identity locally as described below. The
 `issetugid` adapter now reads stored taint, while its trusted exec/set-ID policy
@@ -35,6 +37,38 @@ their public interfaces do not have an error return. Setter errors continue
 through the actual Linux-to-Darwin errno conversion. Unsigned 32-bit IDs retain
 their bit patterns; single-ID `-1` reaches server validation and is not an
 unchanged-ID request.
+
+## Supplementary groups
+
+`getgroups` and `setgroups` now use the existing `groups` RPC for every call.
+The client no longer owns a group cache, its inherited read/write lock, an
+in-band terminator, or the `__FAKE_SETGID_ROOT` environment override. Group ID
+bits are transported without using an ID value to indicate missing entries.
+`initgroups` continues to delegate through the same `setgroups` adapter; its
+existing handling of the separate `gmuid` argument is unchanged.
+
+The public [getgroups][getgroups] contract distinguishes capacity from the
+returned group count: zero queries only the count, a positive capacity must fit
+the full list, and an invalid output address reports `EFAULT`. Negative public
+capacities are rejected locally. A capacity larger than `NGROUPS_MAX` remains
+valid; it does not increase the number of groups or the bytes copied.
+The [setgroups][setgroups] contract bounds the list to `NGROUPS_MAX` and reserves
+changes for the superuser. The client checks argument shape, then the matching
+server checks the current effective UID and commits under its Process/task
+credential locks. The client's `NGROUPS_MAX` is asserted against the shared RPC
+maximum using this checkout's public `bsd/sys/syslimits.h`.
+
+A non-null input pointer selects SET in the unchanged private wire layout.
+For `setgroups(0, ...)` the adapter sends a private non-null marker with count
+zero. No marker bytes are read; an empty replacement still reaches the server's
+authorization check. Null input with count zero remains GET. Count/output
+copying and short-buffer checks belong to the server, so an invalid non-null
+caller pointer is never dereferenced by these adapters. Both APIs propagate
+ordinary RPC errors through the existing Linux-to-Darwin errno converter.
+
+There is no supplementary-group taint rule here. These public group manuals do
+not establish one. The change also does not activate fork reservations, create
+trusted set-ID transitions or add filesystem group-access enforcement.
 
 ## Stored taint
 
@@ -94,8 +128,9 @@ cmake -S darling/tests/credential-client -B build-credential-client \
 (cd build-credential-client && ctest --output-on-failure)
 ```
 
-The full Darling build also registers `xnu_credential_client`. The test compiles
-the ten actual syscall adapters and the actual errno conversion. It generates
+The full Darling build registers `xnu_credential_client` and
+`xnu_supplementary_groups_client`. The test compiles the thirteen actual syscall
+adapters and the actual errno conversion. It generates
 the RPC declarations from the supplied server, and replaces the RPC functions
 with a transport fixture. It reuses this checkout's public Darwin errno header
 for the conversion object; the Linux host's numeric error values are not
@@ -113,6 +148,17 @@ The fixture does not validate Darling's fork handshake, microthreads, wire
 transport, set-ID execution or filesystem access decisions. Those require the
 matched full runtime and guest contract suite.
 
+The separate `groups` mode has 25 assertions. It covers fresh state, count-only
+queries, exact-maximum lists, large/negative/short capacities, empty SET versus
+GET, null and non-null invalid addresses, `initgroups` error propagation, the
+former environment override, unsigned IDs and a host fork with a fresh mocked
+reply. These are adapter checks with a mocked transport; they do not establish
+that the server's authorization, memory copying or guest inheritance works.
+
+Both modes passed with ASan/UBSan and through standalone CTest discovery using
+CMake/CTest 3.13 on December 1, 2026. LeakSanitizer was disabled in this executor.
+No matched guest-group runtime result is claimed by those host checks.
+
 For compiler sanitizers, run `CREDENTIAL_CLIENT_SANITIZE=1 sh run-host.sh
 /absolute/path/to/matching/darlingserver`. In an executor where LeakSanitizer
 cannot run under ptrace, `ASAN_OPTIONS=detect_leaks=0` leaves AddressSanitizer and
@@ -128,6 +174,8 @@ The thread-identity boundary comes from the public manual in
 `bsd/man/man2/pthread_setugid_np.2`, also published in Apple's source distribution.
 The taint query follows the [public issetugid contract][issetugid], with the
 conservative exec limitation stated above.
+Supplementary-group behavior follows the public [getgroups][getgroups] and
+[setgroups][setgroups] manuals and this checkout's public group-limit header.
 The implementation reuses Darling's generated RPC interface and errno converter.
 The test is independently written; numeric fixture IDs are local inputs, not
 copied external fixtures. No restricted Apple source, disassembly or undocumented
@@ -135,3 +183,5 @@ paired-ID rule informed this change.
 
 [thread-identity]: https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/pthread_setugid_np.2
 [issetugid]: https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/issetugid.2.html
+[getgroups]: https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/getgroups.2.html
+[setgroups]: https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/setgroups.2.html

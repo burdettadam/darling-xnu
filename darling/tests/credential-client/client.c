@@ -5,6 +5,7 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -139,6 +140,8 @@ static void test_groups(void)
 		"a nonzero getter with a null buffer returns EFAULT");
 	check(sys_setgroups(DSERVER_GROUPS_MAX + 1, output) == -22 && group_calls == before,
 		"oversized group list returns EINVAL before transport");
+	check(sys_setgroups(UINT32_MAX, output) == -22 && group_calls == before,
+		"negative public group count returns EINVAL before transport");
 	check(sys_setgroups(1, NULL) == -14 && group_calls == before,
 		"a nonzero setter with a null buffer returns EFAULT");
 	output[0] = 1234;
@@ -148,6 +151,16 @@ static void test_groups(void)
 		last_old_groups == NULL && last_old_space == 0 && group_count == 0,
 		"setgroups zero uses a non-null private marker and clears server state");
 	check(sys_getgroups(0, NULL) == 0, "empty group state is a valid result");
+	check(sys_setgroups(0, (int*)(uintptr_t)1) == 0 && last_new_count == 0 &&
+		last_new_groups != (uint32_t*)(uintptr_t)1,
+		"an empty setter does not expose or dereference the caller's unused address");
+	for (unsigned i = 0; i < DSERVER_GROUPS_MAX; ++i) output[i] = 1000 + i;
+	check(sys_setgroups(DSERVER_GROUPS_MAX, output) == 0 && group_count == DSERVER_GROUPS_MAX,
+		"the documented maximum group count reaches the server unchanged");
+	memset(output, 0, sizeof(output));
+	check(sys_getgroups(INT_MAX, output) == DSERVER_GROUPS_MAX && last_old_space == INT_MAX &&
+		output[0] == 1000 && output[DSERVER_GROUPS_MAX - 1] == 1000 + DSERVER_GROUPS_MAX - 1,
+		"a large valid capacity is not a larger group count or a reason to truncate the list");
 	int incoming[] = {70, 80};
 	check(sys_setgroups(2, incoming) == 0 && last_new_groups == (uint32_t*)incoming &&
 		last_new_count == 2 && group_count == 2, "ordinary setgroups sends the caller's exact list");

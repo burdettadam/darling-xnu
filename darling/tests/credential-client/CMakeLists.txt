@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.13)
 project(darling_credential_client NONE)
 include(CTest)
-set(DSERVER_SOURCE_DIR "" CACHE PATH "Matching darlingserver source with credentials and taint RPCs")
+set(DSERVER_SOURCE_DIR "" CACHE PATH "Matching darlingserver source with credentials, taint and validated groups RPCs")
 find_program(HOST_CC NAMES cc clang gcc)
 if(NOT EXISTS "${DSERVER_SOURCE_DIR}/scripts/generate-rpc-wrappers.py")
     message(FATAL_ERROR "DSERVER_SOURCE_DIR must name the matching darlingserver checkout")
