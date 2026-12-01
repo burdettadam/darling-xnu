@@ -83,3 +83,35 @@ filesystem authority work.
 
 [openat]: ../../bsd/man/man2/open.2
 [linux-open]: https://man7.org/linux/man-pages/man2/open.2.html
+
+## Fortified fixture setup
+
+Fork [integration run 46746692399][fortify-run] failed this host fixture with a
+glibc buffer-overflow abort before any resolver assertion ran. The setup passed
+its 512-byte fixture-root buffer directly to `realpath`. The public
+[POSIX.1-2017 realpath contract][realpath] requires a caller-supplied destination
+to accommodate `PATH_MAX`; alternatively, a NULL destination requests allocated
+storage. A short input pathname does not make the undersized destination valid.
+
+Setup now uses allocated resolution, checks the result against the existing
+fixture-root capacity, copies only a fitting result, and frees the allocation.
+An oversized root remains an explicit setup failure with `ENAMETOOLONG`; it is
+not truncated or treated as a passed test. No production resolver code,
+comparison case, assertion, or symlink-depth allowance changes.
+
+The unchanged parent `bc58cffb9997de77076583f8a00b94192ca0ac16` reproduced the
+same abort locally with `-O2 -D_FORTIFY_SOURCE=3`, exiting 134. With this repair,
+fortification level 3 plus ASan/UBSan completed all 52 directory-descriptor
+assertions and 1,105 comparisons, exiting 0. The three existing symlink-depth
+differences remained reported. The original full-build CTest registration and
+runner also passed under CMake/CTest 3.13.2 with fortification enabled through a
+native compiler wrapper. The oversized-root rejection control exited 2 with its
+setup diagnostic, without a fortify or sanitizer abort.
+
+These are host fixture results, not guest runtime or replacement qualification.
+Fortification was retained throughout the corrected runs; LeakSanitizer alone
+was disabled in this executor. The repair follows the public allocation contract
+and existing fixture code; no external implementation was copied.
+
+[fortify-run]: https://github.com/burdettadam/darling/actions/runs/46746692399/job/142998290428
+[realpath]: https://man7.org/linux/man-pages/man3/realpath.3p.html
