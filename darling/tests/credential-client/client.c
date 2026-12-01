@@ -19,6 +19,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/seteuid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/setgid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/setegid.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/settid.h>
 
 static uint32_t ids[6] = {501, 0, 0, 20, 0, 0};
 static uint32_t last_operation, last_first, last_second;
@@ -147,9 +148,16 @@ int main(void)
 	}
 	expect_child(child, 86, "a getter transport failure takes the existing fatal path");
 	check(legacy_calls == 0, "public getters and single-ID setters never use the collapsed-ID RPC");
-	reply_status = -11;
-	check(__setuidgid(1, 2) == -35 && legacy_calls == 1,
-		"the separately documented legacy helper preserves error conversion");
+	const int thread_ids[][2] = {{1, 2}, {0, 0}, {-1, -1}, {-1, 20}, {501, -1}, {-2, -2}};
+	before = calls;
+	reply_status = 0;
+	for (unsigned i = 0; i < sizeof(thread_ids) / sizeof(thread_ids[0]); ++i) {
+		/* The real UNIX03 converter maps Linux EOPNOTSUPP to Darwin 102. */
+		check(sys_settid(thread_ids[i][0], thread_ids[i][1]) == -102,
+			"thread identity is explicitly unsupported, including query-shaped operands");
+	}
+	check(calls == before && legacy_calls == 0,
+		"unsupported thread identity performs neither a typed process update nor a legacy RPC");
 	printf("CREDENTIAL_CLIENT_RESULT checks=%u failures=%u\n", checks, failures);
 	return failures ? 1 : 0;
 }

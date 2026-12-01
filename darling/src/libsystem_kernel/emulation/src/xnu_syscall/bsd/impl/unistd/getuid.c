@@ -45,15 +45,6 @@ long __set_credential(uint32_t operation, uint32_t id)
 	return result < 0 ? errno_linux_to_bsd(result) : result;
 }
 
-long __setuidgid(int32_t uid, int32_t gid)
-{
-	// The legacy thread-identity entry point still uses the old collapsed-ID
-	// protocol. Its policy must be resolved before strict credential activation;
-	// do not use it as a fallback when a typed operation fails.
-	int result = dserver_rpc_uidgid(uid, gid, NULL, NULL);
-	return result < 0 ? errno_linux_to_bsd(result) : result;
-}
-
 long sys_getuid(void)
 {
 	int32_t uid;
