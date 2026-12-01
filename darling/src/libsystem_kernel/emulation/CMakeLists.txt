@@ -439,6 +439,11 @@ set_target_properties(emulation_dyld PROPERTIES COMPILE_FLAGS "-ffunction-sectio
 add_dependencies(emulation rtsig_h generate_dserver_rpc_wrappers)
 add_dependencies(emulation_dyld rtsig_h generate_dserver_rpc_wrappers)
 
+# Exercise the actual path resolver, including relative directory descriptors.
+add_test(NAME xnu_vchroot_paths
+	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/vchroot/run-host.sh" "${HOST_CC}")
+set_tests_properties(xnu_vchroot_paths PROPERTIES TIMEOUT 60)
+
 # Compile the actual syscall adapters with a generated matching RPC interface
 # and a host transport fixture, including during guest cross builds.
 add_test(NAME xnu_credential_client

@@ -24,9 +24,11 @@
 #	define LINUX_ENOENT ENOENT
 #	define LINUX_ELOOP ELOOP
 #	define LINUX_ENAMETOOLONG ENAMETOOLONG
+#	define LINUX_ENOTDIR ENOTDIR
 
 #	define LINUX_S_IFMT S_IFMT
 #	define LINUX_S_IFLNK S_IFLNK
+#	define LINUX_S_IFDIR S_IFDIR
 
 #	define LINUX_O_RDONLY O_RDONLY
 
@@ -79,6 +81,7 @@ extern int memcmp(const void* dest, const void* src, __SIZE_TYPE__ n);
 
 #define LINUX_S_IFMT 00170000
 #define LINUX_S_IFLNK 0120000
+#define LINUX_S_IFDIR 0040000
 
 #endif
 
@@ -714,7 +717,18 @@ static int vchroot_expand_ex(struct vchroot_expand_args* args, bool allow_fast, 
 		char buf[50];
 
 		if (args->dfd != -100)
+		{
+			// A relative *at path requires an open directory. Reading its
+			// /proc name alone turns a closed descriptor into ENOENT and
+			// permits non-directories (including a file followed by "..").
+			stat_t directory;
+			int rv = LINUX_SYSCALL(VCH_NR_FSTAT, args->dfd, &directory);
+			if (rv < 0)
+				return rv;
+			if ((directory.st_mode & LINUX_S_IFMT) != LINUX_S_IFDIR)
+				return -LINUX_ENOTDIR;
 			__simple_sprintf(buf, "/proc/self/fd/%d", args->dfd);
+		}
 		else
 			strcpy(buf, "/proc/self/cwd");
 

@@ -40,3 +40,46 @@ does (`MAXSYMLINKS` is 32, a chain of 31 resolves; observed on macOS 26.7.3), th
 to 40 resolves through the fast path. The test lists such cases as notes.
 
 Expected output: `PASS vchroot fast path equivalence [<layout>]` for each layout.
+
+## Directory descriptor contract
+
+The suite also makes 52 assertions with explicit expected results, independently
+of the fast/walk comparison. Both paths must report `EBADF` for a negative or
+closed relative directory descriptor and `ENOTDIR` for regular files, pipes and
+an `O_PATH` descriptor to a symbolic link. A regular file followed by `..` is
+still not a directory. Valid directory descriptors, including `O_PATH`, and the
+current-working-directory sentinel keep working. Absolute paths ignore the
+directory descriptor, even when it is invalid or refers to a regular file.
+
+These cases follow the public [Darwin open/openat manual][openat] shipped in this
+checkout. The Linux [open manual][linux-open] describes the host `O_PATH`
+descriptors used by the resolver and fixture. The test exercises the actual
+resolver using real host descriptors. No syscall result is mocked.
+The existing plain-directory matrix and these assertions are registered as
+`xnu_vchroot_paths` in the full Darling build. Standalone discovery is available:
+
+```sh
+cmake -S darling/tests/vchroot -B build-vchroot-paths
+(cd build-vchroot-paths && ctest --output-on-failure)
+```
+
+Set `VCHROOT_TEST_SANITIZE=1` for ASan/UBSan. A constrained executor can use
+`ASAN_OPTIONS=detect_leaks=0`; that does not qualify leak behavior. The CTest
+runner uses a plain private fixture directory and performs no mounts.
+
+Before directory-descriptor validation, 28 of the 52 assertions failed: closed
+descriptors became `ENOENT`, while non-directory descriptors were accepted by
+the textual resolver. After the change, all 52 passed, alongside the existing
+1,105 plain-directory comparisons, with ASan/UBSan on December 1, 2026. The
+three preexisting symlink-depth differences remain reported. These are host
+resolver tests, not guest filesystem or sudo replacement qualification.
+
+The added `fstat` checks validate the current input descriptor before its procfs
+name is read. They do not pin the descriptor across concurrent close/reuse, the
+resolved pathname, or a managed filesystem domain. No atomic authorization or
+ownership guarantee follows from them. Ownership-changing syscall stubs and
+their failing guest assertions are unchanged; they still require the separate
+filesystem authority work.
+
+[openat]: ../../bsd/man/man2/open.2
+[linux-open]: https://man7.org/linux/man-pages/man2/open.2.html

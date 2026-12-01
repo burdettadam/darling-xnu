@@ -1,0 +1,12 @@
+cmake_minimum_required(VERSION 3.13)
+project(darling_vchroot_paths NONE)
+include(CTest)
+find_program(HOST_CC NAMES cc clang gcc)
+if(NOT HOST_CC)
+    message(FATAL_ERROR "A native C compiler is required")
+endif()
+if(BUILD_TESTING)
+    add_test(NAME xnu_vchroot_paths
+        COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-host.sh" "${HOST_CC}")
+    set_tests_properties(xnu_vchroot_paths PROPERTIES TIMEOUT 60)
+endif()
