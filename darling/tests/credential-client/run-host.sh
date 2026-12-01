@@ -24,7 +24,7 @@ fi
 "$compiler" "$@" -isystem "$work/darwin-errno" -D__DARWIN_UNIX03=1 \
     -Wno-override-init -Wno-sign-compare \
     -c "$emulation/src/conversion/errno.c" -o "$work/errno.o"
-for source in getuid geteuid getgid getegid setuid seteuid setgid setegid settid; do
+for source in getuid geteuid getgid getegid setuid seteuid setgid setegid settid issetugid; do
     set -- "$@" "$emulation/src/xnu_syscall/bsd/impl/unistd/$source.c"
 done
 "$compiler" "$@" "$work/errno.o" "$here/client.c" -o "$work/test"

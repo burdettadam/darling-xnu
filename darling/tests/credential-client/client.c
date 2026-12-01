@@ -20,11 +20,17 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/setgid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/setegid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/settid.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/issetugid.h>
+
+_Static_assert(dserver_callnum_credentials == 118U && dserver_callnum_credential_taint == 119U,
+	"the matching server must append the taint query without renumbering credentials");
 
 static uint32_t ids[6] = {501, 0, 0, 20, 0, 0};
 static uint32_t last_operation, last_first, last_second;
 static unsigned calls, legacy_calls, checks, failures;
 static int reply_status;
+static uint32_t taint_reply;
+static unsigned taint_calls;
 
 static void check(int condition, const char* description)
 {
@@ -57,6 +63,14 @@ int dserver_rpc_uidgid(int new_uid, int new_gid, int* old_uid, int* old_gid)
 	if (old_uid) *old_uid = (int)ids[1];
 	if (old_gid) *old_gid = (int)ids[4];
 	return reply_status;
+}
+
+int dserver_rpc_credential_taint(uint32_t* tainted)
+{
+	++taint_calls;
+	if (reply_status != 0) return reply_status;
+	if (tainted) *tainted = taint_reply;
+	return 0;
 }
 
 /* Observe the client's fatal path in a child without a core dump. */
@@ -158,6 +172,43 @@ int main(void)
 	}
 	check(calls == before && legacy_calls == 0,
 		"unsupported thread identity performs neither a typed process update nor a legacy RPC");
+
+	ids[0] = ids[1] = ids[2] = 501;
+	ids[3] = ids[4] = ids[5] = 20;
+	taint_reply = 0;
+	before = calls;
+	check(sys_issetugid() == 0, "issetugid returns a known clean server snapshot");
+	taint_reply = 1;
+	check(sys_issetugid() == 1, "equal IDs do not hide the server's stored sticky taint");
+	check(taint_calls == 2 && calls == before && legacy_calls == 0,
+		"each issetugid reads one taint reply without comparing or caching IDs");
+	fflush(NULL);
+	child = fork();
+	if (child == 0) {
+		/* A different server-selected task is a transport fixture, not an exec-reset policy. */
+		taint_reply = 0;
+		_exit(sys_issetugid() == 0 && taint_calls == 3 ? 0 : 1);
+	}
+	expect_child(child, 0, "a forked client reads its own reply rather than an inherited taint cache");
+	check(sys_issetugid() == 1 && taint_calls == 3,
+		"the parent continues to read its own server-selected taint");
+	const struct { int code; uint32_t value; } failed_taint[] = {
+		{-32, 0}, /* Broken transport. */
+		{-38, 0}, /* Query unavailable on the peer. */
+		{-3, 0},  /* The selected server process no longer exists. */
+		{0, 2}, {0, UINT32_MAX}, /* A successful reply must still be a valid 0/1. */
+	};
+	for (unsigned i = 0; i < sizeof(failed_taint) / sizeof(failed_taint[0]); ++i) {
+		fflush(NULL);
+		child = fork();
+		if (child == 0) {
+			reply_status = failed_taint[i].code;
+			taint_reply = failed_taint[i].value;
+			(void)sys_issetugid();
+			_exit(1);
+		}
+		expect_child(child, 86, "an unavailable or malformed taint query uses the fatal getter path");
+	}
 	printf("CREDENTIAL_CLIENT_RESULT checks=%u failures=%u\n", checks, failures);
 	return failures ? 1 : 0;
 }
