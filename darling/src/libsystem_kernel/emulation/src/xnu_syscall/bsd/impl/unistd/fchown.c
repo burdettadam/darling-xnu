@@ -1,24 +1,14 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/fchown.h>
 
-#include <darling/emulation/common/base.h>
-#include <darling/emulation/conversion/errno.h>
-#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <sys/stat.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/stat/fstat.h>
 
 long sys_fchown(int fd, int uid, int gid)
 {
-#if 0
-	int ret;
-
-#ifdef __NR_fchown32
-	ret = LINUX_SYSCALL3(__NR_fchown32, fd, uid, gid);
-#else
-	ret = LINUX_SYSCALL3(__NR_fchown, fd, uid, gid);
-#endif
-	if (ret < 0)
-		ret = errno_linux_to_bsd(ret);
-
-	return ret;
-#else
-	return 0;
-#endif
+	(void)uid;
+	(void)gid;
+	/* Ownership changes remain unimplemented. Even unchanged-ID requests
+	 * require a valid object; never apply the request to native ownership. */
+	darling_stat64_t ignored;
+	return sys_fstat64(fd, &ignored);
 }

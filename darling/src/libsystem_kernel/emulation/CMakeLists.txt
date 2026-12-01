@@ -444,6 +444,15 @@ add_test(NAME xnu_vchroot_paths
 	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/vchroot/run-host.sh" "${HOST_CC}")
 set_tests_properties(xnu_vchroot_paths PROPERTIES TIMEOUT 60)
 
+# Validate ownership-call inputs through the actual resolver and native stat.
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "x86_64")
+	add_test(NAME xnu_ownership_inputs
+		COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/ownership-inputs/run-host.sh" "${HOST_CC}")
+	set_tests_properties(xnu_ownership_inputs PROPERTIES TIMEOUT 60)
+else()
+	message(STATUS "xnu_ownership_inputs not registered: its host fixture requires Linux x86_64")
+endif()
+
 # Compile the actual syscall adapters with a generated matching RPC interface
 # and a host transport fixture, including during guest cross builds.
 add_test(NAME xnu_credential_client

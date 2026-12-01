@@ -1,44 +1,25 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/fchownat.h>
 
 #include <sys/errno.h>
+#include <sys/stat.h>
 
-#include <darling/emulation/other/mach/lkm.h>
-#include <darling/emulation/xnu_syscall/bsd/impl/unistd/chown.h>
-#include <darling/emulation/common/base.h>
-#include <darling/emulation/conversion/errno.h>
-#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/stat/fstatat.h>
 #include <darling/emulation/conversion/common_at.h>
-#include <darling/emulation/linux_premigration/vchroot_expand.h>
-
-extern char* strcpy(char* dst, const char* src);
 
 long sys_fchownat(int fd, const char* path, int uid, int gid, int flag)
 {
-#if 0
-	int ret;
-	struct vchroot_expand_args vc;
-	int linux_flags;
-
-	vc.flags = VCHROOT_FOLLOW;
-	vc.dfd = atfd(fd);
-	
-	strcpy(vc.path, path);
-
-	ret = vchroot_expand(&vc);
-	if (ret < 0)
-		return errno_linux_to_bsd(ret);
-
-	linux_flags = atflags_bsd_to_linux(flag);
-	if (linux_flags == LINUX_AT_INVALID)
+	(void)uid;
+	(void)gid;
+	/* Do not silently discard traversal restrictions through the generic
+	 * at-flags converter. Only the documented no-follow option is supported. */
+	if (flag & ~BSD_AT_SYMLINK_NOFOLLOW)
 		return -EINVAL;
-
-	ret = LINUX_SYSCALL(__NR_fchownat, vc.dfd, vc.path, uid, gid, linux_flags);
-
-	if (ret < 0)
-		ret = errno_linux_to_bsd(ret);
-
-	return ret;
-#else
-	return 0;
-#endif
+	/* The shared resolver accepts an empty name as cwd. fchownat has no
+	 * empty-path extension here; pathname access otherwise remains in stat. */
+	if (path && !path[0])
+		return -ENOENT;
+	/* This supplies input errors only. Guest ownership and authorization
+	 * still require the separate object-authority implementation. */
+	darling_stat64_t ignored;
+	return sys_fstatat64(fd, path, &ignored, flag);
 }
