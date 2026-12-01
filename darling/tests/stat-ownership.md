@@ -24,6 +24,17 @@ The failed candidate is retained on `experiment/stat-native-ownership` for
 reproduction. The experiment harness lives in the Darling fork's
 `experiment/sudo-upstream-integration` branch under `tools/upstream-sudo`.
 
+The [final diagnostic run](https://github.com/burdettadam/darling/actions/runs/46615492111/job/142531372675)
+confirmed the startup cause. Identical logging-only instrumentation in both
+cores left the original launchctl guard and rejection intact. The baseline
+booted without an ownership rejection. The candidate rejected
+`/System/Library/LaunchDaemons`, `/Library/LaunchDaemons`, and both corresponding
+LaunchAgents directories: reported owner `1001:1001`, mode `040755`, caller real
+and effective UID `0`. Native snapshots showed installed lower directories
+owned by `0:0` and mirrored upper directories owned by `1001:1001` in both phases.
+Both core builds and 89/89 CTest runs passed; only the candidate failed startup.
+Both shutdowns and surviving-process checks passed.
+
 ## Why the simple substitution is insufficient
 
 Darling intentionally mirrors system directories into a writable overlay as the
