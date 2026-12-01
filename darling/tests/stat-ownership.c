@@ -9,6 +9,8 @@
  * getattrlist's owner/group attributes must agree with the stat fields:
  * https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/stat.2.html
  * https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/getattrlist.2.html
+ * Returned-attribute bitmap and buffer layout documentation:
+ * https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/getattrlist.2
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -66,14 +68,21 @@ int main(int argc, char **argv)
 {
     unsigned long uid, gid;
     struct stat metadata;
+    const attrgroup_t owner_attributes = ATTR_CMN_OWNERID | ATTR_CMN_GRPID;
     struct attrlist requested = {
         .bitmapcount = ATTR_BIT_MAP_COUNT,
-        .commonattr = ATTR_CMN_OWNERID | ATTR_CMN_GRPID
+        .commonattr = ATTR_CMN_RETURNED_ATTRS | owner_attributes
     };
-    /* The public attribute buffer format is length, uid_t, then gid_t. */
-    uint32_t attributes[3] = {0};
-    _Static_assert(sizeof(uid_t) == sizeof(uint32_t), "uid_t must be 32 bits");
-    _Static_assert(sizeof(gid_t) == sizeof(uint32_t), "gid_t must be 32 bits");
+    /* The returned bitmap precedes the requested owner/group values. */
+    struct {
+        uint32_t length;
+        attribute_set_t returned;
+        uid_t uid;
+        gid_t gid;
+    } attributes = {0};
+    _Static_assert(sizeof(attributes) == sizeof(uint32_t) +
+        sizeof(attribute_set_t) + sizeof(uid_t) + sizeof(gid_t),
+        "attribute buffer must not contain padding");
     int fd;
 
     if (argc != 4 ||
@@ -104,11 +113,15 @@ int main(int argc, char **argv)
     if (check_call("lstat", lstat(argv[1], &metadata)))
         check_owner("lstat", &metadata, uid, gid);
     if (check_call("getattrlist", getattrlist(argv[1], &requested,
-        attributes, sizeof(attributes), 0))) {
-        check_value("getattrlist", "buffer length", attributes[0], sizeof(attributes));
-        if (attributes[0] == sizeof(attributes)) {
-            check_value("getattrlist", "owner UID", attributes[1], uid);
-            check_value("getattrlist", "owner GID", attributes[2], gid);
+        &attributes, sizeof(attributes), 0))) {
+        check_value("getattrlist", "buffer length", attributes.length, sizeof(attributes));
+        if (attributes.length >= sizeof(uint32_t) + sizeof(attribute_set_t)) {
+            attrgroup_t returned = attributes.returned.commonattr & owner_attributes;
+            check_value("getattrlist", "returned owner/group attributes", returned, owner_attributes);
+            if (attributes.length == sizeof(attributes) && returned == owner_attributes) {
+                check_value("getattrlist", "owner UID", attributes.uid, uid);
+                check_value("getattrlist", "owner GID", attributes.gid, gid);
+            }
         }
     }
     close(fd);
