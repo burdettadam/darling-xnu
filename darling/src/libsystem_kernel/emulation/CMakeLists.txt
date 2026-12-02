@@ -468,5 +468,12 @@ add_test(NAME xnu_supplementary_groups_client
 		"${CMAKE_SOURCE_DIR}/src/external/darlingserver" "${HOST_CC}" groups)
 set_tests_properties(xnu_credential_client xnu_supplementary_groups_client PROPERTIES TIMEOUT 60)
 
+# Public process identity adapters use the matching server's current Process.
+add_test(NAME xnu_process_info_credentials
+	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/process-info/run-host.sh"
+		"${CMAKE_SOURCE_DIR}/src/external/darlingserver"
+		"${CMAKE_CURRENT_SOURCE_DIR}/src/xnu_syscall/bsd" "${HOST_CC}")
+set_tests_properties(xnu_process_info_credentials PROPERTIES TIMEOUT 60)
+
 make_fat(emulation)
 make_fat(emulation_dyld)

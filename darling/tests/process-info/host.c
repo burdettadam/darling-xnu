@@ -1,0 +1,241 @@
+// Host controls compile the actual two public adapter bodies. The small
+// structure adapters below contain only public fields those bodies consume;
+// they are not a guest ABI or runtime qualification.
+#define _POSIX_C_SOURCE 200809L
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <limits.h>
+#include <stddef.h>
+#include <darlingserver/rpc-supplement.h>
+
+enum { SRUN = 2, SSLEEP = 3, SSTOP = 4, SZOMB = 5, P_LP64 = 0x4, P_CONTROLT = 0x2 };
+enum { KERN_PROC_ALL, KERN_PROC_PID, KERN_PROC_PGRP, KERN_PROC_SESSION,
+	KERN_PROC_TTY, KERN_PROC_UID, KERN_PROC_RUID, KERN_PROC_LCID };
+struct proc_bsdshortinfo {
+	uint32_t pbsi_pid, pbsi_ppid, pbsi_pgid, pbsi_status;
+	char pbsi_comm[16];
+	uint32_t pbsi_flags, pbsi_uid, pbsi_gid, pbsi_ruid, pbsi_rgid, pbsi_svuid, pbsi_svgid, pbsi_rfu;
+};
+struct proc_bsdinfo {
+	uint32_t pbi_flags, pbi_status, pbi_pid, pbi_ppid, pbi_nfiles;
+	uint32_t pbi_uid, pbi_gid, pbi_ruid, pbi_rgid, pbi_svuid, pbi_svgid, pbi_pgid;
+	int32_t pbi_nice;
+	uint64_t pbi_start_tvsec, pbi_start_tvusec;
+	char pbi_comm[16], pbi_name[32];
+};
+struct proc_taskinfo { uint32_t marker; };
+struct proc_taskallinfo { struct proc_bsdinfo pbsd; struct proc_taskinfo ptinfo; };
+struct proc_fdinfo { int descriptor; uint32_t type; };
+struct kinfo_proc {
+	struct { char p_comm[17]; int p_pid, p_stat, p_flag, p_priority, p_nice;
+		struct { uint64_t tv_sec, tv_usec; } p_starttime; } kp_proc;
+	struct { int e_ppid, e_pgid, e_tdev;
+		struct { uint32_t p_ruid, p_svuid, p_rgid, p_svgid; } e_pcred;
+		struct { uint32_t cr_uid; short cr_ngroups; uint32_t cr_groups[16]; } e_ucred;
+	} kp_eproc;
+};
+struct kinfo_proc_chain { struct kinfo_proc_chain* next; struct kinfo_proc kinfo; };
+
+static dserver_process_info_t target;
+static int rpc_error, rpc_calls, queried_pid;
+static bool proc_readable = true, reuse_on_read, change_on_read;
+static unsigned native_reads, replace_after_read;
+static bool replace_in_task, exit_in_task;
+static unsigned failures, checks;
+#define CHECK(condition, message) do { \
+	bool ok = !!(condition); ++checks; if (!ok) ++failures; \
+	printf("%s: %s\n", ok ? "PASS" : "FAIL", message); \
+} while (0)
+
+static int dserver_rpc_process_info(int pid, uint64_t expected, void* output, uint64_t size) {
+	++rpc_calls; queried_pid = pid;
+	if (rpc_error) return rpc_error;
+	if (pid != 42 || (expected != DSERVER_PROCESS_INFO_ANY_ID && expected != target.eternal_id))
+		return -ESRCH;
+	if (size != sizeof(target)) abort();
+	memcpy(output, &target, sizeof(target));
+	return 0;
+}
+static int errno_linux_to_bsd(int error) { return error; }
+// The baseline uses these helpers, whose deliberately unrelated caller state
+// must never populate a query for target 42.
+static unsigned sys_getuid(void) { return 900; }
+static unsigned sys_getgid(void) { return 901; }
+static int dserver_rpc_task_is_64_bit(int pid, bool* value) {
+	if (pid != 42) return -ESRCH;
+	*value = true; return 0;
+}
+static long __simple_atoi(const char* value, const char** end) {
+	char* finish; long result = strtol(value, &finish, 10);
+	if (end) *end = finish;
+	return result;
+}
+#define __simple_sprintf sprintf
+static bool darling_process_name(int pid, char* output, unsigned long size) {
+	(void)pid; snprintf(output, size, "%s", "fixture"); return true;
+}
+static bool proc_start_time(uint64_t ticks, uint64_t* sec, uint64_t* usec) {
+	*sec = ticks; *usec = 0; return true;
+}
+static bool read_string(const char* path, char* output, int capacity) {
+	if (strcmp(path, "/proc/42/stat") || !proc_readable) return false;
+	++native_reads;
+	if (reuse_on_read || native_reads == replace_after_read) ++target.eternal_id;
+	if (change_on_read) { target.real_uid = 601; target.effective_uid = 602; target.saved_uid = 603; }
+	snprintf(output, capacity,
+		"42 (fixture) R 7 9 9 0 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0 0");
+	return true;
+}
+static long _proc_pidinfo_listfds(int pid, void* buffer, int32_t size) {
+	(void)pid; (void)buffer; (void)size;
+	return 3 * sizeof(struct proc_fdinfo);
+}
+static long _proc_pidinfo_taskinfo(int32_t pid, void* buffer, int32_t size) {
+	if (pid != 42 || size != sizeof(struct proc_taskinfo)) abort();
+	if (replace_in_task) ++target.eternal_id;
+	if (exit_in_task) rpc_error = -ESRCH;
+	((struct proc_taskinfo*)buffer)->marker = 73;
+	return sizeof(struct proc_taskinfo);
+}
+
+#include PARSER_INC
+#include SHORT_INFO_INC
+#undef READELEM
+#include BSD_CREDENTIALS_INC
+#include BSD_INFO_INC
+#undef READELEM
+#include TASKALL_INFO_INC
+#include SYSCTL_INFO_INC
+
+static struct kinfo_proc_chain* load(int what, int flag, int* error) {
+	*error = 0;
+#ifdef PROCESS_INFO_BASELINE
+	return load_proc("42", what, flag);
+#else
+	return load_proc("42", what, flag, error);
+#endif
+}
+
+static void reset(void) {
+	target = (dserver_process_info_t){.eternal_id = 17, .real_uid = 501, .effective_uid = 502,
+		.saved_uid = 503, .real_gid = 20, .effective_gid = 21, .saved_gid = 22,
+		.group_count = 3, .is_64_bit = 1, .groups = {21, 31, 41}};
+	rpc_error = rpc_calls = queried_pid = 0;
+	proc_readable = true; reuse_on_read = change_on_read = false;
+	native_reads = replace_after_read = 0;
+	replace_in_task = exit_in_task = false;
+}
+
+static void shortInfo(void) {
+	struct proc_bsdshortinfo info;
+	reset();
+	long code = _proc_pidinfo_shortbsdinfo(42, &info, sizeof(info));
+	CHECK(code == sizeof(info) && info.pbsi_uid == 502 && info.pbsi_ruid == 501 &&
+		info.pbsi_svuid == 503 && info.pbsi_gid == 21 && info.pbsi_rgid == 20 && info.pbsi_svgid == 22,
+		"short process info reports six distinct target IDs");
+	CHECK(rpc_calls == 2 && queried_pid == 42, "target identity is checked before and after native metadata reads");
+	change_on_read = true;
+	CHECK(_proc_pidinfo_shortbsdinfo(42, &info, sizeof(info)) == sizeof(info) &&
+		info.pbsi_uid == 602 && info.pbsi_ruid == 601 && info.pbsi_svuid == 603,
+		"later queries observe committed changes instead of caller-cached IDs");
+	change_on_read = false;
+	reuse_on_read = true;
+	CHECK(_proc_pidinfo_shortbsdinfo(42, &info, sizeof(info)) == -ESRCH,
+		"registered PID replacement during a native read cannot combine targets");
+	reuse_on_read = false;
+	rpc_error = -EPERM;
+	CHECK(_proc_pidinfo_shortbsdinfo(42, &info, sizeof(info)) == -EPERM,
+		"observer permission errors propagate without substituting caller IDs");
+	rpc_error = -ESRCH;
+	CHECK(_proc_pidinfo_shortbsdinfo(42, &info, sizeof(info)) == -ESRCH,
+		"an unavailable target is not presented with plausible cached IDs");
+	rpc_error = 0; proc_readable = false;
+	CHECK(_proc_pidinfo_shortbsdinfo(42, &info, sizeof(info)) == -ESRCH,
+		"server identity does not bypass native metadata availability");
+	CHECK(_proc_pidinfo_shortbsdinfo(42, &info, sizeof(info) - 1) == -ENOMEM,
+		"the short public record still requires sufficient buffer space");
+#ifndef PROCESS_INFO_BASELINE
+	CHECK(_proc_pidinfo_shortbsdinfo(42, NULL, sizeof(info)) == -EFAULT,
+		"a null public output pointer fails before projection");
+#endif
+}
+
+static bool bsdCredentials(const struct proc_bsdinfo* info) {
+	return info->pbi_uid == 502 && info->pbi_ruid == 501 && info->pbi_svuid == 503 &&
+		info->pbi_gid == 21 && info->pbi_rgid == 20 && info->pbi_svgid == 22;
+}
+
+static void combinedInfo(void) {
+	struct proc_bsdinfo bsd;
+	reset();
+	CHECK(_proc_pidinfo_tbsdinfo(42, &bsd, sizeof(bsd)) == sizeof(bsd) &&
+		bsdCredentials(&bsd) && bsd.pbi_nfiles == 3,
+		"full BSD info reports the target credentials through its existing short-info route");
+	reset(); replace_after_read = 2;
+	CHECK(_proc_pidinfo_tbsdinfo(42, &bsd, sizeof(bsd)) == -ESRCH,
+		"full BSD info rejects registered replacement during its additional stat read");
+	reset();
+	struct proc_taskallinfo all;
+	CHECK(_proc_pidinfo_taskallinfo(42, &all, sizeof(all)) == sizeof(all) &&
+		bsdCredentials(&all.pbsd) && all.ptinfo.marker == 73,
+		"combined task/BSD info projects all six target IDs");
+	reset(); replace_in_task = true;
+	CHECK(_proc_pidinfo_taskallinfo(42, &all, sizeof(all)) == -ESRCH,
+		"combined task/BSD info requires the same registered identity through the final helper");
+	reset(); exit_in_task = true;
+	CHECK(_proc_pidinfo_taskallinfo(42, &all, sizeof(all)) == -ESRCH,
+		"combined task/BSD info rejects a terminal lifetime reported at its final observation");
+}
+
+static void sysctlInfo(void) {
+	int error = 0;
+	reset();
+	struct kinfo_proc_chain* record = load(KERN_PROC_ALL, 0, &error);
+	CHECK(record && !error && record->kinfo.kp_eproc.e_pcred.p_ruid == 501 &&
+		record->kinfo.kp_eproc.e_pcred.p_svuid == 503 && record->kinfo.kp_eproc.e_pcred.p_rgid == 20 &&
+		record->kinfo.kp_eproc.e_pcred.p_svgid == 22 && record->kinfo.kp_eproc.e_ucred.cr_uid == 502,
+		"sysctl credentials describe the requested target");
+	CHECK(record && record->kinfo.kp_eproc.e_ucred.cr_ngroups == 3 &&
+		record->kinfo.kp_eproc.e_ucred.cr_groups[0] == 21 &&
+		record->kinfo.kp_eproc.e_ucred.cr_groups[1] == 31 &&
+		record->kinfo.kp_eproc.e_ucred.cr_groups[2] == 41,
+		"sysctl publishes effective GID plus complete installed membership");
+	free(record);
+	record = load(KERN_PROC_UID, 502, &error);
+	CHECK(record && !error, "effective-UID selection uses target effective UID"); free(record);
+	record = load(KERN_PROC_RUID, 501, &error);
+	CHECK(record && !error, "real-UID selection uses target real UID"); free(record);
+	record = load(KERN_PROC_UID, 900, &error);
+	CHECK(!record && !error, "caller UID does not select an unrelated target"); free(record);
+	target.group_count = 0;
+	record = load(KERN_PROC_ALL, 0, &error);
+	CHECK(record && record->kinfo.kp_eproc.e_ucred.cr_ngroups == 1 &&
+		record->kinfo.kp_eproc.e_ucred.cr_groups[0] == 21,
+		"sysctl retains effective GID when supplementary groups are empty"); free(record);
+	target.group_count = DSERVER_GROUPS_MAX;
+	for (unsigned i = 0; i < DSERVER_GROUPS_MAX; ++i) target.groups[i] = i == 0 ? 21 : 100 + i;
+	record = load(KERN_PROC_ALL, 0, &error);
+	CHECK(record && !error && record->kinfo.kp_eproc.e_ucred.cr_ngroups == 16 &&
+		record->kinfo.kp_eproc.e_ucred.cr_groups[15] == 115,
+		"maximum public group capacity is fully represented"); free(record);
+	target.groups[0] = 100;
+	record = load(KERN_PROC_ALL, 0, &error);
+	CHECK(!record && error == -EOVERFLOW,
+		"a group view that cannot fit fails explicitly instead of reporting truncation as complete"); free(record);
+	reset(); reuse_on_read = true;
+	record = load(KERN_PROC_ALL, 0, &error);
+	CHECK(!record && error == -ESRCH, "sysctl discards metadata across registered PID replacement"); free(record);
+	reset(); rpc_error = -EACCES;
+	record = load(KERN_PROC_ALL, 0, &error);
+	CHECK(!record && error == -EACCES, "sysctl retains target observation errors"); free(record);
+}
+
+int main(void) {
+	shortInfo(); combinedInfo(); sysctlInfo();
+	printf("%u process adapter checks, %u failures\n", checks, failures);
+	return failures ? 1 : 0;
+}

@@ -44,6 +44,7 @@
 #include <darling/emulation/conversion/duct_errno.h>
 
 #include <darlingserver/rpc.h>
+#include <darlingserver/rpc-supplement.h>
 
 #define LINUX_PR_SET_NAME 15
 
@@ -390,12 +391,30 @@ static long _proc_pidonfo_uniqinfo(int32_t pid, void* buffer, int32_t bufsize)
 #endif
 }
 
+static void _proc_bsdinfo_credentials(struct proc_bsdinfo* info, const dserver_process_info_t* credentials)
+{
+	info->pbi_uid = credentials->effective_uid;
+	info->pbi_ruid = credentials->real_uid;
+	info->pbi_svuid = credentials->saved_uid;
+	info->pbi_gid = credentials->effective_gid;
+	info->pbi_rgid = credentials->real_gid;
+	info->pbi_svgid = credentials->saved_gid;
+	info->pbi_flags = (info->pbi_flags & ~P_LP64) | (credentials->is_64_bit ? P_LP64 : 0);
+}
+
 static long _proc_pidinfo_tbsdinfo(int32_t pid, void* buffer, int32_t bufsize)
 {
 	struct proc_bsdinfo* info = (struct proc_bsdinfo*) buffer;
+	dserver_process_info_t credentials;
 
-	if (bufsize < sizeof(*info))
+	if (bufsize < (int32_t)sizeof(*info))
 		return -ENOMEM;
+	if (!buffer)
+		return -EFAULT;
+	int result = dserver_rpc_process_info(pid, DSERVER_PROCESS_INFO_ANY_ID,
+		&credentials, sizeof(credentials));
+	if (result < 0)
+		return errno_linux_to_bsd(result);
 
 	struct proc_bsdshortinfo shortinfo;
 	int err = _proc_pidinfo_shortbsdinfo(pid, &shortinfo, sizeof(shortinfo));
@@ -415,12 +434,6 @@ static long _proc_pidinfo_tbsdinfo(int32_t pid, void* buffer, int32_t bufsize)
 	if (fdbytes > 0)
 		info->pbi_nfiles = fdbytes / sizeof(struct proc_fdinfo);
 
-	info->pbi_uid = shortinfo.pbsi_uid;
-	info->pbi_gid = shortinfo.pbsi_gid;
-	info->pbi_ruid = shortinfo.pbsi_ruid;
-	info->pbi_rgid = shortinfo.pbsi_rgid;
-	info->pbi_svuid = shortinfo.pbsi_svuid;
-	info->pbi_svgid = shortinfo.pbsi_svgid;
 	info->pbi_pgid = shortinfo.pbsi_pgid;
 
 	char path[64], stat[4096];
@@ -455,6 +468,11 @@ static long _proc_pidinfo_tbsdinfo(int32_t pid, void* buffer, int32_t bufsize)
 	// pbi_name holds the full basename (up to 2 * MAXCOMLEN - 1 characters), which
 	// proc_name() prefers over pbi_comm
 	darling_process_name(pid, info->pbi_name, sizeof(info->pbi_name));
+	result = dserver_rpc_process_info(pid, credentials.eternal_id,
+		&credentials, sizeof(credentials));
+	if (result < 0)
+		return errno_linux_to_bsd(result);
+	_proc_bsdinfo_credentials(info, &credentials);
 
 	return sizeof(struct proc_bsdinfo);
 reterr:
@@ -495,14 +513,19 @@ static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsiz
 	char path[64], stat[1024];
 	char *statptr;
 	const char* elem;
-	static int uid = -1;
-	static int gid = -1;
+	dserver_process_info_t credentials;
 
 	struct proc_bsdshortinfo* info = (struct proc_bsdshortinfo*) buffer;
-	if (bufsize < sizeof(*info))
+	if (bufsize < (int32_t)sizeof(*info))
 		return -ENOMEM;
+	if (!buffer)
+		return -EFAULT;
+	int result = dserver_rpc_process_info(pid, DSERVER_PROCESS_INFO_ANY_ID,
+		&credentials, sizeof(credentials));
+	if (result < 0)
+		return errno_linux_to_bsd(result);
 
-	memset(buffer, 0, bufsize);
+	memset(buffer, 0, sizeof(*info));
 
 	__simple_sprintf(path, "/proc/%d/stat", pid);
 	if (!read_string(path, stat, sizeof(stat)))
@@ -550,20 +573,19 @@ static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsiz
 	READELEM();
 	info->pbsi_pgid = __simple_atoi(elem, NULL);
 
-	if (uid == -1)
-	{
-		uid = sys_getuid();
-		gid = sys_getgid();
-	}
-	info->pbsi_uid = info->pbsi_ruid = info->pbsi_svuid = uid;
-	info->pbsi_gid = info->pbsi_rgid = info->pbsi_svgid = gid;
-
-	// 32/64 bit detection
-	bool is_64_bit;
-	if (dserver_rpc_task_is_64_bit(pid, &is_64_bit) < 0) {
-		is_64_bit = false;
-	}
-	if (is_64_bit)
+	// Requiring the same registered Process rejects registered PID replacement
+	// and terminal lifetime sources. All six IDs use one current-task snapshot.
+	result = dserver_rpc_process_info(pid, credentials.eternal_id,
+		&credentials, sizeof(credentials));
+	if (result < 0)
+		return errno_linux_to_bsd(result);
+	info->pbsi_uid = credentials.effective_uid;
+	info->pbsi_ruid = credentials.real_uid;
+	info->pbsi_svuid = credentials.saved_uid;
+	info->pbsi_gid = credentials.effective_gid;
+	info->pbsi_rgid = credentials.real_gid;
+	info->pbsi_svgid = credentials.saved_gid;
+	if (credentials.is_64_bit)
 		info->pbsi_flags |= P_LP64;
 
 	return sizeof(*info);
@@ -1652,8 +1674,13 @@ static long _proc_pidinfo_taskallinfo(int32_t pid, void* buffer, int32_t bufsize
 {
 	if (!buffer)
 		return -EFAULT;
-	if (bufsize < sizeof(struct proc_taskallinfo))
+	if (bufsize < (int32_t)sizeof(struct proc_taskallinfo))
 		return -ENOMEM;
+	dserver_process_info_t credentials;
+	int result = dserver_rpc_process_info(pid, DSERVER_PROCESS_INFO_ANY_ID,
+		&credentials, sizeof(credentials));
+	if (result < 0)
+		return errno_linux_to_bsd(result);
 	
 	long err = _proc_pidinfo_tbsdinfo(pid, buffer + offsetof(struct proc_taskallinfo, pbsd), sizeof(struct proc_bsdinfo));
 	
@@ -1664,6 +1691,11 @@ static long _proc_pidinfo_taskallinfo(int32_t pid, void* buffer, int32_t bufsize
 
 	if (err < 0)
 		return err;
+	result = dserver_rpc_process_info(pid, credentials.eternal_id,
+		&credentials, sizeof(credentials));
+	if (result < 0)
+		return errno_linux_to_bsd(result);
+	_proc_bsdinfo_credentials(&((struct proc_taskallinfo*)buffer)->pbsd, &credentials);
 	
 	return sizeof(struct proc_taskallinfo);
 }

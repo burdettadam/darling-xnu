@@ -16,8 +16,10 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readline.h>
 #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/host_platform.h>
+#include <darling/emulation/conversion/errno.h>
 
 #include <darlingserver/rpc.h>
+#include <darlingserver/rpc-supplement.h>
 
 #ifndef isdigit
 #	define isdigit(c) (c >= '0' && c <= '9')
@@ -32,7 +34,7 @@ struct kinfo_proc_chain
 	struct kinfo_proc kinfo;
 };
 
-static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag);
+static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag, int* error);
 static void free_chain(struct kinfo_proc_chain* chain);
 
 extern void free(void* ptr);
@@ -160,8 +162,7 @@ int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* bufl
 			}
 
 			int pid = __simple_atoi(dent->d_name, NULL);
-			bool is_64_bit;
-			if (dserver_rpc_task_is_64_bit(pid, &is_64_bit) < 0)
+			if (what == KERN_PROC_PID && flag != pid)
 			{
 				pos += dent->d_reclen;
 				continue;
@@ -170,7 +171,14 @@ int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* bufl
 			// Avoid loading process info unless really needed
 			if (what != KERN_PROC_ALL || *buflen > 0)
 			{
-				cur = load_proc(dent->d_name, what, flag);
+				int error = 0;
+				cur = load_proc(dent->d_name, what, flag, &error);
+				bool unavailable = error == -ESRCH || error == -EACCES || error == -EPERM;
+				if (error && (!unavailable || what == KERN_PROC_PID)) {
+					free_chain(first);
+					close_internal(fd);
+					return error;
+				}
 
 				if (cur != NULL)
 				{
@@ -184,8 +192,11 @@ int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* bufl
 					last = cur;
 				}
 			}
-			else
-				nproc++;
+			else {
+				bool is_64_bit;
+				if (dserver_rpc_task_is_64_bit(pid, &is_64_bit) == 0)
+					nproc++;
+			}
 
 			pos += dent->d_reclen;
 		}
@@ -371,28 +382,33 @@ bool proc_start_time(uint64_t starttime, uint64_t* sec, uint64_t* usec)
 	return true;
 }
 
-static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag)
+static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag, int* error)
 {
 	char path[56];
 	char stat[1024];
 	char *statptr;
 	const char* elem;
 	struct kinfo_proc_chain* kinfo;
-	static int uid = -1, gid = -1;
+	dserver_process_info_t credentials;
+	*error = 0;
 
 	__simple_sprintf(path, "/proc/%s/stat", name);
 
 	kinfo = (struct kinfo_proc_chain*) malloc(sizeof(*kinfo));
+	if (!kinfo) {
+		*error = -ENOMEM;
+		return NULL;
+	}
 	memset(kinfo, 0, sizeof(*kinfo));
 
 	kinfo->kinfo.kp_proc.p_pid = __simple_atoi(name, NULL);
 
-	bool is_64_bit;
-	if (dserver_rpc_task_is_64_bit(kinfo->kinfo.kp_proc.p_pid, &is_64_bit) < 0) {
+	int result = dserver_rpc_process_info(kinfo->kinfo.kp_proc.p_pid,
+		DSERVER_PROCESS_INFO_ANY_ID, &credentials, sizeof(credentials));
+	if (result < 0) {
+		*error = errno_linux_to_bsd(result);
 		goto retnull;
 	}
-	if (is_64_bit)
-		kinfo->kinfo.kp_proc.p_flag |= P_LP64;
 
 	if (!read_string(path, stat, sizeof(stat)))
 		goto retnull;
@@ -472,18 +488,19 @@ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag)
 		kinfo->kinfo.kp_proc.p_starttime.tv_usec = start_usec;
 	}
 
-	// In the container, everything is owned by us
-	if (uid == -1 || gid == -1)
-	{
-		uid = sys_getuid();
-		gid = sys_getgid();
+	result = dserver_rpc_process_info(kinfo->kinfo.kp_proc.p_pid,
+		credentials.eternal_id, &credentials, sizeof(credentials));
+	if (result < 0) {
+		*error = errno_linux_to_bsd(result);
+		goto retnull;
 	}
-
-	kinfo->kinfo.kp_eproc.e_pcred.p_ruid = uid;
-	kinfo->kinfo.kp_eproc.e_pcred.p_svuid = uid;
-	kinfo->kinfo.kp_eproc.e_pcred.p_rgid = gid;
-	kinfo->kinfo.kp_eproc.e_pcred.p_svgid = gid;
-	kinfo->kinfo.kp_eproc.e_ucred.cr_uid = uid;
+	if (credentials.is_64_bit)
+		kinfo->kinfo.kp_proc.p_flag |= P_LP64;
+	kinfo->kinfo.kp_eproc.e_pcred.p_ruid = credentials.real_uid;
+	kinfo->kinfo.kp_eproc.e_pcred.p_svuid = credentials.saved_uid;
+	kinfo->kinfo.kp_eproc.e_pcred.p_rgid = credentials.real_gid;
+	kinfo->kinfo.kp_eproc.e_pcred.p_svgid = credentials.saved_gid;
+	kinfo->kinfo.kp_eproc.e_ucred.cr_uid = credentials.effective_uid;
 
 	switch (what)
 	{
@@ -519,6 +536,27 @@ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag)
 		default:
 			goto retnull;
 	}
+
+	// The public ucred representation places the effective GID first. Keep
+	// every other installed group; fail if that full view will not fit.
+	const unsigned capacity = sizeof(kinfo->kinfo.kp_eproc.e_ucred.cr_groups) /
+		sizeof(kinfo->kinfo.kp_eproc.e_ucred.cr_groups[0]);
+	unsigned count = 1;
+	kinfo->kinfo.kp_eproc.e_ucred.cr_groups[0] = credentials.effective_gid;
+	if (credentials.group_count > DSERVER_GROUPS_MAX) {
+		*error = -EOVERFLOW;
+		goto retnull;
+	}
+	for (unsigned i = 0; i < credentials.group_count; ++i) {
+		if (credentials.groups[i] == credentials.effective_gid)
+			continue;
+		if (count == capacity) {
+			*error = -EOVERFLOW;
+			goto retnull;
+		}
+		kinfo->kinfo.kp_eproc.e_ucred.cr_groups[count++] = credentials.groups[i];
+	}
+	kinfo->kinfo.kp_eproc.e_ucred.cr_ngroups = count;
 
 	return kinfo;
 retnull:
