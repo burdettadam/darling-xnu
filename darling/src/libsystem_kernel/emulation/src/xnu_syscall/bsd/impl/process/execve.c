@@ -11,6 +11,7 @@
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/fcntl/open.h>
+#include <darling/emulation/conversion/fcntl/fcntl.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/read.h>
@@ -175,6 +176,7 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 	char mldr_lifetime_pipe_env[32] = { '\0' };
 	char mldr_nofile_env[48] = { '\0' };
 	char mldr_exec_env[sizeof(DSERVER_EXEC_ENV_PREFIX) + DSERVER_EXEC_TRANSITION_TEXT_SIZE] = DSERVER_EXEC_ENV_PREFIX;
+	char mldr_image_env[sizeof(DSERVER_EXEC_IMAGE_ENV_PREFIX) + DSERVER_EXEC_IMAGE_TEXT_SIZE] = DSERVER_EXEC_IMAGE_ENV_PREFIX;
 	char android_ld_env[3 * 4096] = { '\0' };
 
 	ret = dserver_rpc_mldr_path(mldr_path, sizeof(mldr_path), &mldr_path_length, &exec_protocol_version);
@@ -200,14 +202,16 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 		return fd;
 
 	ret = sys_read_nocancel(fd, shebang, sizeof(shebang));
-	close_internal(fd);
-	if (ret < 0)
+	if (ret < 0) {
+		close_internal(fd);
 		return ret;
+	}
 
 	bool is_script = false;
 	bool is_macho = false;
 
 	if (ret < 4) {
+		close_internal(fd);
 		return -ENOEXEC;
 	}
 
@@ -226,6 +230,12 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 
 	uint32_t magic = *(uint32_t*)shebang;
 	is_macho = magic == MH_MAGIC || magic == MH_CIGAM || magic == MH_MAGIC_64 || magic == MH_CIGAM_64 || magic == FAT_MAGIC || magic == FAT_CIGAM;
+	// Only a direct Mach-O image carries this exact classified object through
+	// checkout and native exec. Scripts continue to load their interpreter.
+	if (!is_macho || is_script) {
+		close_internal(fd);
+		fd = -1;
+	}
 
 	if (is_script)
 	{
@@ -338,7 +348,7 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 			while (envp[len]) len++;
 		}
 
-		const int new_env_count = (have_nofile_env ? 4 : 3) + add_android_ld;
+		const int new_env_count = (have_nofile_env ? 4 : 3) + add_android_ld + (fd >= 0);
 
 		// allocate a new envp and env0, env1 (+1 for trailing NULL)
 		modenvp = (const char**)__builtin_alloca(sizeof(void*) * (len + new_env_count + 1));
@@ -352,6 +362,15 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 		modenvp[env_idx++] = mldr_lifetime_pipe_env;
 		// The value is filled after checkout returns the exact operation ID.
 		modenvp[env_idx++] = mldr_exec_env;
+		if (fd >= 0) {
+			if (!dserver_exec_image_format(
+				mldr_image_env + sizeof(DSERVER_EXEC_IMAGE_ENV_PREFIX) - 1,
+				sizeof(mldr_image_env) - (sizeof(DSERVER_EXEC_IMAGE_ENV_PREFIX) - 1), fd)) {
+				close_internal(fd);
+				return -EPROTO;
+			}
+			modenvp[env_idx++] = mldr_image_env;
+		}
 		if (add_android_ld)
 			modenvp[env_idx++] = android_ld_env;
 		if (have_nofile_env)
@@ -361,8 +380,8 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 		if (envp) {
 			for (int i = 0; i < len; i++)
 			{
-				// Only this invocation's checkout may supply the private carrier.
-				if (dserver_exec_transition_is_env(envp[i]))
+				// Only this invocation supplies the private transition/image carriers.
+				if (dserver_exec_transition_is_env(envp[i]) || dserver_exec_image_is_env(envp[i]))
 					continue;
 				// replaced by the entry that android_ld_library_path built from it
 				if (add_android_ld && env_has_name(envp[i], "LD_LIBRARY_PATH"))
@@ -391,11 +410,14 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 
 	// open a pipe with FD_CLOEXEC set
 	ret = LINUX_SYSCALL(__NR_pipe2, dserver_execve_pipe, LINUX_O_CLOEXEC);
-	if (ret < 0)
+	if (ret < 0) {
+		if (fd >= 0) close_internal(fd);
 		return errno_linux_to_bsd(ret);
+	}
 
-	// send a copy of the read end to the server (along with whether or not we're executing another Darling-managed binary)
-	ret = dserver_rpc_checkout(dserver_execve_pipe[0], is_script || is_macho,
+	// Transfer independent references to the listener and, for direct Mach-O,
+	// the exact classified image. The local image remains owned until exec.
+	ret = dserver_rpc_checkout(dserver_execve_pipe[0], is_script || is_macho, fd,
 		&exec_transition.attempt, &exec_transition.process_identity);
 	if (ret < 0) {
 		// A transport error may follow server preparation. Cancellation uses
@@ -403,6 +425,7 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 		sys_write_nocancel(dserver_execve_pipe[1], "\x01", 1);
 		close_internal(dserver_execve_pipe[0]);
 		close_internal(dserver_execve_pipe[1]);
+		if (fd >= 0) close_internal(fd);
 		return errno_linux_to_bsd(ret);
 	}
 
@@ -413,7 +436,21 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 		sizeof(mldr_exec_env) - (sizeof(DSERVER_EXEC_ENV_PREFIX) - 1), &exec_transition)) {
 		sys_write_nocancel(dserver_execve_pipe[1], "\x01", 1);
 		close_internal(dserver_execve_pipe[1]);
+		if (fd >= 0) close_internal(fd);
 		return -EPROTO;
+	}
+	if (fd >= 0) {
+		// The loader takes ownership only when native exec succeeds, including
+		// its pre-registration retries. Preserve every other descriptor flag.
+		ret = LINUX_SYSCALL(__NR_fcntl, fd, LINUX_F_GETFD, 0);
+		if (ret >= 0)
+			ret = LINUX_SYSCALL(__NR_fcntl, fd, LINUX_F_SETFD, ret & ~FD_CLOEXEC);
+		if (ret < 0) {
+			sys_write_nocancel(dserver_execve_pipe[1], "\x01", 1);
+			close_internal(dserver_execve_pipe[1]);
+			close_internal(fd);
+			return errno_linux_to_bsd(ret);
+		}
 	}
 
 	LINUX_SYSCALL(__NR_rt_sigprocmask, 0 /* LINUX_SIG_BLOCK */,
@@ -439,6 +476,7 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 	// ignore errors.
 	sys_write_nocancel(dserver_execve_pipe[1], "\x01", 1);
 	close_internal(dserver_execve_pipe[1]);
+	if (fd >= 0) close_internal(fd);
 
 	LINUX_SYSCALL(__NR_rt_sigprocmask, 1 /* LINUX_SIG_UNBLOCK */,
 			&set, NULL, sizeof(linux_sigset_t));
