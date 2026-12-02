@@ -14,6 +14,9 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <darlingserver/rpc.h>
+#include <darlingserver/rpc-supplement.h>
+
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/conversion/stat/types.h>
@@ -27,6 +30,29 @@ struct linux_stat;
 
 static unsigned int checks, failures, forbidden_native_calls;
 static void* thread_wd;
+static uint32_t credential_ids[6] = {0, 501, 0, 0, 20, 0};
+static unsigned int credential_calls, invalid_credential_calls;
+static int credential_status;
+static const char contents[] = "ordinary ownership request fixture\n";
+
+/* The generated matching RPC declarations are real; only transport is replaced.
+ * The fixture distinguishes effective from real/saved IDs and can fail without
+ * writing any output. This is not a running Process or a credential transition. */
+int dserver_rpc_credentials(uint32_t operation, uint32_t first, uint32_t second,
+    uint32_t* real_uid, uint32_t* effective_uid, uint32_t* saved_uid,
+    uint32_t* real_gid, uint32_t* effective_gid, uint32_t* saved_gid)
+{
+    ++credential_calls;
+    if (operation != dserver_credential_get || first || second ||
+        real_uid || !effective_uid || saved_uid || real_gid || effective_gid || saved_gid) {
+        ++invalid_credential_calls;
+        return -EINVAL;
+    }
+    if (credential_status)
+        return credential_status;
+    *effective_uid = credential_ids[1];
+    return 0;
+}
 
 static void expect(const char* name, long actual, long expected)
 {
@@ -66,8 +92,9 @@ long linux_syscall(long a1, long a2, long a3, long a4, long a5, long a6, int nr)
     return result < 0 ? -errno : result;
 }
 
-/* The input-only operation discards the stat payload. These no-op converters
- * do not claim to test Darwin stat layout, virtual ownership or BSD flags. */
+/* These operations discard the stat payload. Poison it to distinguish object
+ * validation from trusting a guest owner projection. The fixture does not test
+ * Darwin stat conversion, virtual ownership reporting or BSD flags. */
 void stat_linux_to_bsd(const struct linux_stat* from, struct stat* to)
 {
     (void)from;
@@ -77,7 +104,7 @@ void stat_linux_to_bsd(const struct linux_stat* from, struct stat* to)
 void stat_linux_to_bsd64(const struct linux_stat* from, darling_stat64_t* to)
 {
     (void)from;
-    (void)to;
+    memset(to, 0xa5, sizeof(*to));
 }
 
 void stat_set_flags(struct stat* stat, unsigned int flags)
@@ -132,6 +159,121 @@ int __simple_snprintf(char* buffer, size_t size, const char* format, ...)
     return result;
 }
 
+static int metadata_unchanged(const struct stat* before, const struct stat* after)
+{
+    return before->st_uid == after->st_uid && before->st_gid == after->st_gid &&
+        before->st_mode == after->st_mode && before->st_size == after->st_size &&
+        before->st_mtim.tv_sec == after->st_mtim.tv_sec &&
+        before->st_mtim.tv_nsec == after->st_mtim.tv_nsec &&
+        before->st_ctim.tv_sec == after->st_ctim.tv_sec &&
+        before->st_ctim.tv_nsec == after->st_ctim.tv_nsec;
+}
+
+static void owner_requests(int directory, int regular)
+{
+    struct stat file_before, link_before, dangling_before, after;
+    setup(fstat(regular, &file_before) == 0 &&
+        fstatat(directory, "link", &link_before, AT_SYMLINK_NOFOLLOW) == 0 &&
+        fstatat(directory, "dangling", &dangling_before, AT_SYMLINK_NOFOLLOW) == 0,
+        "capture native targets before owner requests");
+    unsigned int initial_calls = credential_calls;
+
+    /* Real and saved root IDs are not effective-root authority. These nine
+     * public entry/alias forms all request UID zero while EUID is 501. */
+    expect("fchown denies ordinary give-away", sys_fchown(regular, 0, -1), -EPERM);
+    expect("chown denies ordinary give-away", sys_chown("/file", 0, -1), -EPERM);
+    expect("fchownat denies give-away through a hard-link alias",
+        sys_fchownat(directory, "alias", 0, -1, 0), -EPERM);
+    expect("chown denies give-away through a followed symlink",
+        sys_chown("/link", 0, -1), -EPERM);
+    expect("lchown denies changing a symlink's owner",
+        sys_lchown("/link", 0, -1), -EPERM);
+    expect("lchown denies changing a dangling symlink's owner",
+        sys_lchown("/dangling", 0, -1), -EPERM);
+    expect("fchownat denies a no-follow dangling symlink owner request",
+        sys_fchownat(directory, "dangling", 0, -1, BSD_AT_SYMLINK_NOFOLLOW), -EPERM);
+    expect("absolute owner request ignores invalid directory fd before denial",
+        sys_fchownat(-1, "/file", 0, -1, 0), -EPERM);
+    expect("current-directory owner request reaches the same denial",
+        sys_fchownat(BSD_AT_FDCWD, "file", 0, -1, 0), -EPERM);
+    expect("each supplied owner request reads current effective credentials",
+        credential_calls - initial_calls, 9);
+
+    expect("real and saved root IDs do not permit another non-root owner",
+        sys_fchown(regular, 502, -1), -EPERM);
+    expect("a group argument does not bypass owner denial",
+        sys_fchown(regular, 0, 20), -EPERM);
+    expect("UID equal to EUID is not rejected by the necessary check",
+        sys_fchown(regular, 501, -1), 0);
+    credential_ids[0] = 501;
+    credential_ids[1] = 0;
+    credential_ids[2] = 501;
+    expect("effective root is not rejected despite ordinary real and saved IDs",
+        sys_fchown(regular, 502, -1), 0);
+    credential_ids[1] = 501;
+    expect("a later ordinary effective UID is read instead of cached root",
+        sys_fchown(regular, 502, -1), -EPERM);
+    credential_ids[1] = UINT32_MAX - 1;
+    expect("high unsigned UID is not mistaken for an error or unchanged sentinel",
+        sys_fchown(regular, (int)(UINT32_MAX - 1), -1), 0);
+    expect("different high unsigned owner remains denied",
+        sys_fchown(regular, (int)(UINT32_MAX - 2), -1), -EPERM);
+    credential_ids[1] = 501;
+    expect("a high unsigned requested owner is not the unchanged sentinel",
+        sys_fchown(regular, (int)(UINT32_MAX - 1), -1), -EPERM);
+
+    credential_status = -EIO;
+    expect("failed effective-UID read is preserved for descriptor request",
+        sys_fchown(regular, 0, -1), -EIO);
+    expect("failed effective-UID read is preserved for pathname request",
+        sys_chown("/file", 0, -1), -EIO);
+    expect("failed effective-UID read cannot approve a same-UID request",
+        sys_fchown(regular, 501, -1), -EIO);
+    credential_status = -EOPNOTSUPP;
+    /* The production UNIX03 table maps Linux EOPNOTSUPP to Darwin 102. */
+    expect("fchownat converts a credential transport error to Darwin errno",
+        sys_fchownat(directory, "alias", 0, -1, 0), -102);
+    expect("lchown preserves the same converted credential transport error",
+        sys_lchown("/dangling", 0, -1), -102);
+    credential_status = 1;
+    expect("unexpected positive transport status supplies no guest identity",
+        sys_fchown(regular, 0, -1), -EIO);
+
+    initial_calls = credential_calls;
+    credential_status = -EIO;
+    expect("unchanged owner does not require the new credential read",
+        sys_fchown(regular, -1, -1), 0);
+    expect("invalid fd remains EBADF before owner denial or transport failure",
+        sys_fchown(-1, 0, -1), -EBADF);
+    expect("missing name remains ENOENT before owner denial or transport failure",
+        sys_chown("/missing", 0, -1), -ENOENT);
+    expect("followed dangling link remains ENOENT before credential read",
+        sys_chown("/dangling", 0, -1), -ENOENT);
+    expect("invalid flags remain EINVAL before credential read",
+        sys_fchownat(directory, "file", 0, -1, BSD_AT_REMOVEDIR), -EINVAL);
+    expect("unchanged or invalid targets do not query the owner precheck",
+        credential_calls, initial_calls);
+    credential_status = 0;
+
+    setup(fstat(regular, &after) == 0, "read native regular target after requests");
+    expect("owner requests leave native regular ownership, mode, size and timestamps intact",
+        metadata_unchanged(&file_before, &after), 1);
+    setup(fstatat(directory, "link", &after, AT_SYMLINK_NOFOLLOW) == 0,
+        "read native symlink after requests");
+    expect("owner requests leave the native symlink unchanged",
+        metadata_unchanged(&link_before, &after), 1);
+    setup(fstatat(directory, "dangling", &after, AT_SYMLINK_NOFOLLOW) == 0,
+        "read native dangling link after requests");
+    expect("owner requests leave the native dangling link unchanged",
+        metadata_unchanged(&dangling_before, &after), 1);
+    char bytes[sizeof(contents)];
+    ssize_t count = pread(regular, bytes, sizeof(bytes), 0);
+    expect("owner requests leave file data intact", count == sizeof(contents) - 1 &&
+        !memcmp(bytes, contents, sizeof(contents) - 1), 1);
+    expect("the only credential operation was a read of effective UID",
+        invalid_credential_calls, 0);
+}
+
 int main(int argc, char** argv)
 {
     setup(argc == 2, "temporary fixture argument");
@@ -142,6 +284,10 @@ int main(int argc, char** argv)
 
     int regular = openat(directory, "file", O_CREAT | O_EXCL | O_RDWR, 0640);
     setup(regular >= 0, "create regular file");
+    setup(write(regular, contents, sizeof(contents) - 1) == sizeof(contents) - 1,
+        "write ordinary fixture data");
+    setup(linkat(directory, "file", directory, "alias", 0) == 0,
+        "create hard-link alias");
     setup(symlinkat("missing", directory, "dangling") == 0, "create dangling symlink");
     setup(symlinkat("loop", directory, "loop") == 0, "create looping symlink");
     setup(symlinkat("file", directory, "link") == 0, "create valid symlink");
@@ -188,7 +334,12 @@ int main(int argc, char** argv)
     too_long[sizeof(too_long) - 1] = 0;
     expect("chown rejects overlong input", sys_chown(too_long, -1, -1), -63);
 
+    owner_requests(directory, regular);
+
+    setup(unlinkat(directory, "alias", 0) == 0, "unlink hard-link alias");
     setup(unlinkat(directory, "file", 0) == 0, "unlink open file");
+    expect("fchown still denies give-away through a held unlinked object",
+        sys_fchown(regular, 0, -1), -EPERM);
     expect("fchown accepts held fd after last unlink", sys_fchown(regular, -1, -1), 0);
     setup(fstat(regular, &after) == 0, "read native metadata after input tests");
     expect("input tests preserve native owner", after.st_uid, before.st_uid);

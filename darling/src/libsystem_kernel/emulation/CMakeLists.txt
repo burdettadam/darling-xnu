@@ -128,6 +128,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/helper/misc/fdpath.c
 	src/xnu_syscall/bsd/helper/misc/fstore_passthrough.c
 	src/xnu_syscall/bsd/helper/misc/nofile_limit.c
+	src/xnu_syscall/bsd/helper/misc/ownership.c
 	src/xnu_syscall/bsd/helper/misc/posix_ipc_name.c
 	src/xnu_syscall/bsd/helper/misc/host_platform.c
 	src/xnu_syscall/bsd/helper/misc/platform_identity.c
@@ -444,10 +445,12 @@ add_test(NAME xnu_vchroot_paths
 	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/vchroot/run-host.sh" "${HOST_CC}")
 set_tests_properties(xnu_vchroot_paths PROPERTIES TIMEOUT 60)
 
-# Validate ownership-call inputs through the actual resolver and native stat.
+# Validate ownership-call inputs and necessary denial through the actual
+# resolver, native stat and a matching credential transport fixture.
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "x86_64")
 	add_test(NAME xnu_ownership_inputs
-		COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/ownership-inputs/run-host.sh" "${HOST_CC}")
+		COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/ownership-inputs/run-host.sh"
+			"${CMAKE_SOURCE_DIR}/src/external/darlingserver" "${HOST_CC}")
 	set_tests_properties(xnu_ownership_inputs PROPERTIES TIMEOUT 60)
 	# Compile the production attribute adapters against native file metadata.
 	add_test(NAME xnu_getattrlist_basic_metadata

@@ -6,14 +6,18 @@ if [ "$(uname -s):$(uname -m)" != Linux:x86_64 ]; then
 fi
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 emulation="$here/../../src/libsystem_kernel/emulation"
-compiler=${1:-cc}
+server=${1:?matching darlingserver source directory is required}
+compiler=${2:-cc}
 work=$(mktemp -d "${TMPDIR:-/tmp}/darling-ownership-inputs.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
-mkdir -p "$work/include/darling" "$work/darwin-errno/sys" "$work/fixture"
+mkdir -p "$work/include/darling" "$work/darwin-errno/sys" "$work/fixture" "$work/generated/darlingserver"
 ln -s "$emulation/include" "$work/include/darling/emulation"
 ln -s "$here/../../../bsd/sys/errno.h" "$work/darwin-errno/sys/errno.h"
+python3 "$server/scripts/generate-rpc-wrappers.py" \
+    "$work/generated/darlingserver/rpc.h" "$work/rpc-internal.h" \
+    "$work/rpc.c" darlingserver/rpc.h
 set -- -D_GNU_SOURCE -std=gnu11 -Wall -Wextra -g -O1 \
-    -I"$work/include" -I"$here/include"
+    -I"$work/include" -I"$here/include" -isystem "$work/generated" -isystem "$server/include"
 if [ "${OWNERSHIP_INPUTS_SANITIZE:-0}" = 1 ]; then
     set -- "$@" -fsanitize=address,undefined -fno-omit-frame-pointer
 fi
@@ -30,6 +34,8 @@ for source in fstat fstatat; do
     "$compiler" "$@" -isystem "$work/darwin-errno" \
         -c "$emulation/src/xnu_syscall/bsd/impl/stat/$source.c" -o "$work/$source.o"
 done
+"$compiler" "$@" -Werror -isystem "$work/darwin-errno" \
+    -c "$emulation/src/xnu_syscall/bsd/helper/misc/ownership.c" -o "$work/ownership.o"
 "$compiler" "$@" -c "$emulation/src/xnu_syscall/bsd/helper/misc/common_at.c" -o "$work/common_at.o"
 # Keep the resolver's preexisting test-mode warnings separate from strict
 # fixture diagnostics; no production resolver code is replaced by a mock.
