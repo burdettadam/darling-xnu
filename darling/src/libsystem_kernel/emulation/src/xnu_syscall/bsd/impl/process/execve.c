@@ -27,6 +27,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/host_platform.h>
 
 #include <darlingserver/rpc.h>
+#include <darlingserver/exec-transition.h>
 
 
 #undef memcpy
@@ -166,17 +167,22 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 	struct vchroot_expand_args vc;
 	char mldr_path[4096];
 	uint64_t mldr_path_length;
+	uint32_t exec_protocol_version = 0;
+	dserver_exec_transition_t exec_transition = {0, 0};
 	const char* path_to_exec = vc.path;
 	// referenced from the new environment until the execve below, so they
 	// must not be scoped to the block that fills them in
 	char mldr_lifetime_pipe_env[32] = { '\0' };
 	char mldr_nofile_env[48] = { '\0' };
+	char mldr_exec_env[sizeof(DSERVER_EXEC_ENV_PREFIX) + DSERVER_EXEC_TRANSITION_TEXT_SIZE] = DSERVER_EXEC_ENV_PREFIX;
 	char android_ld_env[3 * 4096] = { '\0' };
 
-	ret = dserver_rpc_mldr_path(mldr_path, sizeof(mldr_path), &mldr_path_length);
+	ret = dserver_rpc_mldr_path(mldr_path, sizeof(mldr_path), &mldr_path_length, &exec_protocol_version);
 	if (ret < 0) {
 		return errno_linux_to_bsd(ret);
 	}
+	if (exec_protocol_version != DSERVER_EXEC_PROTOCOL_VERSION) return -EPROTONOSUPPORT;
+	if (mldr_path_length >= sizeof(mldr_path)) return -ENAMETOOLONG;
 
 	vc.flags = VCHROOT_FOLLOW;
 	vc.dfd = get_perthread_wd();
@@ -194,10 +200,9 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 		return fd;
 
 	ret = sys_read_nocancel(fd, shebang, sizeof(shebang));
+	close_internal(fd);
 	if (ret < 0)
 		return ret;
-
-	close_internal(fd);
 
 	bool is_script = false;
 	bool is_macho = false;
@@ -333,7 +338,7 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 			while (envp[len]) len++;
 		}
 
-		const int new_env_count = (have_nofile_env ? 3 : 2) + add_android_ld;
+		const int new_env_count = (have_nofile_env ? 4 : 3) + add_android_ld;
 
 		// allocate a new envp and env0, env1 (+1 for trailing NULL)
 		modenvp = (const char**)__builtin_alloca(sizeof(void*) * (len + new_env_count + 1));
@@ -345,6 +350,8 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 		int env_idx = 0;
 		modenvp[env_idx++] = buf;
 		modenvp[env_idx++] = mldr_lifetime_pipe_env;
+		// The value is filled after checkout returns the exact operation ID.
+		modenvp[env_idx++] = mldr_exec_env;
 		if (add_android_ld)
 			modenvp[env_idx++] = android_ld_env;
 		if (have_nofile_env)
@@ -354,6 +361,9 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 		if (envp) {
 			for (int i = 0; i < len; i++)
 			{
+				// Only this invocation's checkout may supply the private carrier.
+				if (dserver_exec_transition_is_env(envp[i]))
+					continue;
 				// replaced by the entry that android_ld_library_path built from it
 				if (add_android_ld && env_has_name(envp[i], "LD_LIBRARY_PATH"))
 					continue;
@@ -385,12 +395,26 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 		return errno_linux_to_bsd(ret);
 
 	// send a copy of the read end to the server (along with whether or not we're executing another Darling-managed binary)
-	ret = dserver_rpc_checkout(dserver_execve_pipe[0], is_script || is_macho);
-	if (ret < 0)
+	ret = dserver_rpc_checkout(dserver_execve_pipe[0], is_script || is_macho,
+		&exec_transition.attempt, &exec_transition.process_identity);
+	if (ret < 0) {
+		// A transport error may follow server preparation. Cancellation uses
+		// this call's pipe and cannot retire another image's operation.
+		sys_write_nocancel(dserver_execve_pipe[1], "\x01", 1);
+		close_internal(dserver_execve_pipe[0]);
+		close_internal(dserver_execve_pipe[1]);
 		return errno_linux_to_bsd(ret);
+	}
 
 	// close the read end for ourselves
 	close_internal(dserver_execve_pipe[0]);
+	if ((is_script || is_macho) && !dserver_exec_transition_format(
+		mldr_exec_env + sizeof(DSERVER_EXEC_ENV_PREFIX) - 1,
+		sizeof(mldr_exec_env) - (sizeof(DSERVER_EXEC_ENV_PREFIX) - 1), &exec_transition)) {
+		sys_write_nocancel(dserver_execve_pipe[1], "\x01", 1);
+		close_internal(dserver_execve_pipe[1]);
+		return -EPROTO;
+	}
 
 	LINUX_SYSCALL(__NR_rt_sigprocmask, 0 /* LINUX_SIG_BLOCK */,
 			&set, NULL, sizeof(linux_sigset_t));
