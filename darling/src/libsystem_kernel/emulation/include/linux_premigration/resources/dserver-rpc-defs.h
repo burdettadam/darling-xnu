@@ -7,6 +7,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/network/sendto.h>
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/duct_errno.h>
+#include <darling/emulation/conversion/network/duct.h>
 #include <darling/emulation/conversion/network/getsockopt.h>
 #include <darling/emulation/other/mach/lkm.h>
 #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
@@ -49,6 +50,8 @@ struct linux_sockaddr_un {
 	})
 #define DSERVER_RPC_HOOKS_SOL_SOCKET LINUX_SOL_SOCKET
 #define DSERVER_RPC_HOOKS_SCM_RIGHTS 1
+#define DSERVER_RPC_HOOKS_MSG_TRUNC LINUX_MSG_TRUNC
+#define DSERVER_RPC_HOOKS_MSG_CTRUNC LINUX_MSG_CTRUNC
 #define DSERVER_RPC_HOOKS_CMSG_LEN LINUX_CMSG_LEN
 #define DSERVER_RPC_HOOKS_CMSG_DATA(cmsghdr) (&(cmsghdr)->cmsg_data[0])
 #define DSERVER_RPC_HOOKS_ATTRIBUTE static
