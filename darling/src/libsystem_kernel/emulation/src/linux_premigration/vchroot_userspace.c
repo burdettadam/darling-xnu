@@ -25,6 +25,7 @@
 #	define LINUX_ELOOP ELOOP
 #	define LINUX_ENAMETOOLONG ENAMETOOLONG
 #	define LINUX_ENOTDIR ENOTDIR
+#	define LINUX_EINVAL EINVAL
 
 #	define LINUX_S_IFMT S_IFMT
 #	define LINUX_S_IFLNK S_IFLNK
@@ -562,7 +563,8 @@ static bool vch_plain(const char* path, bool in_prefix)
 
 // resolve `path` (absolute, in the prefix or in the real root): the Linux path in `out` and its length,
 // -LINUX_ENOENT, or VCH_FALLBACK (or another negative error) for "use the walk"
-static int vch_resolve(const char* path, bool in_prefix, bool follow, char* out, int outsize)
+static int vch_resolve(const char* path, bool in_prefix, bool follow, char* out, int outsize,
+		int* object_fd)
 {
 	struct vch_open_how how = {
 		.flags = VCH_O_PATH | VCH_O_CLOEXEC | (follow ? 0 : VCH_O_NOFOLLOW),
@@ -590,26 +592,34 @@ static int vch_resolve(const char* path, bool in_prefix, bool follow, char* out,
 #else
 	int rv = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, buf, out, outsize - 1);
 #endif
-	LINUX_SYSCALL(__NR_close, fd);
 	if (rv <= 0 || rv >= outsize - 1)
-		return VCH_FALLBACK;
+		goto fallback;
 	out[rv] = '\0';
 	if (in_prefix)
 	{
 		// must be the prefix or below it, and not inside its /proc or /Volumes/SystemRoot mounts
 		if (rv < prefix_path_len || strncmp(out, prefix_path, prefix_path_len) != 0 ||
 			(out[prefix_path_len] != '/' && out[prefix_path_len] != '\0'))
-			return VCH_FALLBACK;
+			goto fallback;
 		const char* rest = out + prefix_path_len;
 		if ((strncmp(rest, "/proc", 5) == 0 && (rest[5] == '/' || rest[5] == '\0')) ||
 			(rest[0] == '/' && vch_is_exit_component(rest + 1)))
-			return VCH_FALLBACK;
+			goto fallback;
 	}
+	if (object_fd)
+		*object_fd = fd;
+	else
+		LINUX_SYSCALL(__NR_close, fd);
 	return rv;
+
+fallback:
+	LINUX_SYSCALL(__NR_close, fd);
+	return VCH_FALLBACK;
 }
 
 // true if it produced the result (ctxt->current_path, *out_rv); false: run the walk as before
-static bool vchroot_fast(struct context* ctxt, const char* input_path, int* out_rv)
+static bool vchroot_fast(struct context* ctxt, const char* input_path, int* out_rv,
+		int* object_fd)
 {
 	char path[4096];
 	bool in_prefix;
@@ -660,7 +670,8 @@ static bool vchroot_fast(struct context* ctxt, const char* input_path, int* out_
 	if (!vch_plain(path, in_prefix))
 		return false;
 
-	int rv = vch_resolve(path, in_prefix, ctxt->follow, ctxt->current_path, sizeof(ctxt->current_path));
+	int rv = vch_resolve(path, in_prefix, ctxt->follow, ctxt->current_path,
+			sizeof(ctxt->current_path), object_fd);
 	if (rv >= 0)
 	{
 		if (rv == 1 && ctxt->current_path[0] == '/')
@@ -679,7 +690,8 @@ static bool vchroot_fast(struct context* ctxt, const char* input_path, int* out_
 
 
 // allow_fast false runs the component walk only; *used_fast (optional) tells whether the fast path produced the result
-static int vchroot_expand_ex(struct vchroot_expand_args* args, bool allow_fast, bool* used_fast)
+static int vchroot_expand_internal(struct vchroot_expand_args* args, bool allow_fast,
+		bool* used_fast, unsigned int final_flags, int* object_fd)
 {
 	struct context ctxt;
 
@@ -762,7 +774,12 @@ static int vchroot_expand_ex(struct vchroot_expand_args* args, bool allow_fast, 
 	}
 
 	int rv;
-	bool fast = allow_fast && vchroot_fast(&ctxt, input_path, &rv);
+	// /.nofollow/ changes expansion, but the existing consuming syscall still
+	// chooses whether the last native link is followed. If those policies differ,
+	// complete the compatibility walk before binding; do not follow a diagnostic
+	// pathname after publishing an object from the fast path.
+	bool fast = allow_fast && (!object_fd || ctxt.follow == !!(final_flags & VCHROOT_FOLLOW)) &&
+		vchroot_fast(&ctxt, input_path, &rv, object_fd);
 	if (used_fast)
 		*used_fast = fast;
 	if (!fast)
@@ -771,13 +788,35 @@ static int vchroot_expand_ex(struct vchroot_expand_args* args, bool allow_fast, 
 		strcpy(args->path, ctxt.current_path);
 	else
 		strcpy(args->path, "/");
+	if (rv == 0 && object_fd && !fast)
+	{
+		int fd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, args->path,
+			VCH_O_PATH | VCH_O_CLOEXEC | ((final_flags & VCHROOT_FOLLOW) ? 0 : VCH_O_NOFOLLOW));
+		if (fd < 0)
+			return fd;
+		*object_fd = fd;
+	}
 
 	return rv;
+}
+
+static int vchroot_expand_ex(struct vchroot_expand_args* args, bool allow_fast, bool* used_fast)
+{
+	return vchroot_expand_internal(args, allow_fast, used_fast, 0, NULL);
 }
 
 int vchroot_expand(struct vchroot_expand_args* args)
 {
 	return vchroot_expand_ex(args, true, NULL);
+}
+
+int vchroot_resolve(struct vchroot_expand_args* args, unsigned int final_flags)
+{
+	if (final_flags & ~VCHROOT_FOLLOW)
+		return -LINUX_EINVAL;
+	int fd = -1;
+	int rv = vchroot_expand_internal(args, true, NULL, final_flags, &fd);
+	return rv < 0 ? rv : fd;
 }
 
 static int vchroot_run(const char* input_path, struct context* ctxt)

@@ -13,10 +13,13 @@
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 
 
-long sys_fstatat(int fd, const char* path, struct stat* stat, int flag)
+// Both stat ABIs use one held object for native metadata and BSD flags. A
+// pathname produced during compatibility expansion is never reopened after
+// vchroot_resolve has returned its descriptor.
+static int resolved_stat(int fd, const char* path, int flag,
+		struct linux_stat* lstat, unsigned int* bsd_flags)
 {
 	int ret;
-	struct linux_stat lstat;
 	int linux_flags;
 
 	if (!path)
@@ -31,67 +34,58 @@ long sys_fstatat(int fd, const char* path, struct stat* stat, int flag)
 	if (length == sizeof(vc.path))
 		return -ENAMETOOLONG;
 	memcpy(vc.path, path, length + 1);
-	ret = vchroot_expand(&vc);
-	if (ret < 0)
-		return errno_linux_to_bsd(ret);
-
 	linux_flags = atflags_bsd_to_linux(flag);
-	if (linux_flags == LINUX_AT_INVALID)
+	if (linux_flags == LINUX_AT_INVALID ||
+		(linux_flags & ~(LINUX_AT_SYMLINK_NOFOLLOW | LINUX_AT_EMPTY_PATH)))
+	{
+		// Preserve the old precedence: expansion errors precede invalid flags,
+		// while the final native lookup follows them. common_at also translates
+		// flags for non-stat calls (e.g. REMOVEDIR), which fstatat rejects.
+		ret = vchroot_expand(&vc);
+		if (ret < 0)
+			return errno_linux_to_bsd(ret);
 		return -EINVAL;
+	}
 
-#ifdef __NR_newfstatat
-	ret = LINUX_SYSCALL(__NR_newfstatat, vc.dfd, vc.path, &lstat, linux_flags);
+	int object_fd = vchroot_resolve(&vc,
+		(linux_flags & LINUX_AT_SYMLINK_NOFOLLOW) ? 0 : VCHROOT_FOLLOW);
+	if (object_fd < 0)
+		return errno_linux_to_bsd(object_fd);
+
+#ifdef __NR_fstat64
+	ret = LINUX_SYSCALL(__NR_fstat64, object_fd, lstat);
 #else
-	ret = LINUX_SYSCALL(__NR_fstatat64, vc.dfd, vc.path, &lstat, linux_flags);
+	ret = LINUX_SYSCALL(__NR_fstat, object_fd, lstat);
 #endif
+	if (ret == 0)
+		*bsd_flags = darling_bsdflags_applies(lstat->st_mode) ? darling_bsdflags_get_fd(object_fd) : 0;
+	LINUX_SYSCALL(__NR_close, object_fd);
 
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
+	return 0;
+}
 
+long sys_fstatat(int fd, const char* path, struct stat* stat, int flag)
+{
+	struct linux_stat lstat;
+	unsigned int bsd_flags;
+	int ret = resolved_stat(fd, path, flag, &lstat, &bsd_flags);
+	if (ret < 0)
+		return ret;
 	stat_linux_to_bsd(&lstat, stat);
-	if (darling_bsdflags_applies(lstat.st_mode))
-		stat_set_flags(stat, darling_bsdflags_get_at(vc.dfd, vc.path, linux_flags & LINUX_AT_SYMLINK_NOFOLLOW));
-
+	stat_set_flags(stat, bsd_flags);
 	return 0;
 }
 
 long sys_fstatat64(int fd, const char* path, darling_stat64_t* stat, int flag)
 {
-	int ret;
 	struct linux_stat lstat;
-	int linux_flags;
-
-	if (!path)
-		return -EFAULT;
-
-	struct vchroot_expand_args vc;
-	vc.flags = (flag & (BSD_AT_SYMLINK_NOFOLLOW | BSD_AT_SYMLINK_NOFOLLOW_ANY)) ? 0 : VCHROOT_FOLLOW;
-	vc.dfd = atfd(fd);
-
-	size_t length = strnlen(path, sizeof(vc.path));
-	if (length == sizeof(vc.path))
-		return -ENAMETOOLONG;
-	memcpy(vc.path, path, length + 1);
-	ret = vchroot_expand(&vc);
+	unsigned int bsd_flags;
+	int ret = resolved_stat(fd, path, flag, &lstat, &bsd_flags);
 	if (ret < 0)
-		return errno_linux_to_bsd(ret);
-
-	linux_flags = atflags_bsd_to_linux(flag);
-	if (linux_flags == LINUX_AT_INVALID)
-		return -EINVAL;
-
-#ifdef __NR_newfstatat
-	ret = LINUX_SYSCALL(__NR_newfstatat, vc.dfd, vc.path, &lstat, linux_flags);
-#else
-	ret = LINUX_SYSCALL(__NR_fstatat64, vc.dfd, vc.path, &lstat, linux_flags);
-#endif
-
-	if (ret < 0)
-		return errno_linux_to_bsd(ret);
-
+		return ret;
 	stat_linux_to_bsd64(&lstat, stat);
-	if (darling_bsdflags_applies(lstat.st_mode))
-		stat_set_flags64(stat, darling_bsdflags_get_at(vc.dfd, vc.path, linux_flags & LINUX_AT_SYMLINK_NOFOLLOW));
-
+	stat_set_flags64(stat, bsd_flags);
 	return 0;
 }

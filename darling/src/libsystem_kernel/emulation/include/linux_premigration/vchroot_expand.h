@@ -22,6 +22,19 @@ struct vchroot_unexpand_args
 };
 
 int vchroot_expand(struct vchroot_expand_args* args);
+
+// Resolve an existing object and return an owned O_PATH | O_CLOEXEC descriptor,
+// or a negative Linux errno. final_flags is 0 or VCHROOT_FOLLOW and describes
+// the consuming operation's final-link policy, independently of expansion
+// (notably the existing /.nofollow/ compatibility path). args->path remains a
+// diagnostic path; do not reopen it after a descriptor is returned. The caller
+// must close the descriptor, including after a later metadata failure.
+//
+// The admitted fast path retains its openat2 object. The compatibility walk
+// binds its completed path once; its intermediate lookups are not atomic or
+// descriptor-pinned. This interface provides neither ownership authority nor a
+// guest-managed/host classification.
+int vchroot_resolve(struct vchroot_expand_args* args, unsigned int final_flags);
 int vchroot_unexpand(struct vchroot_unexpand_args* args);
 int vchroot_fdpath(struct vchroot_fdpath_args* args);
 

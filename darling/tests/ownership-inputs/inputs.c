@@ -83,6 +83,7 @@ long linux_syscall(long a1, long a2, long a3, long a4, long a5, long a6, int nr)
     case SYS_getxattr:
     case SYS_lgetxattr:
     case SYS_fgetxattr:
+    case SYS_close: /* release the stat adapter's owned O_PATH reference */
         break;
     default:
         ++forbidden_native_calls;

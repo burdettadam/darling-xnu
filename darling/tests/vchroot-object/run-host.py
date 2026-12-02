@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Compile actual XNU resolver/metadata sources against bounded native controls."""
+import argparse
+import os
+from pathlib import Path
+import platform
+import re
+import shlex
+import subprocess
+import tempfile
+
+
+def function(source, name):
+    match = re.search(r"^void\s+" + re.escape(name) + r"\s*\(", source, re.M)
+    if not match:
+        raise ValueError("Missing production function: " + name)
+    opening = source.index("{", match.start())
+    depth = 1
+    end = opening + 1
+    while depth:
+        if source[end] == "{":
+            depth += 1
+        elif source[end] == "}":
+            depth -= 1
+        end += 1
+    return source[match.start():end] + "\n"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--baseline", help="read production bodies from this git revision")
+    parser.add_argument("--sanitize", action="store_true")
+    parser.add_argument("--cc", default=os.environ.get("CC_FOR_BUILD", "cc"))
+    args = parser.parse_args()
+    if platform.system() != "Linux" or platform.machine() != "x86_64":
+        print("BLOCKED: native metadata controls require Linux x86_64", flush=True)
+        return 2
+    here = Path(__file__).resolve().parent
+    checkout = here.parents[2]
+    emulation = checkout / "darling/src/libsystem_kernel/emulation"
+
+    def read(relative):
+        if args.baseline:
+            return subprocess.run(["git", "show", args.baseline + ":" + relative],
+                                  cwd=checkout, check=True, capture_output=True,
+                                  text=True, timeout=20).stdout
+        return (checkout / relative).read_text()
+
+    source_prefix = "darling/src/libsystem_kernel/emulation/"
+    with tempfile.TemporaryDirectory(prefix="darling-vchroot-object-") as temporary:
+        work = Path(temporary)
+        (work / "fixture").mkdir()
+        (work / "include/darling").mkdir(parents=True)
+        (work / "include/darling/emulation").symlink_to(emulation / "include")
+        override = work / "override/darling/emulation/linux_premigration"
+        override.mkdir(parents=True)
+        (override / "vchroot_expand.h").write_text(read(source_prefix + "include/linux_premigration/vchroot_expand.h"))
+        (work / "darwin-errno/sys").mkdir(parents=True)
+        (work / "darwin-errno/sys/errno.h").write_text(read("bsd/sys/errno.h"))
+        resolver = read(source_prefix + "src/linux_premigration/vchroot_userspace.c")
+        has_owned = bool(re.search(r"^int vchroot_resolve\(", resolver, re.M))
+        (work / "resolver-body.c").write_text(resolver)
+        for name in ("name_equivalence.c", "name_equivalence.h", "unicode_decomposition.h"):
+            (work / name).write_text(read(source_prefix + "src/linux_premigration/" + name))
+        wrapper = r'''
+#undef _GNU_SOURCE
+#define TEST 1
+#include "name_equivalence.c"
+#define main fixture_resolver_cli
+#include "resolver-body.c"
+#undef main
+int fixture_set_root(int fd) { return __darling_vchroot(fd); }
+void fixture_force_walk(int force) { vch_fast_off = force; }
+void fixture_release_root(void) { vch_prefix_fd_reset(); }
+int fixture_legacy_expand(struct vchroot_expand_args* args) { return vchroot_expand(args); }
+'''
+        if has_owned:
+            wrapper += r'''
+int fixture_has_owned(void) { return 1; }
+int fixture_owned_resolve(struct vchroot_expand_args* args, unsigned int flags) {
+    return vchroot_resolve(args, flags);
+}
+int fixture_owned_detail(struct vchroot_expand_args* args, unsigned int flags, int* used) {
+    bool fast = false;
+    int fd = -1;
+    int result = vchroot_expand_internal(args, true, &fast, flags, &fd);
+    *used = fast;
+    return result < 0 ? result : fd;
+}
+'''
+        else:
+            wrapper += r'''
+int fixture_has_owned(void) { return 0; }
+int fixture_owned_resolve(struct vchroot_expand_args* args, unsigned int flags) {
+    (void)args; (void)flags; return -ENOSYS;
+}
+int fixture_owned_detail(struct vchroot_expand_args* args, unsigned int flags, int* used) {
+    (void)args; (void)flags; *used = 0; return -ENOSYS;
+}
+'''
+        (work / "resolver.c").write_text(wrapper)
+        adapters = []
+        for name in ("stat", "lstat", "fstatat"):
+            destination = work / (name + ".c")
+            destination.write_text(read(source_prefix + "src/xnu_syscall/bsd/impl/stat/" + name + ".c"))
+            adapters.append(destination)
+        for name, relative in (("errno", "src/conversion/errno.c"),
+                               ("common-at", "src/xnu_syscall/bsd/helper/misc/common_at.c")):
+            (work / (name + ".c")).write_text(read(source_prefix + relative))
+        conversion = read(source_prefix + "src/conversion/stat/common.c")
+        converter = '''#include "guest-stat.h"
+#define stat vch_guest_stat
+#define stat64 vch_guest_stat64
+#include <darling/emulation/conversion/stat/common.h>
+long sys_getuid(void);
+long sys_getgid(void);
+static unsigned long long dev_linux_to_bsd(unsigned long long value) { return value; }
+#define S_ISCHR(mode) (((mode) & 0170000) == 0020000)
+#define S_ISBLK(mode) (((mode) & 0170000) == 0060000)
+'''
+        converter += "\n".join(function(conversion, name) for name in (
+            "stat_linux_to_bsd", "stat_linux_to_bsd64", "stat_set_flags", "stat_set_flags64"))
+        (work / "conversion.c").write_text(converter)
+        compiler = shlex.split(args.cc)
+        flags = ["-D_GNU_SOURCE", "-std=gnu11", "-Wall", "-Wextra", "-g", "-O1",
+                 "-I" + str(work / "override"), "-I" + str(work / "include"),
+                 "-I" + str(here), "-I" + str(here.parent / "ownership-inputs/include")]
+        if args.sanitize:
+            flags += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+        objects = []
+
+        def compile_file(source, extra=()):
+            output = work / (source.stem + ".o")
+            subprocess.run(compiler + flags + list(extra) + ["-c", str(source), "-o", str(output)],
+                           check=True, timeout=30)
+            objects.append(output)
+
+        darwin = ["-isystem", str(work / "darwin-errno"), "-D__DARWIN_UNIX03=1"]
+        compile_file(work / "errno.c", darwin + ["-Wno-override-init", "-Wno-sign-compare"])
+        for source in adapters:
+            # The historical lstat body uses strcpy without including its
+            # declaration; supply the host prototype, without changing it.
+            compile_file(source, darwin + ["-include", "string.h", "-Dvchroot_expand=observed_expand",
+                         "-Dvchroot_resolve=observed_resolve"])
+        compile_file(work / "common-at.c", ["-Werror"])
+        compile_file(work / "conversion.c", ["-Werror"])
+        # These warnings predate this increment in the complete TEST-mode resolver.
+        compile_file(work / "resolver.c", ["-Wno-unused-parameter", "-Wno-sign-compare", "-Wno-cpp"])
+        compile_file(here / "host.c", ["-Werror"])
+        subprocess.run(compiler + flags + [str(path) for path in objects] + ["-o", str(work / "test")],
+                       check=True, timeout=30)
+        result = subprocess.run([str(work / "test"), str(work / "fixture")], timeout=20)
+        return result.returncode
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print("FAIL: vchroot metadata driver: " + str(error), flush=True)
+        raise SystemExit(2)

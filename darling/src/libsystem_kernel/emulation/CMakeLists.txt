@@ -448,6 +448,12 @@ set_tests_properties(xnu_vchroot_paths PROPERTIES TIMEOUT 60)
 # Validate ownership-call inputs and necessary denial through the actual
 # resolver, native stat and a matching credential transport fixture.
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "x86_64")
+	# Complete metadata adapters retain the resolver's opened object through
+	# native stat and BSD-file-flag collection, with unchanged owner conversion.
+	add_test(NAME xnu_vchroot_object_metadata
+		COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/vchroot-object/run-host.py"
+			--cc "${HOST_CC}")
+	set_tests_properties(xnu_vchroot_object_metadata PROPERTIES TIMEOUT 60 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 	add_test(NAME xnu_ownership_inputs
 		COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/ownership-inputs/run-host.sh"
 			"${CMAKE_SOURCE_DIR}/src/external/darlingserver" "${HOST_CC}")
@@ -457,6 +463,7 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_HOST_SYSTEM_PROCESSOR STREQ
 		COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/getattrlist-basic-metadata/run-host.sh" "${HOST_CC}")
 	set_tests_properties(xnu_getattrlist_basic_metadata PROPERTIES TIMEOUT 60)
 else()
+	message(STATUS "xnu_vchroot_object_metadata not registered: its host fixture requires Linux x86_64")
 	message(STATUS "xnu_ownership_inputs not registered: its host fixture requires Linux x86_64")
 	message(STATUS "xnu_getattrlist_basic_metadata not registered: its host fixture requires Linux x86_64")
 endif()
