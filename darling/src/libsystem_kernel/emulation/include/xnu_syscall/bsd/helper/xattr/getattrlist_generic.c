@@ -25,7 +25,8 @@
 	0x00000008 | 0x00000200 | 0x00000400 | 0x00000800 | 0x00001000 | \
 	0x00008000 | 0x00010000 | 0x00020000 | 0x00040000 | \
 	0x00200000 | 0x02000000 | 0x08000000)
-#define COMMON_LEGACY_SUPPORTED (ATTR_CMN_FNDRINFO | ATTR_CMN_OBJTAG | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE)
+#define COMMON_STAT_SCALARS (ATTR_CMN_OWNERID | ATTR_CMN_GRPID | ATTR_CMN_ACCESSMASK)
+#define COMMON_LEGACY_SUPPORTED (ATTR_CMN_FNDRINFO | ATTR_CMN_OBJTAG | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE | COMMON_STAT_SCALARS)
 // bsd/sys/attr.h. ATTR_VOL_VALIDMASK is 0xF0FFFFFF; the bits between 0x00800000 and 0x10000000 are not attributes.
 #define ATTR_VOL_FSTYPE 0x00000001
 #define ATTR_VOL_MOUNTPOINT 0x00001000
@@ -60,6 +61,9 @@
 #define ATTR_CMN_NAME 0x00000001
 #define ATTR_CMN_OBJTYPE 0x00000008
 #define ATTR_CMN_FNDRINFO 0x4000
+#define ATTR_CMN_OWNERID 0x00008000
+#define ATTR_CMN_GRPID 0x00010000
+#define ATTR_CMN_ACCESSMASK 0x00020000
 #define ATTR_FILE_RSRCLENGTH 0x1000
 #define ATTR_CMN_OBJTAG 0x00000010
 #define ATTR_CMN_RETURNED_ATTRS 0x80000000
@@ -161,7 +165,7 @@ static const struct attr_width common_attr_widths[] = {
 	{ 0x00000040, 8 }, { 0x00000080, 8 }, { 0x00000100, 4 },
 	{ 0x00000200, 16 }, { 0x00000400, 16 }, { 0x00000800, 16 },
 	{ 0x00001000, 16 }, { 0x00002000, 16 }, { ATTR_CMN_FNDRINFO, 32 },
-	{ 0x00008000, 4 }, { 0x00010000, 4 }, { 0x00020000, 4 },
+	{ ATTR_CMN_OWNERID, 4 }, { ATTR_CMN_GRPID, 4 }, { ATTR_CMN_ACCESSMASK, 4 },
 	{ 0x00040000, 4 }, { 0x00080000, 4 }, { 0x00100000, 4 },
 	{ 0x00200000, 4 }, { 0x00400000, 8 }, { 0x00800000, 16 },
 	{ 0x01000000, 16 }, { 0x02000000, 8 }, { 0x04000000, 8 },
@@ -220,6 +224,27 @@ static int attribute_host_fdpath(int fd, char* output, __SIZE_TYPE__ capacity);
 static void pack_uint64(char* destination, uint64_t value)
 {
 	memcpy(destination, &value, sizeof(value));
+}
+
+// These stat-backed scalars have the same layout in both request forms.
+static char* attribute_pack_stat_scalars(uint32_t packed, const struct linux_stat* st, char* next)
+{
+	if (packed & ATTR_CMN_OWNERID) {
+		uint32_t value = st->st_uid;
+		memcpy(next, &value, sizeof(value));
+		next += sizeof(value);
+	}
+	if (packed & ATTR_CMN_GRPID) {
+		uint32_t value = st->st_gid;
+		memcpy(next, &value, sizeof(value));
+		next += sizeof(value);
+	}
+	if (packed & ATTR_CMN_ACCESSMASK) {
+		uint32_t value = st->st_mode;
+		memcpy(next, &value, sizeof(value));
+		next += sizeof(value);
+	}
+	return next;
 }
 
 // ATTR_VOL_UUID. Linux gives no persistent volume identity here, so build a
@@ -724,6 +749,7 @@ rv = LINUX_SYSCALL(__NR_fstatat64, vc.dfd, vc.path, &fileStat,
 			spaceNeeded += sizeof(uint32_t); // fsobj_tag_t
 		if (alist->commonattr & ATTR_CMN_FNDRINFO)
 			spaceNeeded += 32;
+		spaceNeeded += packed_width(alist->commonattr & COMMON_STAT_SCALARS, common_attr_widths);
 		if (packedDir & ATTR_DIR_ENTRYCOUNT)
 			spaceNeeded += sizeof(uint32_t);
 		if (packedFile & ATTR_FILE_RSRCLENGTH)
@@ -824,12 +850,8 @@ rv = LINUX_SYSCALL(__NR_fstatat64, vc.dfd, vc.path, &fileStat,
 					returned[0] &= ~ATTR_CMN_FNDRINFO;
 					continue;
 				}
-			} else if (width->bit == 0x00008000) {
-				*((uint32_t*)next) = fileStat.st_uid;
-			} else if (width->bit == 0x00010000) {
-				*((uint32_t*)next) = fileStat.st_gid;
-			} else if (width->bit == 0x00020000) {
-				*((uint32_t*)next) = fileStat.st_mode;
+			} else if (width->bit & COMMON_STAT_SCALARS) {
+				attribute_pack_stat_scalars(width->bit, &fileStat, next);
 			} else if (width->bit == 0x00040000) {
 				*((uint32_t*)next) = bsdFlags;
 			} else if (width->bit == 0x00080000 || width->bit == 0x00100000) {
@@ -946,6 +968,7 @@ rv = LINUX_SYSCALL(__NR_fstatat64, vc.dfd, vc.path, &fileStat,
 			memset(next, 0, 32);
 		next += 32;
 	}
+	next = attribute_pack_stat_scalars(alist->commonattr, &fileStat, next);
 	if (packedVolume) {
 		// the text of the strings follows the common name's, if there is any
 		char* variable = ourBuffer + fixedSize;

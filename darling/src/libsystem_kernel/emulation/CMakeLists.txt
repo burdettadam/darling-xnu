@@ -449,8 +449,13 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_HOST_SYSTEM_PROCESSOR STREQ
 	add_test(NAME xnu_ownership_inputs
 		COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/ownership-inputs/run-host.sh" "${HOST_CC}")
 	set_tests_properties(xnu_ownership_inputs PROPERTIES TIMEOUT 60)
+	# Compile the production attribute adapters against native file metadata.
+	add_test(NAME xnu_getattrlist_basic_metadata
+		COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/getattrlist-basic-metadata/run-host.sh" "${HOST_CC}")
+	set_tests_properties(xnu_getattrlist_basic_metadata PROPERTIES TIMEOUT 60)
 else()
 	message(STATUS "xnu_ownership_inputs not registered: its host fixture requires Linux x86_64")
+	message(STATUS "xnu_getattrlist_basic_metadata not registered: its host fixture requires Linux x86_64")
 endif()
 
 # Compile the actual syscall adapters with a generated matching RPC interface
