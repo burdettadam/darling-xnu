@@ -155,6 +155,16 @@ static int android_ld_library_path(char* out, size_t size, const char* mldr_path
 	return 1;
 }
 
+static void retire_exec_checkout(const dserver_exec_transition_t* transition)
+{
+	if (!transition->process_identity || !transition->attempt)
+		return;
+	// The matching server retires this issued attempt before acknowledging.
+	// A failed transport cannot replace the original exec error; the listener
+	// has already been notified and remains the asynchronous fallback.
+	(void)dserver_rpc_exec_cancel(transition->process_identity, transition->attempt);
+}
+
 long sys_execve(const char* fname, const char** argvp, const char** envp)
 {
 	int ret;
@@ -173,7 +183,7 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 	const char* path_to_exec = vc.path;
 	// referenced from the new environment until the execve below, so they
 	// must not be scoped to the block that fills them in
-	char mldr_lifetime_pipe_env[32] = { '\0' };
+	char mldr_lifetime_pipe_env[sizeof("__mldr_lifetime_pipe=") + DSERVER_EXEC_IMAGE_TEXT_SIZE] = { '\0' };
 	char mldr_nofile_env[48] = { '\0' };
 	char mldr_exec_env[sizeof(DSERVER_EXEC_ENV_PREFIX) + DSERVER_EXEC_TRANSITION_TEXT_SIZE] = DSERVER_EXEC_ENV_PREFIX;
 	char mldr_image_env[sizeof(DSERVER_EXEC_IMAGE_ENV_PREFIX) + DSERVER_EXEC_IMAGE_TEXT_SIZE] = DSERVER_EXEC_IMAGE_ENV_PREFIX;
@@ -437,6 +447,7 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 		sys_write_nocancel(dserver_execve_pipe[1], "\x01", 1);
 		close_internal(dserver_execve_pipe[1]);
 		if (fd >= 0) close_internal(fd);
+		retire_exec_checkout(&exec_transition);
 		return -EPROTO;
 	}
 	if (fd >= 0) {
@@ -449,26 +460,46 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 			sys_write_nocancel(dserver_execve_pipe[1], "\x01", 1);
 			close_internal(dserver_execve_pipe[1]);
 			close_internal(fd);
+			retire_exec_checkout(&exec_transition);
 			return errno_linux_to_bsd(ret);
 		}
 	}
 
-	LINUX_SYSCALL(__NR_rt_sigprocmask, 0 /* LINUX_SIG_BLOCK */,
-			&set, NULL, sizeof(linux_sigset_t));
+	linux_sigset_t previous_set;
+	bool exec_signals_blocked = false;
+	int owned_lifetime_pipe = -1;
+	ret = LINUX_SYSCALL(__NR_rt_sigprocmask, 0 /* LINUX_SIG_BLOCK */,
+			&set, &previous_set, sizeof(linux_sigset_t));
+	if (ret < 0)
+		goto exec_failed;
+	exec_signals_blocked = true;
 
 	// mldr takes over the lifetime pipe named in __mldr_lifetime_pipe, so it
 	// must survive the execve even if the program marked every descriptor
-	// close-on-exec before exec'ing (APT does, for its download methods).
+	// close-on-exec. Borrow an already-inheritable writer unchanged; otherwise
+	// hand off a separate owned writer rather than changing the caller's flags.
 	if (is_script || is_macho) {
 		int lifetime_pipe = __dserver_get_process_lifetime_pipe();
-		if (lifetime_pipe >= 0)
-			LINUX_SYSCALL(__NR_fcntl, lifetime_pipe, 2 /* F_SETFD */, 0);
+		if (lifetime_pipe >= 0) {
+			ret = LINUX_SYSCALL(__NR_fcntl, lifetime_pipe, LINUX_F_GETFD, 0);
+			if (ret < 0)
+				goto exec_failed;
+			if (ret & FD_CLOEXEC) {
+				ret = LINUX_SYSCALL(__NR_fcntl, lifetime_pipe, LINUX_F_DUPFD, 0);
+				if (ret < 0)
+					goto exec_failed;
+				owned_lifetime_pipe = ret;
+				__simple_snprintf(mldr_lifetime_pipe_env, sizeof(mldr_lifetime_pipe_env) - 1,
+					"__mldr_lifetime_pipe=%d", owned_lifetime_pipe);
+			}
+		}
 	}
 
 	// let xtrace inject itself into the execve, if necessary
 	_xtrace_execve_inject(&envp);
 
 	ret = LINUX_SYSCALL(__NR_execve, path_to_exec, argvp, envp);
+exec_failed:
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
 
@@ -477,9 +508,16 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 	sys_write_nocancel(dserver_execve_pipe[1], "\x01", 1);
 	close_internal(dserver_execve_pipe[1]);
 	if (fd >= 0) close_internal(fd);
+	if (owned_lifetime_pipe >= 0) close_internal(owned_lifetime_pipe);
 
-	LINUX_SYSCALL(__NR_rt_sigprocmask, 1 /* LINUX_SIG_UNBLOCK */,
-			&set, NULL, sizeof(linux_sigset_t));
+	bool exec_signals_restored = !exec_signals_blocked ||
+		LINUX_SYSCALL(__NR_rt_sigprocmask, 2 /* LINUX_SIG_SETMASK */,
+			&previous_set, NULL, sizeof(linux_sigset_t)) == 0;
+	// Do not wait for this RPC with the exec-specific signal block in place.
+	// Native failure has returned to the old image, whose saved result must
+	// survive listener errors, interrupted cancellation or a lost reply.
+	if ((is_script || is_macho) && exec_signals_restored)
+		retire_exec_checkout(&exec_transition);
 
 	return ret;
 }
