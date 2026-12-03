@@ -141,7 +141,7 @@ Observed locally with native GCC 14.2.0 on December 2, 2026:
 | Corrected actual-source fixture | 335 checks, 0 failures |
 | Corrected fixture, ASan + UBSan | 335 checks, 0 failures |
 | Exact `9829630` production baseline | 327 checks, 126 failures; exit 1 |
-| Registered `xnu_vchroot_object_metadata` | 1/1 passed, 0.91 seconds |
+| Standalone registered `xnu_vchroot_object_metadata` | 1/1 passed, 0.91 seconds |
 | Existing `xnu_vchroot_paths` fixture | 52 descriptor checks and 1,105 comparisons passed; its three documented depth differences unchanged |
 | Existing ownership-input fixture after cleanup allowance | 71 checks, 0 failures |
 
@@ -162,6 +162,95 @@ LeakSanitizer was disabled for the constrained executor; the sanitizer result
 does not qualify leak detection. The real descriptor-count and ownership
 controls are separate evidence. Full matched-source build and guest CI remain
 separate gates.
+
+## Integrated compiler registration correction
+
+Candidate 16, CI run `46993310878` / job `143865865571`, used XNU
+`bcf98d81d4448ff867017d0b255425fbf9101a22`. Its host suite passed 142 of
+143 tests; this test failed before its native assertions ran:
+
+```text
+FAIL: vchroot metadata driver: [Errno 2] No such file or directory: '-D_GNU_SOURCE'
+```
+
+The integrated emulation CMake registration passed `--cc ""` when `HOST_CC`
+was unset or empty. That explicit empty value displaced the Python driver's
+existing `CC_FOR_BUILD`/`cc` default. Splitting it yielded no compiler arguments,
+so the first compile flag became the attempted executable. The earlier
+standalone registration had found a compiler with `find_program`, and its
+successful result did not exercise this integrated configuration.
+
+The integrated registration now omits `--cc` when `HOST_CC` is unset or empty.
+A nonempty override is still passed as one unchanged argument, including any
+compiler options in that string. The driver, production sources, native
+assertions, warnings, timeout, and `FAIL|BLOCKED` gate are unchanged.
+
+Local controls extracted the actual integrated metadata registration and its
+Linux x86_64 guard into a minimal CMake project. They did not use the standalone
+`find_program` path. The pre-change block from `bcf98d81` reproduced the exact
+CI error with both unset and explicitly empty `HOST_CC`; each CTest returned 8.
+The corrected block produced these results with GCC 14.2.0:
+
+| Integrated configuration | Observed command and result |
+|---|---|
+| `HOST_CC` unset; `CC_FOR_BUILD` unset | No `--cc`; default `cc`; 335/335 checks and CTest 1/1 passed, 1.17 seconds |
+| `HOST_CC` explicitly empty; `CC_FOR_BUILD` set | No `--cc`; the supplied wrapper recorded all nine real compiler invocations; 335/335 checks and CTest 1/1 passed, 0.95 seconds |
+| `HOST_CC=/usr/bin/cc -DVCHROOT_HOST_CC_OVERRIDE=1`; unusable `CC_FOR_BUILD` | The entire nonempty override remained one CTest argument and took precedence; 335/335 checks and CTest 1/1 passed, 0.88 seconds |
+
+These are local executions through the actual registration block, not a new full
+integrated build or guest CI result. Sanitizers were not rerun for the CMake-only
+correction; the earlier sanitizer result above remains scoped to that fixture
+run.
+
+To stage the historical and corrected integrated blocks without moving the
+checkout, run from this XNU component:
+
+```sh
+registration_work=$(mktemp -d)
+python3 -B - "$registration_work" <<'PY'
+from pathlib import Path
+import subprocess
+import sys
+
+root = Path.cwd()
+emulation = root / "darling/src/libsystem_kernel/emulation"
+relative = "darling/src/libsystem_kernel/emulation/CMakeLists.txt"
+old = subprocess.run([
+    "git", "show", "bcf98d81d4448ff867017d0b255425fbf9101a22:" + relative
+], check=True, capture_output=True, text=True).stdout
+guard = 'if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "x86_64")\n'
+for name, source in (("before", old), ("after", (root / relative).read_text())):
+    start = source.rindex(guard, 0, source.index("add_test(NAME xnu_vchroot_object_metadata"))
+    end = source.index("\n\tadd_test(NAME xnu_ownership_inputs", start)
+    project = Path(sys.argv[1]) / name
+    project.mkdir()
+    (project / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.13)\n"
+        "project(vchroot_integrated_registration NONE)\nenable_testing()\n"
+        'set(CMAKE_CURRENT_SOURCE_DIR "' + str(emulation) + '")\n'
+        + source[start:end] + "\nendif()\n")
+PY
+
+for compiler_state in unset empty; do
+    set --
+    if [ "$compiler_state" = empty ]; then set -- -DHOST_CC:STRING=; fi
+    cmake -S "$registration_work/before" -B "$registration_work/before-$compiler_state" "$@"
+    registration_status=0
+    env -u CC_FOR_BUILD ctest --test-dir "$registration_work/before-$compiler_state" \
+        -R '^xnu_vchroot_object_metadata$' -V || registration_status=$?
+    test "$registration_status" -eq 8
+    cmake -S "$registration_work/after" -B "$registration_work/after-$compiler_state" "$@"
+    env -u CC_FOR_BUILD ctest --test-dir "$registration_work/after-$compiler_state" \
+        -R '^xnu_vchroot_object_metadata$' -V
+done
+
+cmake -S "$registration_work/after" -B "$registration_work/after-override" \
+    '-DHOST_CC:STRING=/usr/bin/cc -DVCHROOT_HOST_CC_OVERRIDE=1'
+CC_FOR_BUILD="$registration_work/must-not-run" \
+    ctest --test-dir "$registration_work/after-override" \
+        -R '^xnu_vchroot_object_metadata$' -V
+rm -rf "$registration_work"
+```
 
 ## Provenance
 
