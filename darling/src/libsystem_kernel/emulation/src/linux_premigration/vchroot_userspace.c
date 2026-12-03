@@ -26,6 +26,7 @@
 #	define LINUX_ENAMETOOLONG ENAMETOOLONG
 #	define LINUX_ENOTDIR ENOTDIR
 #	define LINUX_EINVAL EINVAL
+#	define LINUX_EFAULT EFAULT
 
 #	define LINUX_S_IFMT S_IFMT
 #	define LINUX_S_IFLNK S_IFLNK
@@ -803,6 +804,22 @@ static int vchroot_expand_internal(struct vchroot_expand_args* args, bool allow_
 static int vchroot_expand_ex(struct vchroot_expand_args* args, bool allow_fast, bool* used_fast)
 {
 	return vchroot_expand_internal(args, allow_fast, used_fast, 0, NULL);
+}
+
+int vchroot_prepare(struct vchroot_expand_args* args, int dfd,
+		const char* path, unsigned int flags)
+{
+	if (!args || !path)
+		return -LINUX_EFAULT;
+	unsigned int length = 0;
+	while (length < sizeof(args->path) && path[length])
+		++length;
+	if (length == sizeof(args->path))
+		return -LINUX_ENAMETOOLONG;
+	memcpy(args->path, path, length + 1);
+	args->dfd = dfd;
+	args->flags = flags;
+	return 0;
 }
 
 int vchroot_expand(struct vchroot_expand_args* args)

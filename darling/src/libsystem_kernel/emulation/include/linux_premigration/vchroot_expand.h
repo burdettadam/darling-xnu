@@ -23,6 +23,13 @@ struct vchroot_unexpand_args
 
 int vchroot_expand(struct vchroot_expand_args* args);
 
+// Prepare a pathname operation without an unbounded copy into args->path.
+// dfd is already a native descriptor (convert the guest AT_FDCWD first).
+// Returns 0 or a negative Linux errno; a failed preparation leaves args alone.
+// This checks NULL and the path capacity, not arbitrary guest pointer validity.
+int vchroot_prepare(struct vchroot_expand_args* args, int dfd,
+	const char* path, unsigned int flags);
+
 // Resolve an existing object and return an owned O_PATH | O_CLOEXEC descriptor,
 // or a negative Linux errno. final_flags is 0 or VCHROOT_FOLLOW and describes
 // the consuming operation's final-link policy, independently of expansion

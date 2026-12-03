@@ -1,26 +1,68 @@
 /* Native boundary for the real getattrlist adapters; no attribute packing is
  * implemented here. See README.md for the parts this fixture does not cover. */
 #include <errno.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include "host.h"
 #include <darling/emulation/xnu_syscall/bsd/impl/xattr/getattrlist.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/xattr/fgetattrlist.h>
+#include <darling/emulation/linux_premigration/vchroot_expand.h>
 
 extern int __darling_vchroot(int fd);
 extern int getattrlist_fixture_main(void);
+extern void getattrlist_force_walk(int force);
+
+static _Noreturn void fixture_failure(int line)
+{
+    fprintf(stderr, "BLOCKED: getattrlist fixture setup/boundary at line %d: %s\n", line, strerror(errno));
+    exit(2);
+}
+#define fixture_abort() fixture_failure(__LINE__)
 
 static int synthetic_stat;
 static const uint32_t scalar_values[] = { 0x13579bdf, 0x2468ace0, S_IFREG | 06751 };
+static struct {
+    int active, object, after_stat, unlink_original, directory;
+    int changed, closes, fail_stat, fail_pin, fail_resolve, pin, replacement;
+    const char* path;
+    const char* retired;
+} observation;
+static void replace_observed(void);
+
+int observed_resolve(struct vchroot_expand_args* args, unsigned int flags)
+{
+    if (observation.active && observation.fail_resolve)
+        return -EMFILE;
+    int result = vchroot_resolve(args, flags);
+    const char* native_path = args->path;
+    while (native_path[0] == '/' && native_path[1] == '/') ++native_path;
+    if (result >= 0 && observation.active && observation.path &&
+        strcmp(native_path, observation.path) == 0) {
+        observation.object = result;
+        if (!observation.after_stat && !observation.fail_stat)
+            replace_observed();
+    }
+    return result;
+}
 
 long linux_syscall(long a1, long a2, long a3, long a4, long a5, long a6, int nr)
 {
+    if (observation.active && observation.fail_stat && nr == SYS_fstat &&
+        a1 == observation.object)
+        return -EIO;
+    if (observation.active && observation.fail_pin && nr == SYS_fcntl &&
+        a1 == observation.pin && a2 == F_DUPFD_CLOEXEC)
+        return -EMFILE;
     long result = syscall(nr, a1, a2, a3, a4, a5, a6);
     /* A separate input vector distinguishes owner/group even when the host
      * IDs match. The ordinary live-file run never enables this substitution. */
@@ -30,11 +72,21 @@ long linux_syscall(long a1, long a2, long a3, long a4, long a5, long a6, int nr)
         st->st_gid = scalar_values[1];
         st->st_mode = scalar_values[2];
     }
+    if (result >= 0 && observation.active && observation.pin >= 0 &&
+        nr == SYS_fcntl && a1 == observation.pin && a2 == F_DUPFD_CLOEXEC) {
+        observation.object = result;
+        if (dup2(observation.replacement, observation.pin) != observation.pin) fixture_abort();
+        observation.changed = 1;
+    }
+    if (result == 0 && observation.active && observation.after_stat &&
+        nr == SYS_fstat && a1 == observation.object && !observation.changed)
+        replace_observed();
     return result < 0 ? -errno : result;
 }
 
 long close_internal(int fd)
 {
+    if (observation.active && fd == observation.object) ++observation.closes;
     return close(fd) < 0 ? errno_linux_to_bsd(-errno) : 0;
 }
 
@@ -89,13 +141,19 @@ struct bsd_statfs64;
 long guest_mount_statfs(const char* path, struct bsd_statfs64* buffer)
 {
     (void)path; (void)buffer;
-    abort();
+    fixture_abort();
+}
+
+long guest_mount_statfs_fd(int fd, const char* path, struct bsd_statfs64* buffer)
+{
+    (void)fd; (void)path; (void)buffer;
+    fixture_abort();
 }
 
 long guest_mount_volume_name(const char* path, char* name, size_t size)
 {
     (void)path; (void)name; (void)size;
-    abort();
+    fixture_abort();
 }
 
 long mount_table_lookup(const char* path, char* mount, size_t mount_size,
@@ -103,7 +161,7 @@ long mount_table_lookup(const char* path, char* mount, size_t mount_size,
 {
     (void)path; (void)mount; (void)mount_size; (void)type; (void)type_size;
     (void)source; (void)source_size;
-    abort();
+    fixture_abort();
 }
 
 static int scalar_input_fixture(void)
@@ -156,8 +214,263 @@ static int scalar_input_fixture(void)
     return failures ? 1 : 0;
 }
 
+static unsigned object_checks, object_failures;
+static void object_check(int condition, const char* label)
+{
+    ++object_checks;
+    if (!condition) {
+        ++object_failures;
+        printf("FAIL: object query %s (native errno %d)\n", label, errno);
+    }
+}
+
+static void observe(const char* path, const char* retired)
+{
+    memset(&observation, 0, sizeof(observation));
+    observation.object = observation.pin = observation.replacement = -1;
+    observation.path = path;
+    observation.retired = retired;
+    observation.active = 1;
+}
+
+static int make_metadata_file(const char* path, int replacement)
+{
+    int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    unsigned char finder[32];
+    memset(finder, replacement ? 'R' : 'O', sizeof(finder));
+    const char* resource = replacement ? "replacement" : "original resource fork";
+    uint32_t flags = replacement ? 0x400 : 0x8000;
+    if (fd < 0 || fchmod(fd, replacement ? 0600 : 0700) != 0 ||
+        write(fd, replacement ? "new" : "old data", replacement ? 3 : 8) < 0 ||
+        fsetxattr(fd, "user.com.apple.FinderInfo", finder, sizeof(finder), 0) != 0 ||
+        fsetxattr(fd, "user.com.apple.ResourceFork", resource, strlen(resource), 0) != 0 ||
+        fsetxattr(fd, "user.darling.bsdflags", &flags, sizeof(flags), 0) != 0) fixture_abort();
+    return fd;
+}
+
+static void replace_observed(void)
+{
+    if (observation.unlink_original) {
+        if (unlink(observation.path) != 0) fixture_abort();
+    } else if (rename(observation.path, observation.retired) != 0) fixture_abort();
+    if (observation.directory) {
+        if (mkdir(observation.path, 0700) != 0) fixture_abort();
+    } else {
+        int replacement = make_metadata_file(observation.path, 1);
+        close(replacement);
+    }
+    observation.changed = 1;
+}
+
+static struct attrlist object_attributes(void)
+{
+    struct attrlist list = { .bitmapcount = ATTR_BIT_MAP_COUNT };
+    list.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_OBJTYPE |
+        ATTR_CMN_FNDRINFO | ATTR_CMN_OWNERID | ATTR_CMN_GRPID | ATTR_CMN_ACCESSMASK |
+        0x00000200U /* birth time */ | 0x00040000U /* BSD flags */ |
+        0x00200000U /* effective user access */ | 0x02000000U /* file ID */;
+    list.fileattr = ATTR_FILE_RSRCLENGTH | 0x00000200U /* data length */;
+    return list;
+}
+
+static int same_record(const uint32_t* first, const uint32_t* second, size_t capacity)
+{
+    return first[0] >= 24 && first[0] <= capacity && first[0] == second[0] &&
+        memcmp(first, second, first[0]) == 0;
+}
+
+static int native_fd_count(void)
+{
+    DIR* directory = opendir("/proc/self/fd");
+    if (!directory) fixture_abort();
+    int count = 0;
+    struct dirent* entry;
+    while ((entry = readdir(directory)))
+        if (entry->d_name[0] != '.') ++count;
+    closedir(directory);
+    return count;
+}
+
+static int object_binding_fixture(void)
+{
+    char directory[] = "/tmp/darling-getattrlist-object.XXXXXX";
+    if (!mkdtemp(directory)) fixture_abort();
+    char path[256], retired[256], alternate[256];
+    snprintf(path, sizeof(path), "%s/item", directory);
+    snprintf(retired, sizeof(retired), "%s/retired", directory);
+    snprintf(alternate, sizeof(alternate), "%s/alternate", directory);
+    struct attrlist list = object_attributes();
+    unsigned flags = 0;
+    int descriptors = native_fd_count();
+    for (int walk = 0; walk < 2; ++walk) {
+        getattrlist_force_walk(walk);
+        for (int after_stat = 0; after_stat < 2; ++after_stat) {
+            for (int unlinked = 0; unlinked < 2; ++unlinked) {
+                int original = make_metadata_file(path, 0);
+                uint32_t expected[64] = {0}, actual[64] = {0}, replacement[64] = {0};
+                object_check(fgetattrlist(original, &list, expected, sizeof(expected), flags) == 0,
+                    "reference observes the original native object");
+                observe(path, retired);
+                observation.after_stat = after_stat;
+                observation.unlink_original = unlinked;
+                int result = getattrlist(path, &list, actual, sizeof(actual), flags);
+                observation.active = 0;
+                object_check(result == 0 && observation.changed && same_record(expected, actual, sizeof(actual)),
+                    "rename/unlink replacement cannot redirect metadata, time, access, flags or xattrs");
+                object_check(observation.closes == 1 && fcntl(observation.object, F_GETFD) == -1 && errno == EBADF,
+                    "query releases its owned target exactly once");
+                object_check(getattrlist(path, &list, replacement, sizeof(replacement), flags) == 0 &&
+                    !same_record(expected, replacement, sizeof(replacement)),
+                    "later independent lookup observes the distinct replacement");
+                close(original);
+                if (unlink(path) != 0 || (!unlinked && unlink(retired) != 0)) fixture_abort();
+            }
+        }
+    }
+    getattrlist_force_walk(0);
+
+    int original = make_metadata_file(path, 0);
+    int replacement = make_metadata_file(alternate, 1);
+    uint32_t expected[64] = {0}, actual[64] = {0};
+    object_check(fgetattrlist(original, &list, expected, sizeof(expected), flags) == 0,
+        "descriptor reuse reference succeeds");
+    observe(NULL, NULL);
+    observation.pin = original;
+    observation.replacement = replacement;
+    int result = fgetattrlist(original, &list, actual, sizeof(actual), flags);
+    observation.active = 0;
+    object_check(result == 0 && observation.changed && same_record(expected, actual, sizeof(actual)),
+        "closing and reusing borrowed descriptor after pinning cannot redirect the record");
+    object_check(observation.closes == 1 && fcntl(original, F_GETFD) >= 0 &&
+        fcntl(replacement, F_GETFD) >= 0, "pin is released without closing either caller descriptor");
+    struct stat first, second;
+    object_check(fstat(original, &first) == 0 && fstat(replacement, &second) == 0 &&
+        first.st_ino == second.st_ino, "borrowed descriptor really was reused during the query");
+    close(original);
+    close(replacement);
+    if (unlink(path) != 0 || unlink(alternate) != 0) fixture_abort();
+
+    original = make_metadata_file(path, 0);
+    memset(actual, 0x5a, sizeof(actual));
+    memcpy(expected, actual, sizeof(actual));
+    observe(NULL, NULL);
+    observation.pin = original;
+    observation.fail_pin = 1;
+    result = fgetattrlist(original, &list, actual, sizeof(actual), flags);
+    observation.active = 0;
+    object_check(result == -1 && errno == EMFILE && observation.closes == 0 &&
+        memcmp(expected, actual, sizeof(actual)) == 0 && fcntl(original, F_GETFD) >= 0,
+        "pin allocation failure preserves output and borrowed descriptor without fallback");
+    observe(path, retired);
+    observation.fail_resolve = 1;
+    result = getattrlist(path, &list, actual, sizeof(actual), flags);
+    observation.active = 0;
+    object_check(result == -1 && errno == EMFILE && observation.closes == 0 &&
+        memcmp(expected, actual, sizeof(actual)) == 0,
+        "resolver allocation failure preserves output without pathname fallback");
+    observe(path, retired);
+    observation.fail_stat = 1;
+    result = getattrlist(path, &list, actual, sizeof(actual), flags);
+    observation.active = 0;
+    object_check(result == -1 && errno == EIO && memcmp(expected, actual, sizeof(actual)) == 0,
+        "native metadata failure preserves caller output and its error");
+    object_check(observation.closes == 1 && fcntl(observation.object, F_GETFD) == -1 && errno == EBADF,
+        "native metadata failure releases its held object");
+    memset(actual, 0x5a, sizeof(actual));
+    observe(path, retired);
+    observation.after_stat = 1;
+    result = getattrlist(path, &list, actual, 3, flags);
+    observation.active = 0;
+    object_check(result == -1 && errno == ERANGE && observation.closes == 1 &&
+        memcmp(expected, actual, sizeof(actual)) == 0,
+        "late packing error leaves output unchanged and releases the held object");
+    close(original);
+    if (unlink(path) != 0 || unlink(retired) != 0) fixture_abort();
+
+    if (mkdir(path, 0700) != 0) fixture_abort();
+    original = open(path, O_RDONLY | O_DIRECTORY);
+    int inside = openat(original, "child", O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (inside < 0) fixture_abort();
+    close(inside);
+    struct attrlist directory_list = { .bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_OBJTYPE | 0x02000000U, .dirattr = 2 };
+    object_check(fgetattrlist(original, &directory_list, expected, sizeof(expected), 0) == 0,
+        "directory reference succeeds");
+    observe(path, retired);
+    observation.directory = 1;
+    result = getattrlist(path, &directory_list, actual, sizeof(actual), 0);
+    observation.active = 0;
+    object_check(result == 0 && observation.changed && same_record(expected, actual, sizeof(actual)),
+        "directory count uses the held directory after filename replacement");
+    object_check(observation.closes == 1, "directory count releases its query object");
+    if (unlinkat(original, "child", 0) != 0) fixture_abort();
+    close(original);
+    if (rmdir(path) != 0 || rmdir(retired) != 0) fixture_abort();
+
+    original = make_metadata_file(path, 0);
+    struct attrlist path_list = { .bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_RETURNED_ATTRS | 0x08000000U };
+    observe(path, retired);
+    result = getattrlist(path, &path_list, actual, sizeof(actual), 0);
+    observation.active = 0;
+    const char* reference = (const char*)actual + 24;
+    int32_t offset;
+    memcpy(&offset, reference, sizeof(offset));
+    // Compare guest namespace spellings through the existing descriptor-path
+    // API; the native "/" fixture may use its host-export alias.
+    char expected_path[4096];
+    struct vchroot_fdpath_args expected_name = {
+        .fd = original, .path = expected_path, .maxlen = sizeof(expected_path) };
+    int named = vchroot_fdpath(&expected_name);
+    object_check(result == 0 && observation.changed && (actual[1] & 0x08000000U) &&
+        named == 0 && offset == 8 && strcmp(reference + offset, expected_path) == 0,
+        "full path is obtained from the held renamed object");
+    close(original);
+    if (unlink(path) != 0 || unlink(retired) != 0) fixture_abort();
+
+    original = make_metadata_file(path, 0);
+    if (symlink("item", alternate) != 0) fixture_abort();
+    struct attrlist link_list = { .bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_FNDRINFO,
+        .fileattr = ATTR_FILE_RSRCLENGTH };
+    memset(actual, 0x5a, sizeof(actual));
+    result = getattrlist(alternate, &link_list, actual, sizeof(actual), FSOPT_NOFOLLOW | FSOPT_PACK_INVAL_ATTRS);
+    unsigned char empty[40] = {0};
+    object_check(result == 0 && actual[0] == 64 && memcmp((char*)actual + 24, empty, 40) == 0,
+        "held symlink never substitutes target FinderInfo or resource fork");
+    object_check(lseek(original, 3, SEEK_SET) == 3 && fcntl(original, F_SETFD, FD_CLOEXEC) == 0,
+        "set caller descriptor position and flags");
+    object_check(fgetattrlist(original, &list, actual, sizeof(actual), 0) == 0 &&
+        lseek(original, 0, SEEK_CUR) == 3 && fcntl(original, F_GETFD) == FD_CLOEXEC,
+        "metadata pinning preserves caller position and descriptor flags");
+    close(original);
+    if (unlink(path) != 0 || unlink(alternate) != 0) fixture_abort();
+
+    long page = sysconf(_SC_PAGESIZE);
+    if (page != 4096) fixture_abort();
+    char* guard = mmap(NULL, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (guard == MAP_FAILED || mprotect(guard + page, page, PROT_NONE) != 0) fixture_abort();
+    memset(guard, 'a', page);
+    object_check(getattrlist(guard, &list, actual, sizeof(actual), 0) == -1 && errno == 63,
+        "nonterminated capacity-sized pathname returns Darwin ENAMETOOLONG before guard");
+    object_check(getattrlist(NULL, &list, actual, sizeof(actual), 0) == -1 && errno == EFAULT,
+        "NULL pathname returns EFAULT");
+    struct attrlist volume_list = { .bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_RETURNED_ATTRS, .volattr = 0x00040000U /* UUID selects root */ };
+    object_check(getattrlist(guard, &volume_list, actual, sizeof(actual), 0) == -1 && errno == 63,
+        "volume-root path also uses bounded preparation");
+    munmap(guard, page * 2);
+    object_check(fgetattrlist(-1, &list, actual, sizeof(actual), 0) == -1 && errno == EBADF,
+        "invalid borrowed descriptor is rejected before packing");
+    object_check(native_fd_count() == descriptors, "queries retain no extra native descriptors");
+    object_check(rmdir(directory) == 0, "private query fixture is removed");
+    printf("getattrlist held object: %u checks, %u failures\n", object_checks, object_failures);
+    return object_failures ? 1 : 0;
+}
+
 int main(void)
 {
+    alarm(15);
     int root = open("/", O_RDONLY | O_DIRECTORY);
     if (root < 0 || __darling_vchroot(root) != 0) {
         perror("host fixture root");
@@ -166,5 +479,6 @@ int main(void)
     close(root);
     int scalar_result = scalar_input_fixture();
     int native_result = getattrlist_fixture_main();
-    return native_result ? native_result : scalar_result;
+    int object_result = object_binding_fixture();
+    return native_result ? native_result : scalar_result ? scalar_result : object_result;
 }

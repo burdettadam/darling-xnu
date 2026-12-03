@@ -24,6 +24,7 @@ fi
 for source in getattrlist getattrlistat fgetattrlist; do
     "$compiler" "$@" -U_GNU_SOURCE -D_DEFAULT_SOURCE -isystem "$work/darwin-errno" \
         -Wno-unused-parameter -Wno-sign-compare \
+        -Dvchroot_resolve=observed_resolve \
         -c "$emulation/src/xnu_syscall/bsd/impl/xattr/$source.c" -o "$work/$source.o"
 done
 "$compiler" "$@" -c "$emulation/src/xnu_syscall/bsd/helper/misc/common_at.c" -o "$work/common_at.o"

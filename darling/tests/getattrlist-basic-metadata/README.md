@@ -42,3 +42,51 @@ mode values through the native syscall boundary. It exercises the same
 production adapters and catches field swaps even when the host's UID and GID
 are equal. This supplementary check does not modify file ownership or process
 credentials; the ordinary file tests always use unmodified native stat data.
+
+## Held-object queries
+
+The path adapters now bind once through the existing `vchroot_resolve` API.
+The descriptor adapter duplicates its borrowed descriptor with
+`F_DUPFD_CLOEXEC` before reading fields. Both forms pack their record from that
+held object and release it on success or failure. Rename, unlink, filename
+replacement and reuse of the original caller descriptor cannot redirect later
+fields. NULL/overlong paths go through the same checked preparation as
+stat/open/access/chmod. Failure to obtain a descriptor is returned without a
+pathname fallback.
+
+Native stat, statx birth time, BSD flags, effective user access, directory
+count, full path, FinderInfo and resource-fork length use the held reference.
+`O_PATH` avoids opening pipes/devices for I/O or adding a read requirement just
+to retrieve metadata. Linux rejects `fgetxattr` on `O_PATH`, so regular files
+and directories use their live `/proc/self/fd` reference after that rejection.
+This retains native xattr permission checks. Linux user xattrs do not apply to
+symlinks or special files, and their proc-fd reference is never followed to
+substitute another object's user xattrs. Descriptor-statfs observations are
+also bound; mount-name/options/volume-name lookup remains path based as
+described in [shared pathname operations](../shared-path-operations/README.md).
+
+The existing owner/group/mode values are unchanged. Metadata values may change
+between reads; this is one **object**, not one atomic metadata/credential
+snapshot. The compatibility resolver's intermediate pathname walk and its
+cwd/dirfd-to-path conversion remain unpinned. This fixture establishes neither
+guest ownership authority nor guest access/open/mutation policy, installation
+admission, persistent object identity, or privileged exec.
+
+The host fixture adds 54 controls over actual query bodies. It interleaves
+rename or unlink plus replacement both immediately after binding and after the
+native stat call, with fast resolution allowed and with the compatibility walk
+forced. A separate control replaces the caller's descriptor immediately after
+its duplicate is obtained. The records retain the original object's native
+metadata, birth time when available, user-access result, BSD flags, FinderInfo
+and resource length; an independent later lookup observes the replacement.
+Further controls cover held-directory counting, full-path identity, symlink
+xattrs, untouched borrowed flags/offset, guarded path bounds, metadata/packing
+errors, injected pin/resolver allocation errors, one release, no pathname
+fallback and unchanged native descriptor count.
+
+The existing 42 labelled scalar-input checks and 2,779 native metadata checks
+remain intact. The held-object controls compare the full requested record
+against a native reference to the original object, rather than supplying a
+mock metadata implementation. Native `EIO` and descriptor-allocation failures
+are injected only at their named boundaries. These controls do not execute
+volume services, guest Process snapshots, Mach-O dispatch or mounted overlays.

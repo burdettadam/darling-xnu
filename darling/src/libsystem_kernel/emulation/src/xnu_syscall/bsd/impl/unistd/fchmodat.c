@@ -12,7 +12,6 @@
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 #include <darling/emulation/conversion/stat/common.h>
 
-extern char* strcpy(char* dst, const char* src);
 extern long close_internal(int fd);
 
 #ifndef LINUX_O_PATH
@@ -63,10 +62,10 @@ long sys_fchmodat(int fd, const char* path, int mode, int flag)
 	struct vchroot_expand_args vc;
 	int linux_flags;
 
-	vc.flags = (flag & (BSD_AT_SYMLINK_NOFOLLOW | BSD_AT_SYMLINK_NOFOLLOW_ANY)) ? 0 : VCHROOT_FOLLOW;;
-	vc.dfd = atfd(fd);
-
-	strcpy(vc.path, path);
+	ret = vchroot_prepare(&vc, atfd(fd), path,
+		(flag & (BSD_AT_SYMLINK_NOFOLLOW | BSD_AT_SYMLINK_NOFOLLOW_ANY)) ? 0 : VCHROOT_FOLLOW);
+	if (ret < 0)
+		return errno_linux_to_bsd(ret);
 
 	ret = vchroot_expand(&vc);
 	if (ret < 0)

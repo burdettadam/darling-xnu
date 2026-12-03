@@ -468,10 +468,15 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_HOST_SYSTEM_PROCESSOR STREQ
 	add_test(NAME xnu_getattrlist_basic_metadata
 		COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/getattrlist-basic-metadata/run-host.sh" "${HOST_CC}")
 	set_tests_properties(xnu_getattrlist_basic_metadata PROPERTIES TIMEOUT 60)
+	add_test(NAME xnu_shared_path_operations
+		COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/shared-path-operations/run-host.sh"
+			"${CMAKE_SOURCE_DIR}/src/external/darlingserver" "${HOST_CC}")
+	set_tests_properties(xnu_shared_path_operations PROPERTIES TIMEOUT 60 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 else()
 	message(STATUS "xnu_vchroot_object_metadata not registered: its host fixture requires Linux x86_64")
 	message(STATUS "xnu_ownership_inputs not registered: its host fixture requires Linux x86_64")
 	message(STATUS "xnu_getattrlist_basic_metadata not registered: its host fixture requires Linux x86_64")
+	message(STATUS "xnu_shared_path_operations not registered: its host fixture requires Linux x86_64")
 endif()
 
 # Compile the actual syscall adapters with a generated matching RPC interface

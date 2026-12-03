@@ -22,18 +22,11 @@ static int resolved_stat(int fd, const char* path, int flag,
 	int ret;
 	int linux_flags;
 
-	if (!path)
-		return -EFAULT;
-
 	struct vchroot_expand_args vc;
-	vc.flags = (flag & (BSD_AT_SYMLINK_NOFOLLOW | BSD_AT_SYMLINK_NOFOLLOW_ANY)) ? 0 : VCHROOT_FOLLOW;
-	vc.dfd = atfd(fd);
-
-	/* Match openat/mkdirat: reject overlong paths before copying to the stack. */
-	size_t length = strnlen(path, sizeof(vc.path));
-	if (length == sizeof(vc.path))
-		return -ENAMETOOLONG;
-	memcpy(vc.path, path, length + 1);
+	ret = vchroot_prepare(&vc, atfd(fd), path,
+		(flag & (BSD_AT_SYMLINK_NOFOLLOW | BSD_AT_SYMLINK_NOFOLLOW_ANY)) ? 0 : VCHROOT_FOLLOW);
+	if (ret < 0)
+		return errno_linux_to_bsd(ret);
 	linux_flags = atflags_bsd_to_linux(flag);
 	if (linux_flags == LINUX_AT_INVALID ||
 		(linux_flags & ~(LINUX_AT_SYMLINK_NOFOLLOW | LINUX_AT_EMPTY_PATH)))

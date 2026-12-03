@@ -262,20 +262,25 @@ static void attribute_volume_uuid(uint64_t device, unsigned char* uuid)
 	memcpy(uuid + 9, "darling", 7);
 }
 
-#if !HAS_PATH
-static int attribute_fd_finder_info(int fd, int volume, char* output)
+static int attribute_user_xattr(int fd, unsigned int mode, const char* name,
+	void* output, __SIZE_TYPE__ size)
 {
-	if (volume) {
-		// The selected volume root is held with O_PATH, which fgetxattr
-		// rejects. Follow its proc-fd reference without reopening the directory
-		// for read access or resolving a possibly renamed original path.
+	// Linux user xattrs exist only on regular files and directories (xattr(7)).
+	// In particular, following the proc-fd reference of a held symlink must
+	// never substitute its target's FinderInfo or resource fork.
+	if (!S_ISREG(mode) && !S_ISDIR(mode))
+		return -61; // Linux ENODATA
+	int result = LINUX_SYSCALL(__NR_fgetxattr, fd, name, output, size);
+	if (result == -9 /* Linux EBADF: O_PATH */) {
+		// O_PATH does not require read access or open devices/FIFOs for I/O.
+		// Its proc-fd reference follows the held object, including after
+		// rename/unlink; the kernel still checks native xattr permissions.
 		char path[64];
 		__simple_sprintf(path, "/proc/self/fd/%d", fd);
-		return LINUX_SYSCALL(__NR_getxattr, path, XATTR_FINDER_INFO, output, 32);
+		result = LINUX_SYSCALL(__NR_getxattr, path, name, output, size);
 	}
-	return LINUX_SYSCALL(__NR_fgetxattr, fd, XATTR_FINDER_INFO, output, 32);
+	return result;
 }
-#endif
 
 static void pack_time(char* destination, int64_t seconds, uint64_t nanoseconds)
 {
@@ -470,7 +475,7 @@ static int attribute_validate_request(struct xnu_attrlist* alist, unsigned long 
 	return 0;
 }
 
-static int attribute_directory_mount_status(int fd, const char* path, uint32_t* status);
+static int attribute_directory_mount_status(int fd, uint32_t* status);
 
 static int attribute_is_zero(const char* bytes, __SIZE_TYPE__ length)
 {
@@ -481,12 +486,7 @@ static int attribute_is_zero(const char* bytes, __SIZE_TYPE__ length)
 }
 
 static long
-attribute_get_object(int fd,
-
-#if HAS_PATH
-const char* path,
-#endif
-
+attribute_pack_object(int fd, const char* queryName,
 struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, unsigned long options,
 int bulk)
 {
@@ -500,9 +500,7 @@ int bulk)
 	__SIZE_TYPE__ itemNameLength = 0;
 	__SIZE_TYPE__ fullPathLength = 0;
 	char fullPath[4096];
-#if !HAS_PATH
 	char descriptorPath[4096];
-#endif
 	__SIZE_TYPE__ variableSize = 0;
 	__SIZE_TYPE__ fixedSize;
 	uint32_t packedCommon;
@@ -524,30 +522,6 @@ int bulk)
 	if (!alist)
 		return -EFAULT;
 
-#if HAS_PATH
-	if (!path)
-		return -EFAULT;
-
-	struct vchroot_expand_args vc;
-	vc.flags = (options & FSOPT_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
-	vc.dfd = atfd(fd);
-
-	strcpy(vc.path, path);
-	rv = vchroot_expand(&vc);
-	
-	if (rv < 0)
-		return rv;
-
-#ifdef __NR_newfstatat
-	rv = LINUX_SYSCALL(__NR_newfstatat, vc.dfd, vc.path, &fileStat,
-		(options & FSOPT_NOFOLLOW) ? LINUX_AT_SYMLINK_NOFOLLOW : 0);
-#else
-rv = LINUX_SYSCALL(__NR_fstatat64, vc.dfd, vc.path, &fileStat,
-		(options & FSOPT_NOFOLLOW) ? LINUX_AT_SYMLINK_NOFOLLOW : 0);
-#endif
-	if (rv < 0)
-		return errno_linux_to_bsd(rv);
-#else
 #ifdef __NR_fstat64
 	// i386: __NR_fstat fills the old, narrower struct stat.
 	rv = LINUX_SYSCALL(__NR_fstat64, fd, &fileStat);
@@ -556,7 +530,6 @@ rv = LINUX_SYSCALL(__NR_fstatat64, vc.dfd, vc.path, &fileStat,
 #endif
 	if (rv < 0)
 		return errno_linux_to_bsd(rv);
-#endif
 
 	returnSupportedAttributes = (alist->commonattr & ATTR_CMN_RETURNED_ATTRS) != 0;
 	packInvalidAttributes = (options & FSOPT_PACK_INVAL_ATTRS) != 0;
@@ -564,38 +537,29 @@ rv = LINUX_SYSCALL(__NR_fstatat64, vc.dfd, vc.path, &fileStat,
 		availableCommon &= ~(0x07c00000U | ATTR_CMN_OBJTYPE);
 
 	if ((alist->dirattr & ATTR_DIR_ENTRYCOUNT) && S_ISDIR(fileStat.st_mode)) {
-#if HAS_PATH
-		rv = count_directory_entries(vc.dfd, vc.path, &directoryCount);
-#else
 		rv = count_directory_entries(fd, ".", &directoryCount);
-#endif
 		if (rv < 0)
 			return rv;
 	}
 
 	if ((alist->dirattr & 4) && S_ISDIR(fileStat.st_mode)) {
-#if HAS_PATH
-		rv = attribute_directory_mount_status(vc.dfd, vc.path, &mountStatus);
-#else
-		rv = attribute_directory_mount_status(fd, NULL, &mountStatus);
-#endif
+		rv = attribute_directory_mount_status(fd, &mountStatus);
 		if (rv < 0)
 			availableDir &= ~4U;
 	}
 
 	if (alist->commonattr & ATTR_CMN_NAME) {
-#if HAS_PATH
-		const char* namePath = vc.path;
-#else
-		// The name is the last component of the descriptor's path, as for
-		// getattrlist() on that path.
-		const char* namePath = descriptorPath;
-		struct vchroot_fdpath_args args = { .fd = fd, .path = descriptorPath,
-			.maxlen = sizeof(descriptorPath) };
-		rv = vchroot_fdpath(&args);
-		if (rv < 0)
-			return errno_linux_to_bsd(rv);
-#endif
+		// A pathname query retains the name from resolution. A descriptor
+		// query obtains the name of the same held object, never reopens it.
+		const char* namePath = queryName;
+		if (!namePath) {
+			struct vchroot_fdpath_args args = { .fd = fd, .path = descriptorPath,
+				.maxlen = sizeof(descriptorPath) };
+			rv = vchroot_fdpath(&args);
+			if (rv < 0)
+				return errno_linux_to_bsd(rv);
+			namePath = descriptorPath;
+		}
 		__SIZE_TYPE__ end = strlen(namePath);
 		while (end > 1 && namePath[end - 1] == '/') --end;
 		itemName = (char*)namePath;
@@ -608,13 +572,7 @@ rv = LINUX_SYSCALL(__NR_fstatat64, vc.dfd, vc.path, &fileStat,
 		// Creation time is not ctime. If statx or the backing filesystem cannot
 		// supply it, omit the returned bit (and retain only an invalid slot).
 #ifdef __NR_statx
-#if HAS_PATH
-		rv = LINUX_SYSCALL(__NR_statx, vc.dfd, vc.path,
-			(options & FSOPT_NOFOLLOW) ? LINUX_AT_SYMLINK_NOFOLLOW : 0,
-			0x0800, &birthStat); // STATX_BTIME
-#else
 		rv = LINUX_SYSCALL(__NR_statx, fd, "", 0x1000, 0x0800, &birthStat); // AT_EMPTY_PATH
-#endif
 #else
 		rv = -ENOSYS;
 #endif
@@ -624,11 +582,7 @@ rv = LINUX_SYSCALL(__NR_fstatat64, vc.dfd, vc.path, &fileStat,
 
 	// ATTR_CMN_FLAGS: the chflags flags kept in an extended attribute (a symlink has none)
 	if ((alist->commonattr & 0x00040000) && darling_bsdflags_applies(fileStat.st_mode)) {
-#if HAS_PATH
-		bsdFlags = darling_bsdflags_get_at(vc.dfd, vc.path, (options & FSOPT_NOFOLLOW) ? 1 : 0);
-#else
 		bsdFlags = darling_bsdflags_get_fd(fd);
-#endif
 	}
 
 	if (alist->commonattr & 0x00200000) {
@@ -636,12 +590,7 @@ rv = LINUX_SYSCALL(__NR_fstatat64, vc.dfd, vc.path, &fileStat,
 		// test effective credentials. faccessat2 is syscall 439 on our
 		// supported Linux ARM64, x86_64 and i386 ABIs.
 		for (unsigned mode = 1; mode <= 4; mode <<= 1) {
-#if HAS_PATH
-			rv = LINUX_SYSCALL(439, vc.dfd, vc.path, mode,
-				0x200 | ((options & FSOPT_NOFOLLOW) ? LINUX_AT_SYMLINK_NOFOLLOW : 0)); // AT_EACCESS
-#else
 			rv = LINUX_SYSCALL(439, fd, "", mode, 0x200 | 0x1000); // AT_EACCESS | AT_EMPTY_PATH
-#endif
 			if (rv == 0)
 				userAccess |= mode;
 			else if (rv != -EACCES && rv != -EPERM && rv != -EROFS) {
@@ -654,22 +603,8 @@ rv = LINUX_SYSCALL(__NR_fstatat64, vc.dfd, vc.path, &fileStat,
 	}
 
 	if (alist->commonattr & 0x08000000) {
-#if HAS_PATH
-		// O_PATH resolves the object without requiring read access or opening
-		// devices/FIFOs for I/O. Convert its kernel path into the guest namespace.
-		int pathfd = LINUX_SYSCALL(__NR_openat, vc.dfd, vc.path,
-			010000000 | LINUX_O_CLOEXEC | ((options & FSOPT_NOFOLLOW) ? LINUX_O_NOFOLLOW : 0), 0);
-#else
-		int pathfd = fd; // Borrow the caller's descriptor; never close it.
-#endif
-		rv = pathfd;
-		if (pathfd >= 0) {
-			struct vchroot_fdpath_args args = { .fd = pathfd, .path = fullPath, .maxlen = sizeof(fullPath) };
-			rv = vchroot_fdpath(&args);
-#if HAS_PATH
-			close_internal(pathfd);
-#endif
-		}
+		struct vchroot_fdpath_args args = { .fd = fd, .path = fullPath, .maxlen = sizeof(fullPath) };
+		rv = vchroot_fdpath(&args);
 		if (rv < 0)
 			availableCommon &= ~0x08000000U;
 		else
@@ -680,23 +615,13 @@ rv = LINUX_SYSCALL(__NR_fstatat64, vc.dfd, vc.path, &fileStat,
 	// object names its volume). Its mount is found by the host path of the object, as statfs does.
 	if (alist->volattr & (ATTR_VOL_NAME | VOLUME_STATFS_ATTRS)) {
 		char hostPath[4096];
-#if HAS_PATH
-		int pathfd = LINUX_SYSCALL(__NR_openat, vc.dfd, vc.path,
-			010000000 | LINUX_O_CLOEXEC | ((options & FSOPT_NOFOLLOW) ? LINUX_O_NOFOLLOW : 0), 0);
-#else
-		int pathfd = fd; // Borrow the caller's descriptor; never close it.
-#endif
-		rv = pathfd < 0 ? errno_linux_to_bsd(pathfd) : attribute_host_fdpath(pathfd, hostPath, sizeof(hostPath));
-#if HAS_PATH
-		if (pathfd >= 0)
-			close_internal(pathfd);
-#endif
+		rv = attribute_host_fdpath(fd, hostPath, sizeof(hostPath));
 		if (rv >= 0 && (alist->volattr & ATTR_VOL_NAME))
 			rv = guest_mount_volume_name(hostPath, volumeName, sizeof(volumeName));
 		if (rv >= 0 && (alist->volattr & ATTR_VOL_NAME))
 			volume.nameLength = strlen(volumeName) + 1;
 		if (rv >= 0 && (alist->volattr & VOLUME_STATFS_ATTRS))
-			rv = guest_mount_statfs(hostPath, &volumeFs);
+			rv = guest_mount_statfs_fd(fd, hostPath, &volumeFs);
 		if (rv < 0)
 			return rv;
 	}
@@ -831,13 +756,7 @@ rv = LINUX_SYSCALL(__NR_fstatat64, vc.dfd, vc.path, &fileStat,
 			} else if (width->bit == 0x00001000) {
 				pack_time(next, fileStat.st_atime, fileStat.st_atime_nsec);
 			} else if (width->bit == ATTR_CMN_FNDRINFO) {
-#if HAS_PATH
-				rv = (options & FSOPT_NOFOLLOW) ?
-					LINUX_SYSCALL(__NR_lgetxattr, vc.path, XATTR_FINDER_INFO, next, 32) :
-					LINUX_SYSCALL(__NR_getxattr, vc.path, XATTR_FINDER_INFO, next, 32);
-#else
-				rv = attribute_fd_finder_info(fd, alist->volattr != 0, next);
-#endif
+				rv = attribute_user_xattr(fd, fileStat.st_mode, XATTR_FINDER_INFO, next, 32);
 				if (rv < 0)
 					memset(next, 0, 32);
 				// getattrlist() leaves an all-zero (or missing) FinderInfo out
@@ -908,13 +827,7 @@ rv = LINUX_SYSCALL(__NR_fstatat64, vc.dfd, vc.path, &fileStat,
 			} else if (width->bit == 0x00000400) {
 				pack_uint64(next, (uint64_t)fileStat.st_blocks * 512);
 			} else if (width->bit == ATTR_FILE_RSRCLENGTH) {
-#if HAS_PATH
-				rv = (options & FSOPT_NOFOLLOW) ?
-					LINUX_SYSCALL(__NR_lgetxattr, vc.path, XATTR_RESOURCE_FORK, NULL, 0) :
-					LINUX_SYSCALL(__NR_getxattr, vc.path, XATTR_RESOURCE_FORK, NULL, 0);
-#else
-				rv = LINUX_SYSCALL(__NR_fgetxattr, fd, XATTR_RESOURCE_FORK, NULL, 0);
-#endif
+				rv = attribute_user_xattr(fd, fileStat.st_mode, XATTR_RESOURCE_FORK, NULL, 0);
 				int64_t length = rv < 0 ? 0 : rv;
 				memcpy(next, &length, sizeof(length));
 			} else if (width->bit == 0x00002000) {
@@ -957,13 +870,7 @@ rv = LINUX_SYSCALL(__NR_fstatat64, vc.dfd, vc.path, &fileStat,
 
 	if (alist->commonattr & ATTR_CMN_FNDRINFO)
 	{
-#if HAS_PATH
-		rv = (options & FSOPT_NOFOLLOW) ?
-			LINUX_SYSCALL(__NR_lgetxattr, vc.path, XATTR_FINDER_INFO, next, 32) :
-			LINUX_SYSCALL(__NR_getxattr, vc.path, XATTR_FINDER_INFO, next, 32);
-#else
-		rv = attribute_fd_finder_info(fd, alist->volattr != 0, next);
-#endif
+		rv = attribute_user_xattr(fd, fileStat.st_mode, XATTR_FINDER_INFO, next, 32);
 		if (rv < 0)
 			memset(next, 0, 32);
 		next += 32;
@@ -983,13 +890,7 @@ rv = LINUX_SYSCALL(__NR_fstatat64, vc.dfd, vc.path, &fileStat,
 
 	if (packedFile & ATTR_FILE_RSRCLENGTH)
 	{
-#if HAS_PATH
-		rv = (options & FSOPT_NOFOLLOW) ?
-			LINUX_SYSCALL(__NR_lgetxattr, vc.path, XATTR_RESOURCE_FORK, NULL, 0) :
-			LINUX_SYSCALL(__NR_getxattr, vc.path, XATTR_RESOURCE_FORK, NULL, 0);
-#else
-		rv = LINUX_SYSCALL(__NR_fgetxattr, fd, XATTR_RESOURCE_FORK, NULL, 0);
-#endif
+		rv = attribute_user_xattr(fd, fileStat.st_mode, XATTR_RESOURCE_FORK, NULL, 0);
 		int64_t length = rv < 0 ? 0 : rv;
 		memcpy(next, &length, sizeof(length));
 		next += sizeof(int64_t);
@@ -1004,41 +905,80 @@ attributes_packed:
 	return 0;
 }
 
+// Every per-object field in one record uses this owned reference. Borrowed
+// fgetattrlist descriptors are duplicated once so close/reuse in another
+// thread cannot redirect later fields. No readable open or pathname fallback.
+static int attribute_bind_object(int fd,
+#if HAS_PATH
+	const char* path, unsigned long options, struct vchroot_expand_args* resolved
+#else
+	unsigned long options
+#endif
+)
+{
+#if HAS_PATH
+	unsigned int flags = (options & FSOPT_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
+	int result = vchroot_prepare(resolved, atfd(fd), path, flags);
+	if (result >= 0)
+		result = vchroot_resolve(resolved, flags);
+#else
+	(void)options;
+	int result = LINUX_SYSCALL(__NR_fcntl, fd, 1030 /* F_DUPFD_CLOEXEC */, 0);
+#endif
+	return result < 0 ? errno_linux_to_bsd(result) : result;
+}
+
+static long attribute_get_object(int fd,
+#if HAS_PATH
+	const char* path,
+#endif
+	struct xnu_attrlist* alist, void* buffer, __SIZE_TYPE__ size,
+	unsigned long options, int bulk)
+{
+	const char* name = NULL;
+#if HAS_PATH
+	struct vchroot_expand_args resolved;
+	int object = attribute_bind_object(fd, path, options, &resolved);
+	name = resolved.path;
+#else
+	int object = attribute_bind_object(fd, options);
+#endif
+	if (object < 0)
+		return object;
+	long result = attribute_pack_object(object, name, alist, buffer, size, options, bulk);
+	close_internal(object);
+	return result;
+}
+
 extern int strncmp(const char*, const char*, __SIZE_TYPE__);
 #include "mountroot.h"
 
-static int attribute_directory_mount_status(int fd, const char* path, uint32_t* status)
+static int attribute_directory_mount_status(int object, uint32_t* status)
 {
-	int object = fd;
-	if (path) {
-		object = LINUX_SYSCALL(__NR_openat, fd, path,
-			010000000 | LINUX_O_CLOEXEC | LINUX_O_NOFOLLOW, 0);
-		if (object < 0) return errno_linux_to_bsd(object);
-	}
 	struct vchroot_expand_args guest = { .flags = VCHROOT_FOLLOW, .dfd = -100 };
 	strcpy(guest.path, "/");
-	int result = vchroot_expand(&guest);
-	int guest_fd = -1, root_fd = -1;
-	if (result >= 0) {
-		guest_fd = LINUX_SYSCALL(__NR_openat, guest.dfd, guest.path,
-			010000000 | LINUX_O_CLOEXEC, 0);
-		result = guest_fd < 0 ? errno_linux_to_bsd(guest_fd) : 0;
-	}
+	int guest_fd = vchroot_resolve(&guest, VCHROOT_FOLLOW);
+	int root_fd = -1;
+	int result = guest_fd < 0 ? errno_linux_to_bsd(guest_fd) : 0;
 	if (result >= 0) {
 		root_fd = attribute_open_volume_root(object, guest_fd);
 		result = root_fd < 0 ? root_fd : 0;
 	}
 	if (result >= 0) {
 		struct linux_stat object_stat, root_stat;
+#ifdef __NR_fstat64
+		long rv = LINUX_SYSCALL(__NR_fstat64, object, &object_stat);
+		if (rv >= 0) rv = LINUX_SYSCALL(__NR_fstat64, root_fd, &root_stat);
+#else
 		long rv = LINUX_SYSCALL(__NR_fstat, object, &object_stat);
 		if (rv >= 0) rv = LINUX_SYSCALL(__NR_fstat, root_fd, &root_stat);
+#endif
 		if (rv < 0) result = errno_linux_to_bsd(rv);
 		else *status = object_stat.st_dev == root_stat.st_dev &&
 			object_stat.st_ino == root_stat.st_ino ? 1 : 0;
 	}
 	if (root_fd >= 0) close_internal(root_fd);
 	if (guest_fd >= 0) close_internal(guest_fd);
-	if (path) close_internal(object);
 	return result;
 }
 
@@ -1062,44 +1002,30 @@ long FUNC_NAME(int fd,
 #endif
 			alist, buffer, size, options, 0);
 
-	int object = fd, result;
+	int object, result;
 #if HAS_PATH
-	if (!path)
-		return -EFAULT;
-	struct vchroot_expand_args input = { .flags = (options & FSOPT_NOFOLLOW) ? 0 : VCHROOT_FOLLOW, .dfd = atfd(fd) };
-	strcpy(input.path, path);
-	result = vchroot_expand(&input);
-	if (result < 0)
-		return result;
-	object = LINUX_SYSCALL(__NR_openat, input.dfd, input.path,
-		010000000 | LINUX_O_CLOEXEC | ((options & FSOPT_NOFOLLOW) ? LINUX_O_NOFOLLOW : 0), 0);
-	if (object < 0)
-		return errno_linux_to_bsd(object);
+	struct vchroot_expand_args input;
+	object = attribute_bind_object(fd, path, options, &input);
+#else
+	object = attribute_bind_object(fd, options);
 #endif
+	if (object < 0)
+		return object;
 	struct vchroot_expand_args guest = { .flags = VCHROOT_FOLLOW, .dfd = -100 };
 	strcpy(guest.path, "/");
-	result = vchroot_expand(&guest);
-	int guest_fd = -1, root_fd = -1;
-	if (result >= 0) {
-		guest_fd = LINUX_SYSCALL(__NR_openat, guest.dfd, guest.path, 010000000 | LINUX_O_CLOEXEC, 0);
-		result = guest_fd < 0 ? errno_linux_to_bsd(guest_fd) : 0;
-	}
+	int guest_fd = vchroot_resolve(&guest, VCHROOT_FOLLOW);
+	int root_fd = -1;
+	result = guest_fd < 0 ? errno_linux_to_bsd(guest_fd) : 0;
 	if (result >= 0) {
 		root_fd = attribute_open_volume_root(object, guest_fd);
 		result = root_fd < 0 ? root_fd : 0;
 	}
 	if (guest_fd >= 0)
 		close_internal(guest_fd);
-#if HAS_PATH
 	close_internal(object);
-#endif
 	if (result < 0)
 		return result;
-	long packed = attribute_get_object(root_fd,
-#if HAS_PATH
-		".",
-#endif
-		alist, buffer, size, options, 0);
+	long packed = attribute_pack_object(root_fd, NULL, alist, buffer, size, options, 0);
 	close_internal(root_fd);
 	return packed;
 }

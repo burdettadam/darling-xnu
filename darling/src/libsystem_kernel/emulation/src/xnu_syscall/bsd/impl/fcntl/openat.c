@@ -28,7 +28,6 @@
 #endif
 
 extern int strcmp(const char *s1, const char *s2);
-extern char* strcpy(char* dst, const char* src);
 
 // O_SYMLINK opens the object itself; unlike what its name suggests it only differs from a plain open when the object
 // is a symlink (observed on macOS 26.7.3: a regular file or directory opened with O_SYMLINK can be read, written
@@ -114,10 +113,10 @@ long sys_openat_common(int fd, const char* filename, int flags, unsigned int mod
 	// makes the call fail with EEXIST (POSIX open(2)) instead of creating or opening its target.
 	// Resolving the link here would hide it from the kernel.
 	bool exclusive_create = (flags & BSD_O_CREAT) && (flags & BSD_O_EXCL);
-	vc.flags = (flags & BSD_O_SYMLINK || flags & BSD_O_NOFOLLOW || exclusive_create) ? 0 : VCHROOT_FOLLOW;
-	vc.dfd = atfd(fd);
-
-	strcpy(vc.path, filename);
+	ret = vchroot_prepare(&vc, atfd(fd), filename,
+		(flags & BSD_O_SYMLINK || flags & BSD_O_NOFOLLOW || exclusive_create) ? 0 : VCHROOT_FOLLOW);
+	if (ret < 0)
+		return errno_linux_to_bsd(ret);
 	ret = vchroot_expand(&vc);
 	if (ret < 0) {
 		return errno_linux_to_bsd(ret);

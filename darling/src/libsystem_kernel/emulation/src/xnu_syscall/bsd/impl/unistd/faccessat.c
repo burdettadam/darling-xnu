@@ -9,8 +9,6 @@
 #include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 
-extern char* strcpy(char* dst, const char* src);
-
 long sys_faccessat(int fd, const char* filename, int amode, int flag)
 {
 	int ret;
@@ -22,20 +20,32 @@ long sys_faccessat(int fd, const char* filename, int amode, int flag)
 	if (filename == 0)
 		return -EFAULT;
 
-	vc.flags = (flag & (BSD_AT_SYMLINK_NOFOLLOW | BSD_AT_SYMLINK_NOFOLLOW_ANY)) ? 0 : VCHROOT_FOLLOW;
-	vc.dfd = atfd(fd);
-
-	strcpy(vc.path, filename);
+	/* The documented access modes are F_OK (0), R_OK (4), W_OK (2), X_OK
+	 * (1). Do not silently erase restrictions supported by other *at calls. */
+	if ((amode & ~7) || (flag & ~(BSD_AT_EACCESS | BSD_AT_SYMLINK_NOFOLLOW)))
+		return -EINVAL;
+	ret = vchroot_prepare(&vc, atfd(fd), filename,
+		(flag & BSD_AT_SYMLINK_NOFOLLOW) ? 0 : VCHROOT_FOLLOW);
+	if (ret < 0)
+		return errno_linux_to_bsd(ret);
 
 	ret = vchroot_expand(&vc);
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 
-	linux_flags = atflags_bsd_to_linux(flag);
-	if (linux_flags == LINUX_AT_INVALID)
-		return -EINVAL;
-
-	ret = LINUX_SYSCALL(__NR_faccessat, vc.dfd, vc.path, amode, linux_flags);
+	linux_flags = (flag & BSD_AT_SYMLINK_NOFOLLOW) ? LINUX_AT_SYMLINK_NOFOLLOW : 0;
+	if (flag & BSD_AT_EACCESS)
+		linux_flags |= 0x200; /* Linux AT_EACCESS; operation-specific, not REMOVEDIR. */
+	if (linux_flags) {
+		/* The raw faccessat ABI has only three arguments. faccessat2 (439
+		 * on Linux x86_64/i386/ARM64) is required for these flags. Keep the
+		 * pathname so native search checks still include its ancestors. */
+		ret = LINUX_SYSCALL(439, vc.dfd, vc.path, amode, linux_flags);
+		if (ret == -38 /* Linux ENOSYS */)
+			return -ENOTSUP;
+	} else {
+		ret = LINUX_SYSCALL(__NR_faccessat, vc.dfd, vc.path, amode);
+	}
 
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);

@@ -262,6 +262,27 @@ long guest_mount_statfs(const char* host_path, struct bsd_statfs64* buf)
 	return guest_mount_describe(host_path, buf);
 }
 
+long guest_mount_statfs_fd(int fd, const char* host_path, struct bsd_statfs64* buf)
+{
+	struct linux_statfs64 lbuf;
+	struct linux_stat object;
+	long ret = linux_statfs_fd(fd, &lbuf);
+	if (ret < 0)
+		return errno_linux_to_bsd(ret);
+#ifdef __NR_fstat64
+	ret = LINUX_SYSCALL(__NR_fstat64, fd, &object);
+#else
+	ret = LINUX_SYSCALL(__NR_fstat, fd, &object);
+#endif
+	if (ret < 0)
+		return errno_linux_to_bsd(ret);
+	statfs_linux_to_bsd64(&lbuf, buf);
+	ret = guest_mount_describe(host_path, buf);
+	if (ret == 0)
+		buf->f_fsid = (buf->f_fsid & 0xffffffff00000000ULL) | (unsigned int)object.st_dev;
+	return ret;
+}
+
 struct list_state
 {
 	const struct guest_root* root;

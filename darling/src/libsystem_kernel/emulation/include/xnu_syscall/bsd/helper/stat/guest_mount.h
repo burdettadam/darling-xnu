@@ -31,6 +31,14 @@ long guest_mount_describe(const char* host_path, struct bsd_statfs64* buf);
 long guest_mount_statfs(const char* host_path, struct bsd_statfs64* buf);
 
 /**
+ * The native statfs and device ID come from the held descriptor. host_path is
+ * used only by the existing guest mount-description layer, whose mount names,
+ * options and synthetic flags remain a pathname-based mount-table observation.
+ * The caller keeps fd alive for this call. Returns a negative BSD errno on error.
+ */
+long guest_mount_statfs_fd(int fd, const char* host_path, struct bsd_statfs64* buf);
+
+/**
  * Writes the name of the volume that holds `host_path` (a host path) to `name`, NUL-terminated, for
  * getattrlist(ATTR_VOL_NAME): the name a FUSE file system gives in the "darling.volume.name" xattr of its root (as
  * darling-dmg does for disk images); "Macintosh HD" for the root volume, the default name of a Mac's startup volume;

@@ -5,3 +5,5 @@
 #define main getattrlist_unused_resolver_main
 #include "../../src/libsystem_kernel/emulation/src/linux_premigration/vchroot_userspace.c"
 #undef main
+
+void getattrlist_force_walk(int force) { vch_fast_off = force; }
