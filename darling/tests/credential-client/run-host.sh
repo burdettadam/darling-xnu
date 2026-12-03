@@ -5,6 +5,9 @@ emulation="$here/../../src/libsystem_kernel/emulation"
 server=${1:?matching darlingserver source directory is required}
 compiler=${2:-cc}
 test_case=${3:-credentials}
+if [ "$test_case" = pairs ]; then
+    python3 "$here/check-pair-route.py"
+fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/darling-credential-client.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 mkdir -p "$work/include/darling" "$work/generated/darlingserver" "$work/darwin-errno/sys" "$work/darwin-limits/sys"
@@ -30,7 +33,7 @@ fi
 # that warning suppressed so the regression can exercise its setgroups path.
 "$compiler" "$@" -Wno-unused-parameter \
     -c "$emulation/src/xnu_syscall/bsd/impl/unistd/initgroups.c" -o "$work/initgroups.o"
-for source in getuid geteuid getgid getegid setuid seteuid setgid setegid settid issetugid getgroups setgroups; do
+for source in getuid geteuid getgid getegid setuid seteuid setgid setegid setreuid setregid settid issetugid getgroups setgroups; do
     set -- "$@" "$emulation/src/xnu_syscall/bsd/impl/unistd/$source.c"
 done
 "$compiler" "$@" "$work/errno.o" "$work/initgroups.o" "$here/client.c" -o "$work/test"

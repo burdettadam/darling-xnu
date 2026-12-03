@@ -21,6 +21,8 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/seteuid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/setgid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/setegid.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/setreuid.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/setregid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/settid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/issetugid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getgroups.h>
@@ -29,6 +31,8 @@
 
 _Static_assert(dserver_callnum_credentials == 118U && dserver_callnum_credential_taint == 119U,
 	"the matching server must append the taint query without renumbering credentials");
+_Static_assert(dserver_credential_setreuid == 5U && dserver_credential_setregid == 6U,
+	"the matching server must implement the reserved paired-ID operations");
 
 static uint32_t ids[6] = {501, 0, 0, 20, 0, 0};
 static uint32_t last_operation, last_first, last_second;
@@ -201,8 +205,56 @@ static void test_groups(void)
 	expect_child(child, 0, "a fork child queries fresh group state without an inherited client cache lock");
 }
 
+static void test_pairs(void)
+{
+	const struct pair_setter {
+		long (*call)(uint32_t, uint32_t);
+		uint32_t operation;
+	} setters[] = {
+		{sys_setreuid, dserver_credential_setreuid},
+		{sys_setregid, dserver_credential_setregid},
+	};
+	const uint32_t operands[][2] = {
+		{0, 0}, {501, 502}, {UINT32_MAX, 502}, {501, UINT32_MAX},
+		{UINT32_MAX, UINT32_MAX}, {UINT32_MAX - 1, UINT32_MAX - 2},
+		{UINT32_C(0x80000000), UINT32_C(0x80000001)},
+	};
+	for (unsigned i = 0; i < sizeof(setters) / sizeof(setters[0]); ++i) {
+		for (unsigned j = 0; j < sizeof(operands) / sizeof(operands[0]); ++j) {
+			unsigned before = calls;
+			reply_status = 0;
+			check(setters[i].call(operands[j][0], operands[j][1]) == 0 && calls == before + 1,
+				"one paired syscall sends exactly one credentials RPC, including both KEEP operands");
+			check(last_operation == setters[i].operation && last_first == operands[j][0] &&
+				last_second == operands[j][1], "both pair operands retain all 32 bits in the correct wire positions");
+		}
+		const struct { int linux_error, darwin_error; } errors[] = {
+			{-1, -1}, {-11, -35}, {-22, -22}, {-38, -78}, {-32, -32},
+		};
+		for (unsigned j = 0; j < sizeof(errors) / sizeof(errors[0]); ++j) {
+			unsigned before = calls;
+			reply_status = errors[j].linux_error;
+			check(setters[i].call(UINT32_MAX, 61001) == errors[j].darwin_error && calls == before + 1 &&
+				last_operation == setters[i].operation && last_first == UINT32_MAX && last_second == 61001,
+				"denial, retry, invalid, unavailable and transport errors use the actual Darwin errno converter");
+			check(legacy_calls == 0, "a failed paired setter never retries through legacy or separate scalar RPCs");
+		}
+		reply_status = 0;
+		check(sys_getuid() == ids[0] && sys_geteuid() == ids[1] &&
+			sys_getgid() == ids[3] && sys_getegid() == ids[4],
+			"a paired setter does not synthesize a local credential cache");
+	}
+	check(group_calls == 0 && taint_calls == 0 && legacy_calls == 0,
+		"paired setters neither emulate groups/taint locally nor use the collapsed-ID interface");
+}
+
 int main(int argc, char** argv)
 {
+	if (argc == 2 && strcmp(argv[1], "pairs") == 0) {
+		test_pairs();
+		printf("CREDENTIAL_PAIRS_CLIENT_RESULT checks=%u failures=%u\n", checks, failures);
+		return failures ? 1 : 0;
+	}
 	if (argc == 2 && strcmp(argv[1], "groups") == 0) {
 		test_groups();
 		printf("GROUPS_CLIENT_RESULT checks=%u failures=%u\n", checks, failures);

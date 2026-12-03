@@ -353,6 +353,8 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/impl/unistd/setgid.c
 	src/xnu_syscall/bsd/impl/unistd/setgroups.c
 	src/xnu_syscall/bsd/impl/unistd/setpgid.c
+	src/xnu_syscall/bsd/impl/unistd/setreuid.c
+	src/xnu_syscall/bsd/impl/unistd/setregid.c
 	src/xnu_syscall/bsd/impl/unistd/setsid.c
 	src/xnu_syscall/bsd/impl/unistd/settid.c
 	src/xnu_syscall/bsd/impl/unistd/setuid.c
@@ -500,7 +502,10 @@ add_test(NAME xnu_credential_client
 add_test(NAME xnu_supplementary_groups_client
 	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/credential-client/run-host.sh"
 		"${CMAKE_SOURCE_DIR}/src/external/darlingserver" "${HOST_CC}" groups)
-set_tests_properties(xnu_credential_client xnu_supplementary_groups_client PROPERTIES TIMEOUT 60)
+add_test(NAME xnu_credential_pairs_client
+	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/credential-client/run-host.sh"
+		"${CMAKE_SOURCE_DIR}/src/external/darlingserver" "${HOST_CC}" pairs)
+set_tests_properties(xnu_credential_client xnu_supplementary_groups_client xnu_credential_pairs_client PROPERTIES TIMEOUT 60)
 
 # Public process identity adapters use the matching server's current Process.
 add_test(NAME xnu_process_info_credentials

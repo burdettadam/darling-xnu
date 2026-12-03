@@ -29,14 +29,43 @@ series.
 The companion server change rejects legacy `uidgid` mutations; this client
 also rejects unsupported thread identity locally as described below. The
 `issetugid` adapter now reads stored taint, while its trusted exec/set-ID policy
-and ownership reporting remain incomplete. The paired-ID Libc interfaces are
-unchanged.
+and ownership reporting remain incomplete. The paired-ID public libsyscall
+aliases now reach the typed operations described below; their generated
+assembly is unchanged.
 
 Getters preserve the existing fatal response to RPC transport failure because
 their public interfaces do not have an error return. Setter errors continue
 through the actual Linux-to-Darwin errno conversion. Unsigned 32-bit IDs retain
 their bit patterns; single-ID `-1` reaches server validation and is not an
 unchanged-ID request.
+
+## Paired IDs
+
+BSD slots 126 (`setreuid`) and 127 (`setregid`) now call typed adapters built
+into emulation. The existing generated conforming public libsyscall aliases
+reach those slots. Each adapter sends both unsigned 32-bit operands in one
+credentials RPC using the existing reserved operation 5 or 6, including the
+all-ones unchanged operand. Two scalar calls would lose atomic pair validation
+and are never used. Errors pass through the actual errno converter; an older
+server's unsupported-operation error remains an error.
+
+The client owns no saved-ID formula or permission cache. It requires the
+matching server's [approved development rule](https://github.com/burdettadam/darlingserver/blob/f438fce97030a159570f04374c728dbf2ecfd498/tests/credential-pairs.md).
+That rule validates both operands against one pre-call credential tuple and
+sets saved ID to the resulting effective ID after every successful pair,
+including `(-1, -1)`. Its public native observations, approved extrapolation
+and conservative unmeasured case are recorded there. This wiring does not
+expand that evidence to other native releases or architectures, execute a
+Darling guest, or qualify sudo.
+
+The independent `pairs` host mode has 51 assertions. Actual compiled adapters
+exercise two-operand transmission, sentinel/high-bit preservation, one RPC per
+operation, denial/retry/unavailable/transport errno conversion and no scalar or
+legacy fallback. Getters continue to use fresh server replies. A source-binding
+check additionally verifies the public syscall numbers, dispatch entries,
+explicit CMake source list and generated aliases. These checks do not prove
+the complete linked guest route or the server's transition semantics; the
+matched guest saved-ID gate remains separate.
 
 ## Supplementary groups
 
@@ -128,8 +157,9 @@ cmake -S darling/tests/credential-client -B build-credential-client \
 (cd build-credential-client && ctest --output-on-failure)
 ```
 
-The full Darling build registers `xnu_credential_client` and
-`xnu_supplementary_groups_client`. The test compiles the thirteen actual syscall
+The full Darling build registers `xnu_credential_client`,
+`xnu_supplementary_groups_client` and `xnu_credential_pairs_client`.
+The test compiles the fifteen actual syscall
 adapters and the actual errno conversion. It generates
 the RPC declarations from the supplied server, and replaces the RPC functions
 with a transport fixture. It reuses this checkout's public Darwin errno header
@@ -178,8 +208,9 @@ Supplementary-group behavior follows the public [getgroups][getgroups] and
 [setgroups][setgroups] manuals and this checkout's public group-limit header.
 The implementation reuses Darling's generated RPC interface and errno converter.
 The test is independently written; numeric fixture IDs are local inputs, not
-copied external fixtures. No restricted Apple source, disassembly or undocumented
-paired-ID rule informed this change.
+copied external fixtures. No restricted Apple source or disassembly informed
+this change. The paired-ID adapter forwards the separately approved server
+rule without reconstructing that rule in the client.
 
 [thread-identity]: https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/pthread_setugid_np.2
 [issetugid]: https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/issetugid.2.html

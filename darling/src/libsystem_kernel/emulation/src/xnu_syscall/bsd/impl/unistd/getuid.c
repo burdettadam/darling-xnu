@@ -40,7 +40,14 @@ void __getrealuidgid(int32_t* uid, int32_t* gid)
 
 long __set_credential(uint32_t operation, uint32_t id)
 {
-	int result = dserver_rpc_credentials(operation, id, 0,
+	return __set_credential_pair(operation, id, 0);
+}
+
+long __set_credential_pair(uint32_t operation, uint32_t real, uint32_t effective)
+{
+	// The server validates both operands against one pre-call credential tuple.
+	// Keep the pair in one RPC; two scalar setters cannot provide that contract.
+	int result = dserver_rpc_credentials(operation, real, effective,
 		NULL, NULL, NULL, NULL, NULL, NULL);
 	return result < 0 ? errno_linux_to_bsd(result) : result;
 }

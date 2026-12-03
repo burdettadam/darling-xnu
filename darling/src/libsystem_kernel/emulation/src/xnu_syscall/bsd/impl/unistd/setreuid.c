@@ -1,0 +1,8 @@
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/setreuid.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getuid.h>
+#include <darlingserver/rpc-supplement.h>
+
+long sys_setreuid(uint32_t real, uint32_t effective)
+{
+	return __set_credential_pair(dserver_credential_setreuid, real, effective);
+}
