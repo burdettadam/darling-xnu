@@ -72,4 +72,18 @@ static inline long darling_bsdflags_set(const char* lpath, uint32_t v)
 	return LINUX_SYSCALL(__NR_setxattr, lpath, DARLING_BSDFLAGS_XATTR, &v, sizeof(v), 0);
 }
 
+// The caller owns fd throughout and has checked it is a regular file or a
+// directory. Only an O_PATH descriptor needs its live proc-fd reference.
+static inline long darling_bsdflags_set_fd(int fd, uint32_t v)
+{
+	long r = v ? LINUX_SYSCALL(__NR_fsetxattr, fd, DARLING_BSDFLAGS_XATTR, &v, sizeof(v), 0) :
+		LINUX_SYSCALL(__NR_fremovexattr, fd, DARLING_BSDFLAGS_XATTR);
+	if (r == -9 /* EBADF: O_PATH */)
+	{
+		char path[32];
+		return darling_bsdflags_set(darling_bsdflags_fd_path(fd, path), v);
+	}
+	return (!v && (r == -61 /* ENODATA */ || r == -95 /* EOPNOTSUPP */)) ? 0 : r;
+}
+
 #endif

@@ -3,14 +3,12 @@
 #include <stdint.h>
 
 #include <darling/emulation/common/base.h>
-#include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
-#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/file_metadata.h>
 
-extern char *strcpy(char *dest, const char *src);
 extern void *memcpy(void *dest, const void *src, __SIZE_TYPE__ n);
-extern int do_linux_fchmodat(int fd, const char* path, int mode, int flag);
+extern long close_internal(int fd);
 
 #define ATTR_BIT_MAP_COUNT 5
 
@@ -35,14 +33,6 @@ extern int do_linux_fchmodat(int fd, const char* path, int mode, int flag);
 #define FORK_SUPPORTED 0
 
 #define FSOPT_NOFOLLOW 1
-
-#define LINUX_UTIME_OMIT	((1l << 30) - 2l)
-
-struct timespec
-{
-	long tv_sec;
-	long tv_nsec;
-};
 
 // struct kauth_filesec of the ATTR_CMN_EXTENDED_SECURITY value: a magic number, the GUIDs of the owner and the group
 // (null: not set), and the ACL: the number of entries (KAUTH_FILESEC_NOACL: none) and flags, then the entries
@@ -78,8 +68,8 @@ static int setattrlist_check_security(const char* value, int is_reference, const
 	if (length < KAUTH_FILESEC_HEADER_SIZE)
 		return -EINVAL;
 	// the reference's offset is from the reference itself
-	long start = (value - buffer) + (long) offset;
-	if (start < 0 || (unsigned long) start > bufferSize || length > bufferSize - (unsigned long) start)
+	int64_t start = (int64_t)(value - buffer) + (int64_t) offset;
+	if (start < 0 || (uint64_t) start > bufferSize || length > bufferSize - (uint64_t) start)
 		return -EINVAL;
 
 	const unsigned char* filesec = (const unsigned char*) buffer + start;
@@ -96,153 +86,100 @@ static int setattrlist_check_security(const char* value, int is_reference, const
 	return 0;
 }
 
+// The packed request can be only four-byte aligned. Copy scalars into local
+// storage and validate every requested field before the first native write.
+// Linux's UTIME_NOW/OMIT encodings are not setattrlist timestamp values.
+static int setattrlist_time_valid(const struct darling_metadata_timespec* time)
+{
+	return time->tv_nsec >= 0 && time->tv_nsec < 1000000000;
+}
+
 long
 FUNC_NAME(int fd,
-
 #if HAS_PATH
 const char* path,
 #endif
-
 struct xnu_attrlist* alist, void *attributeBuffer, __SIZE_TYPE__ bufferSize, unsigned long options)
 {
-	int rv;
-	char* next;
-	int linux_at_flag = 0;
-
-	if (options & FSOPT_NOFOLLOW)
-		linux_at_flag |= LINUX_AT_SYMLINK_NOFOLLOW;
-
 	if (!alist)
 		return -EFAULT;
+	struct xnu_attrlist attributes = *alist;
+	if (attributes.bitmapcount != ATTR_BIT_MAP_COUNT || (options & ~FSOPT_NOFOLLOW))
+		return -EINVAL;
+	if ((attributes.commonattr & ~COMMON_SUPPORTED) || attributes.volattr || attributes.dirattr ||
+		attributes.fileattr || attributes.forkattr)
+		return -EINVAL;
 
-#if HAS_PATH
-	if (!path)
+	uint32_t common = attributes.commonattr;
+	if (common && !attributeBuffer)
 		return -EFAULT;
+	__SIZE_TYPE__ required = 0;
+	if (common & ATTR_CMN_MODTIME) required += sizeof(struct darling_metadata_timespec);
+	if (common & ATTR_CMN_ACCTIME) required += sizeof(struct darling_metadata_timespec);
+	if (common & ATTR_CMN_ACCESSMASK) required += 4;
+	if (common & ATTR_CMN_EXTENDED_SECURITY) required += 8;
+	if (common & ATTR_CMN_UUID) required += 16;
+	if (common & ATTR_CMN_GRPUUID) required += 16;
+	if (required > bufferSize)
+		return -EINVAL;
 
+	struct darling_metadata_timespec times[2] = {
+		{ 0, DARLING_METADATA_UTIME_OMIT }, { 0, DARLING_METADATA_UTIME_OMIT }
+	};
+	uint32_t permissions = 0;
+	const char* buffer = attributeBuffer;
+	__SIZE_TYPE__ offset = 0;
+	if (common & ATTR_CMN_MODTIME) {
+		memcpy(&times[1], buffer + offset, sizeof(times[1]));
+		if (!setattrlist_time_valid(&times[1])) return -EINVAL;
+		offset += sizeof(times[1]);
+	}
+	if (common & ATTR_CMN_ACCTIME) {
+		memcpy(&times[0], buffer + offset, sizeof(times[0]));
+		if (!setattrlist_time_valid(&times[0])) return -EINVAL;
+		offset += sizeof(times[0]);
+	}
+	if (common & ATTR_CMN_ACCESSMASK) {
+		memcpy(&permissions, buffer + offset, sizeof(permissions));
+		offset += sizeof(permissions);
+	}
+	if (common & ATTR_CMN_EXTENDED_SECURITY) {
+		int result = setattrlist_check_security(buffer + offset, 1, buffer, bufferSize);
+		if (result < 0) return result;
+		offset += 8;
+	}
+	if (common & ATTR_CMN_UUID) {
+		int result = setattrlist_check_security(buffer + offset, 0, buffer, bufferSize);
+		if (result < 0) return result;
+		offset += 16;
+	}
+	if (common & ATTR_CMN_GRPUUID) {
+		int result = setattrlist_check_security(buffer + offset, 0, buffer, bufferSize);
+		if (result < 0) return result;
+	}
+
+#if HAS_PATH
+	unsigned int follow = (options & FSOPT_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
 	struct vchroot_expand_args vc;
-	vc.flags = (options & FSOPT_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
-	vc.dfd = atfd(fd);
-
-	strcpy(vc.path, path);
-	rv = vchroot_expand(&vc);
-	
-	if (rv < 0)
-		return rv;
-#endif
-
-	if (alist->bitmapcount < ATTR_BIT_MAP_COUNT)
-		return -EINVAL;
-
-	if ((alist->commonattr & COMMON_SUPPORTED) != alist->commonattr)
-		return -EINVAL;
-	if ((alist->volattr & VOLUME_SUPPORTED) != alist->volattr)
-		return -EINVAL;
-	if ((alist->dirattr & DIR_SUPPORTED) != alist->dirattr)
-		return -EINVAL;
-	if ((alist->fileattr & FILE_SUPPORTED) != alist->fileattr)
-		return -EINVAL;
-	if ((alist->forkattr & FORK_SUPPORTED) != alist->forkattr)
-		return -EINVAL;
-
-	next = (char*) attributeBuffer;
-
-	// Look at everything that will not be applied before changing anything. The attributes follow each other in the
-	// order of their bits; the ones that are applied come first.
-	{
-		const char* value = next;
-		if (alist->commonattr & ATTR_CMN_MODTIME)
-			value += sizeof(struct timespec);
-		if (alist->commonattr & ATTR_CMN_ACCTIME)
-			value += sizeof(struct timespec);
-		if (alist->commonattr & ATTR_CMN_ACCESSMASK)
-			value += 4;
-		__SIZE_TYPE__ size = bufferSize;
-		if (alist->commonattr && !attributeBuffer)
-			return -EFAULT;
-		if ((__SIZE_TYPE__)(value - next) > size)
-			return -EINVAL;
-		if (alist->commonattr & ATTR_CMN_EXTENDED_SECURITY)
-		{
-			if ((__SIZE_TYPE__)(value - next) + 8 > size)
-				return -EINVAL;
-			rv = setattrlist_check_security(value, 1, next, size);
-			if (rv < 0)
-				return rv;
-			value += 8;
-		}
-		if (alist->commonattr & ATTR_CMN_UUID)
-		{
-			if ((__SIZE_TYPE__)(value - next) + 16 > size)
-				return -EINVAL;
-			rv = setattrlist_check_security(value, 0, next, size);
-			if (rv < 0)
-				return rv;
-			value += 16;
-		}
-		if (alist->commonattr & ATTR_CMN_GRPUUID)
-		{
-			if ((__SIZE_TYPE__)(value - next) + 16 > size)
-				return -EINVAL;
-			rv = setattrlist_check_security(value, 0, next, size);
-			if (rv < 0)
-				return rv;
-		}
-	}
-
-	if (alist->commonattr & ATTR_CMN_CRTIME)
-	{
-		struct timespec* ts = (struct timespec*) next;
-		next += sizeof(struct timespec);
-	}
-    if (alist->commonattr & ATTR_CMN_MODTIME)
-	{
-		struct timespec* ts = (struct timespec*) next;
-		struct timespec times[2] = {
-			{ LINUX_UTIME_OMIT, LINUX_UTIME_OMIT },
-			*ts
-		};
-#if HAS_PATH
-		rv = LINUX_SYSCALL(__NR_utimensat, LINUX_AT_FDCWD, vc.path, times, linux_at_flag);
+	int object = vchroot_prepare(&vc, atfd(fd), path, follow);
+	if (object >= 0)
+		object = vchroot_resolve(&vc, follow);
 #else
-		rv = LINUX_SYSCALL(__NR_utimensat, fd, 0, times, linux_at_flag);
+	int object = darling_metadata_pin(fd);
 #endif
-		if (rv < 0)
-			return errno_linux_to_bsd(rv);
-		next += sizeof(struct timespec);
-	}
-	if (alist->commonattr & ATTR_CMN_CHGTIME)
-	{
-		struct timespec* ts = (struct timespec*) next;
-		next += sizeof(struct timespec);
-	}
-	if (alist->commonattr & ATTR_CMN_ACCTIME)
-	{
-		struct timespec* ts = (struct timespec*) next;
-		struct timespec times[2] = {
-			*ts,
-			{ LINUX_UTIME_OMIT, LINUX_UTIME_OMIT }
-		};
-#if HAS_PATH
-		rv = LINUX_SYSCALL(__NR_utimensat, LINUX_AT_FDCWD, vc.path, times, linux_at_flag);
-#else
-		rv = LINUX_SYSCALL(__NR_utimensat, fd, 0, times, linux_at_flag);
-#endif
-		if (rv < 0)
-			return errno_linux_to_bsd(rv);
-		next += sizeof(struct timespec);
-	}
-    if (alist->commonattr & ATTR_CMN_ACCESSMASK)
-	{
-		int perms = *((int*) next);
-#if HAS_PATH
-		rv = do_linux_fchmodat(LINUX_AT_FDCWD, vc.path, perms, linux_at_flag);
-#else
-		rv = LINUX_SYSCALL(__NR_fchmod, fd, perms);
-#endif
-		if (rv < 0)
-			return errno_linux_to_bsd(rv);
-		next += 4;
-	}
+	if (object < 0)
+		return darling_metadata_result_to_bsd(object);
 
-	return 0;
+	// Do not apply timestamps before discovering that the requested symlink
+	// mode cannot be stored. Native permission/I/O failures can still leave a
+	// partial request: these operations provide no multi-attribute transaction.
+	long result = 0;
+	if (common & ATTR_CMN_ACCESSMASK)
+		result = darling_metadata_mode_supported(object);
+	if (result >= 0 && (common & (ATTR_CMN_MODTIME | ATTR_CMN_ACCTIME)))
+		result = darling_metadata_utimens(object, times);
+	if (result >= 0 && (common & ATTR_CMN_ACCESSMASK))
+		result = darling_metadata_chmod(object, permissions);
+	close_internal(object);
+	return darling_metadata_result_to_bsd(result);
 }

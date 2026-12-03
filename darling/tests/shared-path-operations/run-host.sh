@@ -30,6 +30,8 @@ for source in unistd/faccessat unistd/access unistd/fchmodat fcntl/openat; do
     "$compiler" "$@" -Werror -U_GNU_SOURCE -D_DEFAULT_SOURCE -isystem "$work/darwin-errno" \
         -c "$emulation/src/xnu_syscall/bsd/impl/$source.c" -o "$work/$object.o"
 done
+"$compiler" "$@" -Werror -U_GNU_SOURCE -D_DEFAULT_SOURCE -isystem "$work/darwin-errno" \
+    -c "$emulation/src/xnu_syscall/bsd/helper/misc/file_metadata.c" -o "$work/file-metadata.o"
 "$compiler" "$@" -Werror -c "$emulation/src/conversion/fcntl/open.c" -o "$work/flags.o"
 "$compiler" "$@" -Werror -c "$emulation/src/xnu_syscall/bsd/helper/misc/common_at.c" -o "$work/common-at.o"
 "$compiler" "$@" -Wno-unused-parameter -Wno-sign-compare -Wno-cpp \

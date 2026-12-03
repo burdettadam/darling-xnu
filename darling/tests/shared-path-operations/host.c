@@ -52,6 +52,11 @@ long linux_syscall(long a1, long a2, long a3, long a4, long a5, long a6, int nr)
     return result < 0 ? -errno : result;
 }
 
+long close_internal(int fd)
+{
+    return close(fd) < 0 ? errno_linux_to_bsd(-errno) : 0;
+}
+
 bool pthread_testcancel_presyscall(void) { return canceled; }
 long pthread_cancelable_syscall_restart(long a1, long a2, long a3, long a4,
     long a5, long a6, int nr)

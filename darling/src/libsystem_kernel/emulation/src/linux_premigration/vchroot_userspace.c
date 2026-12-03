@@ -18,7 +18,7 @@
 #	include <dirent.h>
 #	include <fcntl.h>
 
-#	define LINUX_SYSCALL(...) ({ int __rv = syscall(__VA_ARGS__); if (__rv == -1) __rv = -errno; __rv; })
+#	define LINUX_SYSCALL(...) ({ long __rv = syscall(__VA_ARGS__); if (__rv == -1) __rv = -errno; __rv; })
 #	define LINUX_AT_FDCWD AT_FDCWD
 #	define LC_C_LOCALE vch_c_locale()
 #	define LINUX_ENOENT ENOENT
@@ -395,6 +395,7 @@ struct context
 	int symlink_depth;
 	bool unknown_component;
 	bool follow;
+	char* long_links;
 };
 
 static int vchroot_run(const char* path, struct context* ctxt);
@@ -703,6 +704,7 @@ static int vchroot_expand_internal(struct vchroot_expand_args* args, bool allow_
 
 	ctxt.unknown_component = false;
 	ctxt.symlink_depth = 0;
+	ctxt.long_links = NULL;
 	ctxt.current_root = prefix_path;
 	ctxt.current_root_len = prefix_path_len;
 	ctxt.follow = !!(args->flags & VCHROOT_FOLLOW);
@@ -785,6 +787,9 @@ static int vchroot_expand_internal(struct vchroot_expand_args* args, bool allow_
 		*used_fast = fast;
 	if (!fast)
 		rv = vchroot_run(input_path, &ctxt);
+	if (ctxt.long_links)
+		LINUX_SYSCALL(__NR_munmap, ctxt.long_links,
+			(MAX_SYMLINK_DEPTH + 1) * sizeof(ctxt.current_path));
 	if (ctxt.current_path_len > 0)
 		strcpy(args->path, ctxt.current_path);
 	else
@@ -834,6 +839,50 @@ int vchroot_resolve(struct vchroot_expand_args* args, unsigned int final_flags)
 	int fd = -1;
 	int rv = vchroot_expand_internal(args, true, NULL, final_flags, &fd);
 	return rv < 0 ? rv : fd;
+}
+
+static int vchroot_readlink(struct context* ctxt, char* small, unsigned int capacity, char** target)
+{
+#if defined(__NR_readlink)
+	int result = LINUX_SYSCALL(__NR_readlink, ctxt->current_path, small, capacity);
+#else
+	int result = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, ctxt->current_path, small, capacity);
+#endif
+	if (result < 0)
+		return result;
+	*target = small;
+	if ((unsigned int)result >= capacity)
+	{
+		// A full read may be truncated. Keep ordinary links on the existing
+		// small stack buffer; long nested targets use a bounded native mapping
+		// rather than multiplying 4 KiB stack frames or depending on malloc.
+		if (!ctxt->long_links)
+		{
+			const unsigned int size = (MAX_SYMLINK_DEPTH + 1) * sizeof(ctxt->current_path);
+#ifdef __NR_mmap2
+			long memory = LINUX_SYSCALL(__NR_mmap2, 0, size, 3, 0x22, -1, 0);
+#else
+			long memory = LINUX_SYSCALL(__NR_mmap, 0, size, 3, 0x22, -1, 0);
+#endif
+			// PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS.
+			if ((unsigned long)memory >= (unsigned long)-4095)
+				return memory;
+			ctxt->long_links = (char*)memory;
+		}
+		*target = ctxt->long_links + ctxt->symlink_depth * sizeof(ctxt->current_path);
+#if defined(__NR_readlink)
+		result = LINUX_SYSCALL(__NR_readlink, ctxt->current_path, *target, sizeof(ctxt->current_path));
+#else
+		result = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, ctxt->current_path, *target, sizeof(ctxt->current_path));
+#endif
+		if (result < 0)
+			return result;
+		// A partial target could name a different existing object.
+		if ((unsigned int)result >= sizeof(ctxt->current_path))
+			return -LINUX_ENAMETOOLONG;
+	}
+	(*target)[result] = '\0';
+	return result;
 }
 
 static int vchroot_run(const char* input_path, struct context* ctxt)
@@ -907,7 +956,7 @@ static int vchroot_run(const char* input_path, struct context* ctxt)
 			else
 			{
 				if (len + ctxt->current_path_len + 2 > sizeof(ctxt->current_path))
-					return -LINUX_ENOENT;
+					return -LINUX_ENAMETOOLONG;
 				
 				// Append the component
 				const int prevlen = ctxt->current_path_len;
@@ -999,19 +1048,11 @@ after_icase:;
 						// Follow symlink if follow is true or if we haven't reached the end of the input path yet
 						if (ctxt->follow || *end)
 						{
-							char link[512];
-							int rv;
-
-							#if defined(__NR_readlink)
-								rv = LINUX_SYSCALL(__NR_readlink, ctxt->current_path, link, sizeof(link) - 1);
-							#else
-								rv = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, ctxt->current_path, link, sizeof(link) - 1);
-							#endif
-
+							char small_link[512];
+							char* link;
+							int rv = vchroot_readlink(ctxt, small_link, sizeof(small_link), &link);
 							if (rv < 0)
 								return rv;
-
-							link[rv] = '\0';
 
 							// https://github.com/darlinghq/darling/issues/916
 							// Special procfs hack due to the presence of broken symlinks in /proc/xxx/fd/ used to
