@@ -111,9 +111,12 @@ int mutation_resolve(struct vchroot_expand_args* args, unsigned int flags)
 long mutation_resolver_native(long a1, long a2, long a3, long a4, long a5, long a6, int nr)
 {
     if (fail_mapping && nr == SYS_mmap) { errno = ENOMEM; return -1; }
-    if (nr == SYS_readlink && a3 == 4096) {
+    // Path-only expansion reads a pathname; owned resolution reads its held
+    // link with readlinkat(fd, "", ...). Keep the same long-read faults on both.
+    if ((nr == SYS_readlink && a3 == 4096) || (nr == SYS_readlinkat && a4 == 4096)) {
+        void* buffer = (void*)(nr == SYS_readlink ? a2 : a3);
         if (fail_long_read) { errno = EIO; return -1; }
-        if (full_long_read) { memset((void*)a2, '.', a3); return a3; }
+        if (full_long_read) { memset(buffer, '.', 4096); return 4096; }
     }
     long result = syscall(nr, a1, a2, a3, a4, a5, a6);
     if (nr == SYS_mmap && result != -1) { ++active_mappings; ++mapping_allocations; }

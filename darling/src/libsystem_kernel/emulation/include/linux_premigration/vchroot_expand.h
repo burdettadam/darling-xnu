@@ -38,9 +38,12 @@ int vchroot_prepare(struct vchroot_expand_args* args, int dfd,
 // must close the descriptor, including after a later metadata failure.
 //
 // The admitted fast path retains its openat2 object. The compatibility walk
-// binds its completed path once; its intermediate lookups are not atomic or
-// descriptor-pinned. This interface provides neither ownership authority nor a
-// guest-managed/host classification.
+// duplicates a relative base, selects each component relative to its held
+// parent and reads selected links through their descriptors. It returns the
+// selected final object without reopening the diagnostic path. The walk is
+// not an atomic namespace snapshot; native '..', proc links and the existing
+// virtual host export retain their compatibility semantics. This interface
+// provides neither ownership authority nor a guest-managed/host classification.
 int vchroot_resolve(struct vchroot_expand_args* args, unsigned int final_flags);
 int vchroot_unexpand(struct vchroot_unexpand_args* args);
 int vchroot_fdpath(struct vchroot_fdpath_args* args);

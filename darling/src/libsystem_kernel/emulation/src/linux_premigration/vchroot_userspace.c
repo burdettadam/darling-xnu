@@ -89,6 +89,18 @@ extern int memcmp(const void* dest, const void* src, __SIZE_TYPE__ n);
 
 #include <stdint.h>
 
+#ifdef TEST
+#define VCH_O_PATH O_PATH
+#define VCH_O_DIRECTORY O_DIRECTORY
+#define VCH_O_NOFOLLOW O_NOFOLLOW
+#define VCH_O_CLOEXEC O_CLOEXEC
+#else
+#define VCH_O_PATH 010000000
+#define VCH_O_DIRECTORY LINUX_O_DIRECTORY
+#define VCH_O_NOFOLLOW LINUX_O_NOFOLLOW
+#define VCH_O_CLOEXEC LINUX_O_CLOEXEC
+#endif
+
 static bool next_component(const char* from, const char** end);
 
 static char prefix_path[4096] = {0}; // MUST NOT end with '/'
@@ -334,15 +346,12 @@ static void icase_cache_insert(const stat_t* dir_st, const char* comp, size_t co
 }
 
 __attribute__((noinline))
-static bool icase_scan_dir(const char* parent_dir, const stat_t* parent_st, int parent_status,
+static bool icase_scan_dir(int parent_fd, const char* parent_dir, const stat_t* parent_st, int parent_status,
                            const char* comp, size_t comp_len,
                            char* out_name, size_t out_cap, int* out_len)
 {
-#if defined(__NR_open)
-	int dfd = LINUX_SYSCALL(__NR_open, parent_dir, LINUX_O_RDONLY);
-#else
-	int dfd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, parent_dir, LINUX_O_RDONLY);
-#endif
+	int dfd = LINUX_SYSCALL(__NR_openat, parent_fd, parent_dir,
+		LINUX_O_RDONLY | VCH_O_DIRECTORY | VCH_O_CLOEXEC);
 	if (dfd < 0)
 		return false;
 
@@ -396,6 +405,13 @@ struct context
 	bool unknown_component;
 	bool follow;
 	char* long_links;
+	// Only vchroot_resolve owns descriptors. Path-only expansion continues to
+	// accept missing components for creation callers.
+	bool owned;
+	bool final_follow;
+	int root_fd;
+	int current_fd;
+	int pending_fd;
 };
 
 static int vchroot_run(const char* path, struct context* ctxt);
@@ -472,17 +488,6 @@ static void init_vchroot_path(void)
 // mounts, and every error, including a missing component (the walk's case-insensitive lookup) and a dangling link.
 // It differs from the walk in one way: the kernel follows up to 40 symbolic links in a row where the walk gives up
 // after 31 (as macOS does). Nothing is cached, so nothing goes stale.
-#ifdef TEST
-#define VCH_O_PATH O_PATH
-#define VCH_O_DIRECTORY O_DIRECTORY
-#define VCH_O_NOFOLLOW O_NOFOLLOW
-#define VCH_O_CLOEXEC O_CLOEXEC
-#else
-#define VCH_O_PATH 010000000 // the same on every architecture Darling runs on
-#define VCH_O_DIRECTORY LINUX_O_DIRECTORY
-#define VCH_O_NOFOLLOW LINUX_O_NOFOLLOW
-#define VCH_O_CLOEXEC LINUX_O_CLOEXEC
-#endif
 // struct linux_stat has the stat64 layout on i386, which only __NR_fstat64 fills
 #if defined(__NR_fstat64)
 #define VCH_NR_FSTAT __NR_fstat64
@@ -566,7 +571,7 @@ static bool vch_plain(const char* path, bool in_prefix)
 // resolve `path` (absolute, in the prefix or in the real root): the Linux path in `out` and its length,
 // -LINUX_ENOENT, or VCH_FALLBACK (or another negative error) for "use the walk"
 static int vch_resolve(const char* path, bool in_prefix, bool follow, char* out, int outsize,
-		int* object_fd)
+		int* object_fd, int root_fd)
 {
 	struct vch_open_how how = {
 		.flags = VCH_O_PATH | VCH_O_CLOEXEC | (follow ? 0 : VCH_O_NOFOLLOW),
@@ -576,7 +581,7 @@ static int vch_resolve(const char* path, bool in_prefix, bool follow, char* out,
 	int dfd = LINUX_AT_FDCWD;
 	if (in_prefix)
 	{
-		dfd = vch_prefix_fd_get();
+		dfd = root_fd >= 0 ? root_fd : vch_prefix_fd_get();
 		if (dfd < 0)
 			return VCH_FALLBACK;
 	}
@@ -629,6 +634,10 @@ static bool vchroot_fast(struct context* ctxt, const char* input_path, int* out_
 
 	if (vch_fast_off)
 		return false;
+	// A diagnostic /proc name cannot replace a held relative base. The
+	// descriptor walk below uses that base directly, including after rename.
+	if (ctxt->owned && *input_path != '/')
+		return false;
 
 	if (*input_path == '/')
 	{
@@ -673,7 +682,7 @@ static bool vchroot_fast(struct context* ctxt, const char* input_path, int* out_
 		return false;
 
 	int rv = vch_resolve(path, in_prefix, ctxt->follow, ctxt->current_path,
-			sizeof(ctxt->current_path), object_fd);
+			sizeof(ctxt->current_path), object_fd, ctxt->root_fd);
 	if (rv >= 0)
 	{
 		if (rv == 1 && ctxt->current_path[0] == '/')
@@ -690,6 +699,81 @@ static bool vchroot_fast(struct context* ctxt, const char* input_path, int* out_
 	return false;
 }
 
+
+static int vchroot_owned_root(struct context* ctxt)
+{
+	if (ctxt->root_fd < 0)
+		ctxt->root_fd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, prefix_path,
+			VCH_O_PATH | VCH_O_DIRECTORY | VCH_O_CLOEXEC);
+	return ctxt->root_fd;
+}
+
+static int vchroot_owned_replace(struct context* ctxt, int fd)
+{
+	if (fd < 0)
+		return fd;
+	if (ctxt->current_fd >= 0)
+		LINUX_SYSCALL(__NR_close, ctxt->current_fd);
+	ctxt->current_fd = fd;
+	return 0;
+}
+
+static int vchroot_owned_reset(struct context* ctxt)
+{
+	int fd;
+	if (ctxt->current_root_len > 0)
+	{
+		int root = vchroot_owned_root(ctxt);
+		if (root < 0)
+			return root;
+		fd = LINUX_SYSCALL(__NR_fcntl, root, VCH_F_DUPFD_CLOEXEC, 0);
+	}
+	else
+		fd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, "/",
+			VCH_O_PATH | VCH_O_DIRECTORY | VCH_O_CLOEXEC);
+	return vchroot_owned_replace(ctxt, fd);
+}
+
+// Select a component once, relative to the held parent. Case matching supplies
+// a name, never an object: open and inspect the matched name before using it.
+static int vchroot_owned_component(struct context* ctxt, int offset, bool native_follow,
+		stat_t* st)
+{
+	char* name = ctxt->current_path + offset;
+	int flags = VCH_O_PATH | VCH_O_CLOEXEC | (native_follow ? 0 : VCH_O_NOFOLLOW);
+	int fd = LINUX_SYSCALL(__NR_openat, ctxt->current_fd, name, flags);
+#if defined(TEST) || !defined(VARIANT_DYLD)
+	if (fd == -LINUX_ENOENT && icase_enabled)
+	{
+		stat_t parent_st;
+		int result = LINUX_SYSCALL(VCH_NR_FSTAT, ctxt->current_fd, &parent_st);
+		if (result < 0)
+			return result;
+		bool found = false;
+		char matched[ICASE_NAME_MAX + 1];
+		uint16_t cached_length = 0;
+		int matched_length = 0;
+		bool cached = icase_cache_lookup(&parent_st, name, &found, matched, &cached_length);
+		if (cached)
+			matched_length = cached_length;
+		else
+			found = icase_scan_dir(ctxt->current_fd, ".", &parent_st, 0,
+				name, strlen(name), matched, sizeof(matched), &matched_length);
+		if (found)
+		{
+			if ((unsigned int)(offset + matched_length + 2) > sizeof(ctxt->current_path))
+				return -LINUX_ENAMETOOLONG;
+			memcpy(name, matched, matched_length + 1);
+			ctxt->current_path_len = offset + matched_length;
+			fd = LINUX_SYSCALL(__NR_openat, ctxt->current_fd, name, flags);
+		}
+	}
+#endif
+	if (fd < 0)
+		return fd;
+	ctxt->pending_fd = fd;
+	return LINUX_SYSCALL(VCH_NR_FSTAT, fd, st);
+}
 
 // allow_fast false runs the component walk only; *used_fast (optional) tells whether the fast path produced the result
 static int vchroot_expand_internal(struct vchroot_expand_args* args, bool allow_fast,
@@ -708,6 +792,13 @@ static int vchroot_expand_internal(struct vchroot_expand_args* args, bool allow_
 	ctxt.current_root = prefix_path;
 	ctxt.current_root_len = prefix_path_len;
 	ctxt.follow = !!(args->flags & VCHROOT_FOLLOW);
+	ctxt.owned = object_fd != NULL;
+	ctxt.final_follow = !!(final_flags & VCHROOT_FOLLOW);
+	ctxt.root_fd = ctxt.current_fd = ctxt.pending_fd = -1;
+	ctxt.current_path_len = 0;
+	ctxt.current_path[0] = '\0';
+	int rv;
+	bool publish_path = false;
 
 	const char* input_path = args->path;
 
@@ -730,31 +821,55 @@ static int vchroot_expand_internal(struct vchroot_expand_args* args, bool allow_
 	if (*input_path != '/')
 	{
 		char buf[50];
+		int base_fd = args->dfd;
+		if (ctxt.owned)
+		{
+			// Duplicate the caller's base before deriving its diagnostic name.
+			// A concurrent chdir/close/name replacement cannot retarget this walk.
+			base_fd = args->dfd == LINUX_AT_FDCWD ?
+				LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, ".",
+					VCH_O_PATH | VCH_O_DIRECTORY | VCH_O_CLOEXEC) :
+				LINUX_SYSCALL(__NR_fcntl, args->dfd, VCH_F_DUPFD_CLOEXEC, 0);
+			if (base_fd < 0)
+			{
+				rv = base_fd;
+				goto out;
+			}
+			ctxt.current_fd = base_fd;
+		}
 
-		if (args->dfd != -100)
+		if (base_fd != LINUX_AT_FDCWD)
 		{
 			// A relative *at path requires an open directory. Reading its
 			// /proc name alone turns a closed descriptor into ENOENT and
 			// permits non-directories (including a file followed by "..").
 			stat_t directory;
-			int rv = LINUX_SYSCALL(VCH_NR_FSTAT, args->dfd, &directory);
+			rv = LINUX_SYSCALL(VCH_NR_FSTAT, base_fd, &directory);
 			if (rv < 0)
-				return rv;
+				goto out;
 			if ((directory.st_mode & LINUX_S_IFMT) != LINUX_S_IFDIR)
-				return -LINUX_ENOTDIR;
-			__simple_sprintf(buf, "/proc/self/fd/%d", args->dfd);
+			{
+				rv = -LINUX_ENOTDIR;
+				goto out;
+			}
+			__simple_sprintf(buf, "/proc/self/fd/%d", base_fd);
 		}
 		else
 			strcpy(buf, "/proc/self/cwd");
 
 		#if defined(__NR_readlink)
-			int rv = LINUX_SYSCALL(__NR_readlink, buf, ctxt.current_path, sizeof(ctxt.current_path) - 1);
+			rv = LINUX_SYSCALL(__NR_readlink, buf, ctxt.current_path, sizeof(ctxt.current_path) - 1);
 		#else
-			int rv = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, buf, ctxt.current_path, sizeof(ctxt.current_path) - 1);
+			rv = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, buf, ctxt.current_path, sizeof(ctxt.current_path) - 1);
 		#endif
 
 		if (rv < 0)
-			return rv;
+			goto out;
+		if ((unsigned int)rv >= sizeof(ctxt.current_path) - 1)
+		{
+			rv = -LINUX_ENAMETOOLONG;
+			goto out;
+		}
 		
 		// If we got "/", then turn it into "", because our algorithm will add a trailing slash later
 		if (rv == 1 && ctxt.current_path[0] == '/')
@@ -769,14 +884,24 @@ static int vchroot_expand_internal(struct vchroot_expand_args* args, bool allow_
 		}
 
 		// Are we outside the vchrooted area already?
-		if (ctxt.current_path_len < ctxt.current_root_len || strncmp(ctxt.current_path, ctxt.current_root, ctxt.current_root_len) != 0)
+		if (ctxt.current_path_len < ctxt.current_root_len ||
+			strncmp(ctxt.current_path, ctxt.current_root, ctxt.current_root_len) != 0 ||
+			(ctxt.current_path[ctxt.current_root_len] != '/' && ctxt.current_path[ctxt.current_root_len] != '\0'))
 		{
 			ctxt.current_root = "";
 			ctxt.current_root_len = 0;
 		}
 	}
 
-	int rv;
+	// Retain this operation's selected guest root across fast-path fallback and
+	// absolute link expansion. An explicit host export needs no prefix lookup.
+	if (ctxt.owned && ctxt.current_root_len > 0 &&
+		!(*input_path == '/' && vch_is_exit_component(input_path + 1)))
+	{
+		rv = vchroot_owned_root(&ctxt);
+		if (rv < 0)
+			goto out;
+	}
 	// /.nofollow/ changes expansion, but the existing consuming syscall still
 	// chooses whether the last native link is followed. If those policies differ,
 	// complete the compatibility walk before binding; do not follow a diagnostic
@@ -787,20 +912,46 @@ static int vchroot_expand_internal(struct vchroot_expand_args* args, bool allow_
 		*used_fast = fast;
 	if (!fast)
 		rv = vchroot_run(input_path, &ctxt);
+	publish_path = true;
+	if (rv == 0 && object_fd && !fast)
+	{
+		*object_fd = ctxt.current_fd;
+		ctxt.current_fd = -1;
+	}
+
+out:
 	if (ctxt.long_links)
 		LINUX_SYSCALL(__NR_munmap, ctxt.long_links,
 			(MAX_SYMLINK_DEPTH + 1) * sizeof(ctxt.current_path));
-	if (ctxt.current_path_len > 0)
-		strcpy(args->path, ctxt.current_path);
-	else
-		strcpy(args->path, "/");
-	if (rv == 0 && object_fd && !fast)
+	if (ctxt.pending_fd >= 0)
+		LINUX_SYSCALL(__NR_close, ctxt.pending_fd);
+	if (ctxt.current_fd >= 0)
+		LINUX_SYSCALL(__NR_close, ctxt.current_fd);
+	if (ctxt.root_fd >= 0)
+		LINUX_SYSCALL(__NR_close, ctxt.root_fd);
+	if (publish_path)
 	{
-		int fd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, args->path,
-			VCH_O_PATH | VCH_O_CLOEXEC | ((final_flags & VCHROOT_FOLLOW) ? 0 : VCH_O_NOFOLLOW));
-		if (fd < 0)
-			return fd;
-		*object_fd = fd;
+		if (ctxt.current_path_len > 0)
+			strcpy(args->path, ctxt.current_path);
+		else
+			strcpy(args->path, "/");
+	}
+	if (rv == 0 && object_fd && *object_fd > 0)
+	{
+		// Internal parent references may have occupied the lowest free slot.
+		// Release them before returning a conventional lowest-slot descriptor.
+		// A failed optional duplicate does not discard an already held object.
+		int low = LINUX_SYSCALL(__NR_fcntl, *object_fd, VCH_F_DUPFD_CLOEXEC, 0);
+		if (low >= 0)
+		{
+			if (low < *object_fd)
+			{
+				LINUX_SYSCALL(__NR_close, *object_fd);
+				*object_fd = low;
+			}
+			else
+				LINUX_SYSCALL(__NR_close, low);
+		}
 	}
 
 	return rv;
@@ -843,11 +994,17 @@ int vchroot_resolve(struct vchroot_expand_args* args, unsigned int final_flags)
 
 static int vchroot_readlink(struct context* ctxt, char* small, unsigned int capacity, char** target)
 {
+	int result;
+	if (ctxt->owned)
+		result = LINUX_SYSCALL(__NR_readlinkat, ctxt->pending_fd, "", small, capacity);
+	else
+	{
 #if defined(__NR_readlink)
-	int result = LINUX_SYSCALL(__NR_readlink, ctxt->current_path, small, capacity);
+	result = LINUX_SYSCALL(__NR_readlink, ctxt->current_path, small, capacity);
 #else
-	int result = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, ctxt->current_path, small, capacity);
+	result = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, ctxt->current_path, small, capacity);
 #endif
+	}
 	if (result < 0)
 		return result;
 	*target = small;
@@ -870,11 +1027,16 @@ static int vchroot_readlink(struct context* ctxt, char* small, unsigned int capa
 			ctxt->long_links = (char*)memory;
 		}
 		*target = ctxt->long_links + ctxt->symlink_depth * sizeof(ctxt->current_path);
+		if (ctxt->owned)
+			result = LINUX_SYSCALL(__NR_readlinkat, ctxt->pending_fd, "", *target, sizeof(ctxt->current_path));
+		else
+		{
 #if defined(__NR_readlink)
 		result = LINUX_SYSCALL(__NR_readlink, ctxt->current_path, *target, sizeof(ctxt->current_path));
 #else
 		result = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, ctxt->current_path, *target, sizeof(ctxt->current_path));
 #endif
+		}
 		if (result < 0)
 			return result;
 		// A partial target could name a different existing object.
@@ -895,25 +1057,99 @@ static int vchroot_run(const char* input_path, struct context* ctxt)
 		strcpy(ctxt->current_path, ctxt->current_root);
 		ctxt->current_path_len = strlen(ctxt->current_path);
 		input_path++;
+		if (ctxt->owned)
+		{
+			// SystemRoot is the existing virtual host export, including when
+			// there is no backing directory with that name in the prefix.
+			if (ctxt->current_root_len > 0 && vch_is_exit_component(input_path))
+			{
+				ctxt->current_root = "";
+				ctxt->current_root_len = ctxt->current_path_len = 0;
+				ctxt->current_path[0] = '\0';
+				input_path += sizeof(EXIT_PATH) - 2;
+				while (*input_path == '/')
+					input_path++;
+			}
+			int result = vchroot_owned_reset(ctxt);
+			if (result < 0)
+				return result;
+		}
 	}
 
 	const char* end;
 	while (next_component(input_path, &end))
 	{
+		if (ctxt->owned && ctxt->current_root_len > 0 &&
+			ctxt->current_path_len == ctxt->current_root_len && vch_is_exit_component(input_path))
+		{
+			ctxt->current_root = "";
+			ctxt->current_root_len = ctxt->current_path_len = 0;
+			ctxt->current_path[0] = '\0';
+			int result = vchroot_owned_reset(ctxt);
+			if (result < 0)
+				return result;
+			input_path += sizeof(EXIT_PATH) - 2;
+			while (*input_path == '/')
+				input_path++;
+			continue;
+		}
 		const unsigned int len = end - input_path;
 
 		if ((len == 1 && input_path[0] == '.') || len == 0) // . or nothing (//)
 		{
-			// nothing to do
+			if (ctxt->owned && len)
+			{
+				// '.' still requires a searchable directory; it must not erase
+				// a preceding ENOTDIR or native search denial.
+				int result = vchroot_owned_replace(ctxt, LINUX_SYSCALL(__NR_openat,
+					ctxt->current_fd, ".", VCH_O_PATH | VCH_O_DIRECTORY | VCH_O_CLOEXEC));
+				if (result < 0)
+					return result;
+			}
 		}
 		else
 		{
+			if ((unsigned int)ctxt->current_path_len + 2 > sizeof(ctxt->current_path))
+				return -LINUX_ENAMETOOLONG;
 			// append /
 			ctxt->current_path[ctxt->current_path_len++] = '/';
 			ctxt->current_path[ctxt->current_path_len] = '\0';
 
 			if (len == 2 && input_path[0] == '.' && input_path[1] == '.') // ..
 			{
+				if (ctxt->owned)
+				{
+					int fd;
+					if (ctxt->current_path_len <= 1)
+					{
+						int root = vchroot_owned_root(ctxt);
+						if (root < 0)
+							return root;
+						fd = LINUX_SYSCALL(__NR_openat, root, "Volumes",
+							VCH_O_PATH | VCH_O_DIRECTORY | VCH_O_CLOEXEC);
+					}
+					else
+					{
+						bool at_root = ctxt->current_path_len - 1 <= ctxt->current_root_len;
+						if (!at_root && ctxt->current_root_len > 0)
+						{
+							stat_t current, root;
+							int result = LINUX_SYSCALL(VCH_NR_FSTAT, ctxt->current_fd, &current);
+							if (result < 0)
+								return result;
+							result = LINUX_SYSCALL(VCH_NR_FSTAT, ctxt->root_fd, &root);
+							if (result < 0)
+								return result;
+							at_root = current.st_dev == root.st_dev && current.st_ino == root.st_ino;
+						}
+						const char* parent_component = at_root ? "." : "..";
+						fd = LINUX_SYSCALL(__NR_openat, ctxt->current_fd, parent_component,
+							VCH_O_PATH | VCH_O_DIRECTORY | VCH_O_CLOEXEC);
+					}
+					int result = vchroot_owned_replace(ctxt, fd);
+					if (result < 0)
+						return result;
+				}
 				// Returning back into the vchrooted area
 				if (ctxt->current_path_len <= 1)
 				{
@@ -969,20 +1205,37 @@ static int vchroot_run(const char* input_path, struct context* ctxt)
 				if (!ctxt->unknown_component)
 				{
 					stat_t st;
+					int status;
+					if (ctxt->owned)
+					{
+						// Preserve the consuming syscall's native final follow for
+						// /.nofollow/, and native proc descriptor links. Select
+						// those native objects directly, without reopening a link
+						// whose O_PATH identity has already been published.
+						bool native_follow = (!*end && !ctxt->follow && ctxt->final_follow) ||
+							(ctxt->current_root_len == 0 &&
+							 strncmp(ctxt->current_path, "/proc/", 6) == 0 && (ctxt->follow || *end));
+						status = vchroot_owned_component(ctxt, prevlen, native_follow, &st);
+						if (status < 0)
+							return status;
+					}
+					else
+					{
 					// struct linux_stat has the stat64 layout on i386, so
 					// prefer lstat64 there; the older lstat fills a smaller
 					// struct and st_mode would be read from the wrong offset.
 					#if defined(__NR_lstat64)
-						int status = LINUX_SYSCALL(__NR_lstat64, ctxt->current_path, &st);
+						status = LINUX_SYSCALL(__NR_lstat64, ctxt->current_path, &st);
 					#elif defined(__NR_lstat)
-						int status = LINUX_SYSCALL(__NR_lstat, ctxt->current_path, &st);
+						status = LINUX_SYSCALL(__NR_lstat, ctxt->current_path, &st);
 					#else
 						#if __NR_newfstatat
-							int status = LINUX_SYSCALL(__NR_newfstatat, LINUX_AT_FDCWD, ctxt->current_path, &st, LINUX_AT_SYMLINK_NOFOLLOW);
+							status = LINUX_SYSCALL(__NR_newfstatat, LINUX_AT_FDCWD, ctxt->current_path, &st, LINUX_AT_SYMLINK_NOFOLLOW);
 						#else
-							int status = LINUX_SYSCALL(__NR_fstatat64, LINUX_AT_FDCWD, ctxt->current_path, &st, LINUX_AT_SYMLINK_NOFOLLOW);
+							status = LINUX_SYSCALL(__NR_fstatat64, LINUX_AT_FDCWD, ctxt->current_path, &st, LINUX_AT_SYMLINK_NOFOLLOW);
 						#endif
 					#endif
+					}
 
 					if (icase_enabled && status == -LINUX_ENOENT)
 					{
@@ -1029,7 +1282,7 @@ static int vchroot_run(const char* input_path, struct context* ctxt)
 						}
 
 						int matched_len = 0;
-						if (icase_scan_dir(parent_dir, &parent_st, parent_status,
+						if (icase_scan_dir(LINUX_AT_FDCWD, parent_dir, &parent_st, parent_status,
 						                   comp, comp_len,
 						                   ctxt->current_path + prevlen,
 						                   sizeof(ctxt->current_path) - prevlen,
@@ -1053,6 +1306,11 @@ after_icase:;
 							int rv = vchroot_readlink(ctxt, small_link, sizeof(small_link), &link);
 							if (rv < 0)
 								return rv;
+							if (ctxt->owned)
+							{
+								LINUX_SYSCALL(__NR_close, ctxt->pending_fd);
+								ctxt->pending_fd = -1;
+							}
 
 							// https://github.com/darlinghq/darling/issues/916
 							// Special procfs hack due to the presence of broken symlinks in /proc/xxx/fd/ used to
@@ -1104,6 +1362,21 @@ after_icase:;
 				}
 
 ignore_symlink:
+				if (ctxt->owned)
+				{
+					if (ctxt->pending_fd >= 0)
+					{
+						vchroot_owned_replace(ctxt, ctxt->pending_fd);
+						ctxt->pending_fd = -1;
+					}
+					if (*end)
+					{
+						int result = vchroot_owned_replace(ctxt, LINUX_SYSCALL(__NR_openat,
+							ctxt->current_fd, ".", VCH_O_PATH | VCH_O_DIRECTORY | VCH_O_CLOEXEC));
+						if (result < 0)
+							return result;
+					}
+				}
 
 				if (ctxt->current_root_len > 0 && ctxt->current_path_len - ctxt->current_root_len == sizeof(EXIT_PATH)-1)
 				{

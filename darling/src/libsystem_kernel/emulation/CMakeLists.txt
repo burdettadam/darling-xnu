@@ -455,12 +455,18 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_HOST_SYSTEM_PROCESSOR STREQ
 	if("${HOST_CC}" STREQUAL "")
 		add_test(NAME xnu_vchroot_object_metadata
 			COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/vchroot-object/run-host.py")
+		add_test(NAME xnu_vchroot_ancestor_resolution
+			COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/vchroot-ancestors/run-host.py")
 	else()
 		add_test(NAME xnu_vchroot_object_metadata
 			COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/vchroot-object/run-host.py"
 				--cc "${HOST_CC}")
+		add_test(NAME xnu_vchroot_ancestor_resolution
+			COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/vchroot-ancestors/run-host.py"
+				--cc "${HOST_CC}")
 	endif()
 	set_tests_properties(xnu_vchroot_object_metadata PROPERTIES TIMEOUT 60 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+	set_tests_properties(xnu_vchroot_ancestor_resolution PROPERTIES TIMEOUT 60 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 	add_test(NAME xnu_ownership_inputs
 		COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/ownership-inputs/run-host.sh"
 			"${CMAKE_SOURCE_DIR}/src/external/darlingserver" "${HOST_CC}")
@@ -479,6 +485,7 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_HOST_SYSTEM_PROCESSOR STREQ
 	set_tests_properties(xnu_metadata_mutations PROPERTIES TIMEOUT 60 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 else()
 	message(STATUS "xnu_vchroot_object_metadata not registered: its host fixture requires Linux x86_64")
+	message(STATUS "xnu_vchroot_ancestor_resolution not registered: its host fixture requires Linux x86_64")
 	message(STATUS "xnu_ownership_inputs not registered: its host fixture requires Linux x86_64")
 	message(STATUS "xnu_getattrlist_basic_metadata not registered: its host fixture requires Linux x86_64")
 	message(STATUS "xnu_shared_path_operations not registered: its host fixture requires Linux x86_64")

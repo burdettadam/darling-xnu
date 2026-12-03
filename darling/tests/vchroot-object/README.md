@@ -6,17 +6,18 @@ remains available to its other callers. This increment connects the new result
 to `stat`, `stat64`, `lstat`, `lstat64`, `fstatat` and `fstatat64`.
 
 The admitted `openat2` fast path transfers the descriptor it already opened.
-When the compatibility component walk is needed, it finishes its existing
-expansion and binds the resulting object once. Native stat information and BSD
+The compatibility component walk now selects components relative to held
+parents and returns its selected object (see the separate
+[`vchroot-ancestors` controls](../vchroot-ancestors/README.md)). Native stat information and BSD
 flags then come from that held object; a subsequent rename, unlink or filename
 replacement does not redirect either query to the replacement. Every adapter
 releases the descriptor once, including when native stat fails.
 
-This is identity binding **after resolution**, not an atomic or
-authorization-safe traversal of the component walk. Its intermediate name
-lookups and cwd/dirfd-to-path conversion retain their existing behavior. Mutable
-stat fields and xattrs are also not one atomic snapshot. The original source
-object can change while its descriptor remains open.
+These metadata controls exercise identity binding after resolution. The
+additional ancestor controls cover replacement during owned resolution, but
+neither establishes an atomic namespace snapshot or guest authorization.
+Mutable stat fields and xattrs are also not one atomic snapshot. The original
+source object can change while its descriptor remains open.
 
 ## Compatibility and authority boundary
 
@@ -34,8 +35,8 @@ and explicit host exports. Two existing limitations remain explicit:
 
 - `/.nofollow/` disables following the final link during expansion, but the
   consuming native operation still selects its own final-link policy. If those
-  policies differ, the owned API completes the compatibility walk before binding
-  with the consuming operation's policy. It does not reopen a diagnostic
+  policies differ, the owned API uses the consuming operation's native policy
+  to select the final object relative to the held parent. It does not reopen a diagnostic
   pathname after an admitted fast-path descriptor has been published.
 - `AT_SYMLINK_NOFOLLOW_ANY` still only disables final-link following, and an
   empty path with `AT_FDONLY` still fails during expansion with `ENOENT`. This
