@@ -13,6 +13,7 @@
 #include <darlingserver/rpc-supplement.h>
 
 enum { SRUN = 2, SSLEEP = 3, SSTOP = 4, SZOMB = 5, P_LP64 = 0x4, P_CONTROLT = 0x2 };
+enum { PROC_FLAG_INEXIT = 0x4, PROC_FLAG_LP64 = 0x10 };
 enum { KERN_PROC_ALL, KERN_PROC_PID, KERN_PROC_PGRP, KERN_PROC_SESSION,
 	KERN_PROC_TTY, KERN_PROC_UID, KERN_PROC_RUID, KERN_PROC_LCID };
 struct proc_bsdshortinfo {
@@ -138,6 +139,13 @@ static void shortInfo(void) {
 		info.pbsi_svuid == 503 && info.pbsi_gid == 21 && info.pbsi_rgid == 20 && info.pbsi_svgid == 22,
 		"short process info reports six distinct target IDs");
 	CHECK(rpc_calls == 2 && queried_pid == 42, "target identity is checked before and after native metadata reads");
+	CHECK((info.pbsi_flags & PROC_FLAG_LP64) && !(info.pbsi_flags & PROC_FLAG_INEXIT),
+		"64-bit short process info uses the public LP64 flag without marking the process exiting");
+	target.is_64_bit = 0;
+	CHECK(_proc_pidinfo_shortbsdinfo(42, &info, sizeof(info)) == sizeof(info) &&
+		!(info.pbsi_flags & (PROC_FLAG_LP64 | PROC_FLAG_INEXIT)),
+		"32-bit short process info clears both public LP64 and exit flags");
+	target.is_64_bit = 1;
 	change_on_read = true;
 	CHECK(_proc_pidinfo_shortbsdinfo(42, &info, sizeof(info)) == sizeof(info) &&
 		info.pbsi_uid == 602 && info.pbsi_ruid == 601 && info.pbsi_svuid == 603,

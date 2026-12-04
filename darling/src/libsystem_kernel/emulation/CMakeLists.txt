@@ -41,6 +41,8 @@ mig(src/other/signal/exc.defs)
 
 set(other_sources
 	src/other/mach/lkm.c
+	src/restartable.c
+	src/objc_bp_assist.c
 
 	${CMAKE_CURRENT_BINARY_DIR}/src/other/signal/mach_excUser.c
 )
@@ -138,6 +140,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/helper/misc/sysctl_machdep.c
 	src/xnu_syscall/bsd/helper/misc/sysctl_net.c
 	src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
+	src/xnu_syscall/bsd/helper/misc/sysctl_security.c
 	src/xnu_syscall/bsd/helper/misc/sysctl_sysctl.c
 	src/xnu_syscall/bsd/helper/misc/sysctl_unspec.c
 	src/xnu_syscall/bsd/helper/misc/sysctl_vm.c
@@ -204,6 +207,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/impl/misc/shared_region_check_np.c
 	src/xnu_syscall/bsd/impl/misc/syscall.c
 	src/xnu_syscall/bsd/impl/misc/sysctl.c
+	src/xnu_syscall/bsd/impl/misc/thread_selfcounts.c
 	src/xnu_syscall/bsd/impl/misc/thread_selfid.c
 	src/xnu_syscall/bsd/impl/misc/thread_selfusage.c
 	src/xnu_syscall/bsd/impl/mman/madvise.c

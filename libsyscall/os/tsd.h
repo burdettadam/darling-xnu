@@ -56,6 +56,19 @@
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #endif
 
+#ifdef DARLING
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern int __linux_syscall(int nr, ...);
+#ifdef __arm64__
+extern long sys_thread_get_rseq_cpu_id_offset(void);
+#endif
+#ifdef __cplusplus
+}
+#endif
+#endif
+
 extern void _thread_set_tsd_base(void *tsd_base);
 
 __attribute__((always_inline))
@@ -63,8 +76,6 @@ static __inline__ unsigned int
 _os_cpu_number(void)
 {
 #ifdef DARLING
-	extern int __linux_syscall(int nr, ...);
-
 #if defined(__x86_64__)
 	// Linux stores (node << 12) | cpu in IA32_TSC_AUX, which RDTSCP returns
 	// without entering the kernel; the vDSO's getcpu() reads it the same way.
@@ -98,6 +109,17 @@ _os_cpu_number(void)
 		__asm__ volatile ("rdtscp" : "=a" (lo), "=d" (hi), "=c" (aux));
 		(void) lo; (void) hi;
 		return aux & 0xfff;
+	}
+#elif defined(__arm64__)
+	// glibc registers rseq for every thread, so the kernel keeps its cpu_id
+	// current in the thread control block; it is negative until registered.
+	long rseq_offset = sys_thread_get_rseq_cpu_id_offset();
+	if (__builtin_expect(rseq_offset != 0, 1)) {
+		int cpu = __atomic_load_n(
+			(const int *)((const char *)__builtin_thread_pointer() + rseq_offset),
+			__ATOMIC_RELAXED);
+		if (__builtin_expect(cpu >= 0, 1))
+			return (unsigned int)cpu;
 	}
 #endif
 
@@ -178,11 +200,17 @@ _os_tsd_set_direct(unsigned long slot, void *val)
 #if defined(DARLING) && defined(__arm64__)
 /* On Linux/aarch64, TPIDRRO_EL0 is owned by Linux pthread, not Darwin TSD.
  * Phase 3 stores the Darwin TSD base in a tid-keyed hash table accessed via
- * sys_thread_get_tsd_base(). Use that instead of the hardware register. */
+ * sys_thread_get_tsd_base(). Use that instead of the hardware register.
+ *
+ * When the loader has announced a TLS slot (__darling_tsd_slot_offset, the
+ * slot's offset from the thread pointer, ~0UL if it did not), the thread's base
+ * is in it once the thread has set one, so read it here without a call, and
+ * every time: a thread sets its base while it runs. */
 #ifdef __cplusplus
 extern "C" {
 #endif
-extern void* sys_thread_get_tsd_base(void);
+__attribute__((visibility("default"))) extern void* sys_thread_get_tsd_base(void);
+__attribute__((visibility("default"))) extern unsigned long __darling_tsd_slot_offset;
 #ifdef __cplusplus
 }
 #endif
@@ -191,6 +219,12 @@ __attribute__((always_inline))
 static __inline__ void**
 _os_tsd_get_base(void)
 {
+	unsigned long offset = __atomic_load_n(&__darling_tsd_slot_offset, __ATOMIC_RELAXED);
+	if (__builtin_expect(offset != ~0UL, 1)) {
+		void* base = __atomic_load_n((void* const*)((uintptr_t)__builtin_thread_pointer() + offset), __ATOMIC_RELAXED);
+		if (__builtin_expect(base != 0, 1))
+			return (void**)base;
+	}
 	return (void**)sys_thread_get_tsd_base();
 }
 #define _os_tsd_get_base()  _os_tsd_get_base()

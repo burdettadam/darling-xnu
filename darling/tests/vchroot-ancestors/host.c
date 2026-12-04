@@ -33,7 +33,7 @@ static long fixture_syscall(long nr, long a, long b, long c, long d, long e, lon
 #undef main
 #undef syscall
 
-enum schedule { IDLE, SELECTED, BASE_NAME, LONG_LINK_READ, FAST_OBJECT, FAIL_STAT, FAIL_LINK_READ };
+enum schedule { IDLE, SELECTED, BASE_NAME, LONG_LINK_READ, FAST_OBJECT, CASE_DIRECTORY_OPEN, FAIL_STAT, FAIL_LINK_READ };
 static enum schedule schedule;
 static struct stat watched;
 static char watched_name[4096], replacement[4096], retired[4096];
@@ -91,6 +91,10 @@ static long fixture_syscall(long nr, long a, long b, long c, long d, long e, lon
         errno = EIO;
         return -1;
     }
+    if (schedule == CASE_DIRECTORY_OPEN && nr == SYS_openat &&
+        (c & O_DIRECTORY) && !(c & O_PATH) && !strcmp((const char*)b, ".") &&
+        fd_is((int)a, &watched))
+        replace_watched();
     long result = syscall(nr, a, b, c, d, e, f);
     int saved_errno = errno;
     if (result >= 0 && schedule != IDLE) {
@@ -229,6 +233,47 @@ static void ancestor_case(const char* workspace, bool icase, bool relative, bool
         close(saved_cwd);
     }
     close(base);
+    close(root_fd);
+}
+
+static void indexed_ancestor_case(const char* workspace)
+{
+    char root[4096], spare[4096], parent[4096], old[4096];
+    int root_fd = new_case(workspace, "indexed-ancestor", root, spare);
+    join(parent, root, "selected");
+    join(old, root, "retired");
+    require(mkdir(parent, 0700) == 0, "create indexed selected ancestor");
+    file(parent, "MiXeD", "original indexed object");
+    file(spare, "MiXeD", "replacement indexed object");
+    struct timespec settled[2] = {{.tv_sec = 1}, {.tv_sec = 1}};
+    require(utimensat(AT_FDCWD, parent, settled, 0) == 0, "settle the private directory without waiting");
+    struct stat expected, directory;
+    require(stat(parent, &directory) == 0 && fstatat(root_fd, "selected/MiXeD", &expected, 0) == 0,
+            "record selected index and child identities");
+
+    // Distinct absent names avoid the per-name cache. Stop one scan before
+    // the real resolver builds its directory index; no index result is mocked.
+    for (unsigned int i = 0; i < ICASE_INDEX_AFTER_SCANS - 1; ++i) {
+        char query[80];
+        snprintf(query, sizeof(query), "/selected/absent-%u", i);
+        require(resolve(root_fd, query, VCHROOT_FOLLOW) == -ENOENT, "warm actual casefold scans");
+    }
+    bool already_indexed = false;
+    for (unsigned int i = 0; i < ICASE_INDEX_SLOTS; ++i)
+        already_indexed |= icase_indexes[i].valid && icase_indexes[i].meta.dev == directory.st_dev &&
+                           icase_indexes[i].meta.ino == directory.st_ino;
+    require(!already_indexed, "index construction is still pending at the scheduled boundary");
+
+    // Replace the selected directory immediately before its read-open. The
+    // new index must read through the already-held parent, not its old name.
+    arm(CASE_DIRECTORY_OPEN, parent, spare, old);
+    expect_object(root_fd, "/selected/mIxEd", VCHROOT_FOLLOW, &expected,
+                  "casefold index construction reads the retained ancestor after replacement", true);
+    bool indexed = false;
+    for (unsigned int i = 0; i < ICASE_INDEX_SLOTS; ++i)
+        indexed |= icase_indexes[i].valid && icase_indexes[i].meta.dev == directory.st_dev &&
+                   icase_indexes[i].meta.ino == directory.st_ino;
+    check(indexed, "the replacement control exercised the directory index rather than the linear fallback");
     close(root_fd);
 }
 
@@ -388,6 +433,7 @@ int main(int argc, char** argv)
     int before = descriptor_count();
     ancestor_case(argv[1], false, false, false, false);
     ancestor_case(argv[1], true, false, false, false);
+    indexed_ancestor_case(argv[1]);
     ancestor_case(argv[1], false, true, false, false);
     ancestor_case(argv[1], false, true, false, true);
     ancestor_case(argv[1], false, true, true, false);
