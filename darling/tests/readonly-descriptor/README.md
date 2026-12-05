@@ -30,6 +30,16 @@ adopts only a received close-on-exec lease that the server classifies as managed
 It publishes recorded kind, UID, GID, mode, size, link count and content revision,
 not native pipe attributes or a fabricated Darwin `stat` structure.
 
+`darling_readonly_open_absolute` retains the original Follow operation and its
+existing capability requirements. The separately negotiated
+`darling_readonly_open_absolute_policy` accepts only the private Follow and
+Reject values. It requires the added `OPEN_POLICY` capability before invoking
+the appended RPC. Reject returns the server's final-symlink `ELOOP` refusal;
+prefix symlinks still follow the existing resolver policy. An unknown policy
+returns `EINVAL` before inspecting path storage or sending an RPC. Both entries
+share path validation, lease classification, close-on-exec verification and
+ownership cleanup. This adds no public flag parsing or syscall routing.
+
 The generated bounded open requires an explicitly available atomic close-on-exec
 receive hook. Providers without the hook refuse before sending the request.
 The XNU provider opts in through a narrowly scoped wrapper using native
@@ -99,7 +109,10 @@ unchanged caller outputs, bounded requests, no retry on interruption, and
 file-status conversion distinct from native pipe flags. This is adapter evidence,
 not execution of a Darwin syscall or of the actual Server.
 
-The expanded fixture expects **102 checks, zero failures**. Guest delivery
+The expanded fixture expects **114 checks, zero failures**. Open-policy controls
+cover legacy capability compatibility, negotiation before the appended call,
+both explicit values, early invalid-policy refusal, terminal `ELOOP` and owned
+reply cleanup with unchanged outputs. Guest delivery
 controls use real native `process_vm_writev` calls and mapped, unmapped,
 read-only and guarded destination pages. The controlled source peer supplies
 only file contents and operation outcomes; it does not simulate successful
@@ -141,8 +154,8 @@ using ordinary `-I` for them stopped on the generator's existing static
   not qualify guest fork/exec inheritance.
 - Define complete guest stat identity, timestamps, blocks, flags and both
   layouts. The recorded tuple intentionally supplies none of the missing fields.
-- Integrate logical guest pathname routing, directory/relative anchors, flags,
-  final-symlink policy and devices before using this absolute regular read-only
+- Integrate logical guest pathname routing, directory/relative anchors, public
+  flags and devices before using this absolute regular read-only
   open as a public open/openat implementation.
 - Cover vector reads and explicitly route or reject write, mapping, readiness,
   pathname queries, storage-control and descriptor export. Ordinary operations
@@ -155,6 +168,9 @@ using ordinary `-I` for them stopped on the generator's existing static
 Implementation uses the existing Darling adapter/provider interfaces, the
 matching internally documented server protocol and these public contracts:
 
+- [Apple open documentation](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/open.2.html):
+  final-symlink refusal with `O_NOFOLLOW` reports `ELOOP`. The private policy is
+  preparatory; it does not accept or activate public open flags.
 - [Apple dup documentation](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/dup.2.html):
   aliases share file offset and file-status state while descriptor close-on-exec
   is separate. The new private retained alias does not implement public dup.

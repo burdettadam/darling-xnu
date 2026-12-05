@@ -45,6 +45,12 @@ int darling_readonly_probe(void);
 int darling_readonly_acquire(int fd, struct darling_readonly_operand* operand);
 int darling_readonly_open_absolute(const char* path, size_t length,
 	struct darling_readonly_operand* operand, struct darling_readonly_metadata* metadata);
+/* The original open follows the final symlink through its unchanged RPC. This
+ * separately negotiated private entry accepts only FINAL_SYMLINK_FOLLOW or
+ * FINAL_SYMLINK_REJECT. Reject applies only to the final component; it does not
+ * prevent prefix-symlink traversal. No public open flags are accepted here. */
+int darling_readonly_open_absolute_policy(const char* path, size_t length, uint32_t final_symlink,
+	struct darling_readonly_operand* operand, struct darling_readonly_metadata* metadata);
 void darling_readonly_release(struct darling_readonly_operand* operand);
 
 /* Each read is one bounded server operation, at most READ_LIMIT bytes. There

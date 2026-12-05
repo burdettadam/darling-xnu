@@ -51,8 +51,19 @@ static int valid_metadata(const struct darling_readonly_metadata* metadata)
 		(metadata->mode & ~UINT32_C(07777)) == 0;
 }
 
-int darling_readonly_probe(void)
+static int probe_capabilities(uint32_t additional_capabilities)
 {
+	/* Preserve the capability contract of the original adapter entry points;
+	 * adding a new operation must not make their existing peers unsupported. */
+	const uint32_t required = DSERVER_READONLY_FILESYSTEM_CAP_INERT_WRITER |
+		DSERVER_READONLY_FILESYSTEM_CAP_READ_AT |
+		DSERVER_READONLY_FILESYSTEM_CAP_RECORDED_METADATA |
+		DSERVER_READONLY_FILESYSTEM_CAP_SEQUENTIAL_READ |
+		DSERVER_READONLY_FILESYSTEM_CAP_SEEK |
+		DSERVER_READONLY_FILESYSTEM_CAP_DESCRIPTION_STATUS |
+		DSERVER_READONLY_FILESYSTEM_CAP_STATUS_FLAGS |
+		DSERVER_READONLY_FILESYSTEM_CAP_CLASSIFY |
+		DSERVER_READONLY_FILESYSTEM_CAP_NATIVE_PIPE_CREATE | additional_capabilities;
 	uint32_t version = 0, capacity = 0, limit = 0, capabilities = 0;
 	int result = dserver_rpc_readonly_filesystem_status(&version, &capacity,
 		&limit, &capabilities);
@@ -65,10 +76,14 @@ int darling_readonly_probe(void)
 	if (version != DSERVER_READONLY_FILESYSTEM_PROTOCOL_VERSION ||
 		capacity != DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY ||
 		limit != DSERVER_READONLY_FILESYSTEM_READ_LIMIT ||
-		(capabilities & DSERVER_READONLY_FILESYSTEM_CAPABILITIES) !=
-			DSERVER_READONLY_FILESYSTEM_CAPABILITIES)
+		(capabilities & required) != required)
 		return -LINUX_EOPNOTSUPP;
 	return 0;
+}
+
+int darling_readonly_probe(void)
+{
+	return probe_capabilities(0);
 }
 
 void darling_readonly_release(struct darling_readonly_operand* operand)
@@ -109,9 +124,12 @@ int darling_readonly_acquire(int fd, struct darling_readonly_operand* operand)
 	return 0;
 }
 
-int darling_readonly_open_absolute(const char* path, size_t length,
+static int open_absolute(const char* path, size_t length, uint32_t final_symlink, int policy_rpc,
 	struct darling_readonly_operand* operand, struct darling_readonly_metadata* metadata)
 {
+	if (final_symlink != DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW &&
+		final_symlink != DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT)
+		return -LINUX_EINVAL;
 	int result = empty_operand(operand);
 	if (result < 0)
 		return result;
@@ -126,14 +144,19 @@ int darling_readonly_open_absolute(const char* path, size_t length,
 	for (size_t index = 0; index < length; ++index)
 		if (path[index] == '\0')
 			return -LINUX_EINVAL;
-	result = darling_readonly_probe();
+	result = probe_capabilities(policy_rpc ? DSERVER_READONLY_FILESYSTEM_CAP_OPEN_POLICY : 0);
 	if (result < 0)
 		return result;
 	struct darling_readonly_metadata recorded = {0};
 	int writer = -1;
-	result = dserver_rpc_readonly_filesystem_open((uint32_t)length,
-		(const uint8_t*)path, &writer, &recorded.kind, &recorded.uid, &recorded.gid,
-		&recorded.mode, &recorded.size, &recorded.links, &recorded.content_revision);
+	if (policy_rpc)
+		result = dserver_rpc_readonly_filesystem_open_policy((uint32_t)length,
+			(const uint8_t*)path, final_symlink, &writer, &recorded.kind, &recorded.uid,
+			&recorded.gid, &recorded.mode, &recorded.size, &recorded.links, &recorded.content_revision);
+	else
+		result = dserver_rpc_readonly_filesystem_open((uint32_t)length,
+			(const uint8_t*)path, &writer, &recorded.kind, &recorded.uid, &recorded.gid,
+			&recorded.mode, &recorded.size, &recorded.links, &recorded.content_revision);
 	if (result != 0)
 		return result < 0 ? result : -LINUX_EBADMSG;
 	if (writer < 0)
@@ -159,6 +182,19 @@ int darling_readonly_open_absolute(const char* path, size_t length,
 	operand->fd = writer;
 	operand->route = route;
 	return 0;
+}
+
+int darling_readonly_open_absolute(const char* path, size_t length,
+	struct darling_readonly_operand* operand, struct darling_readonly_metadata* metadata)
+{
+	return open_absolute(path, length, DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW,
+		0, operand, metadata);
+}
+
+int darling_readonly_open_absolute_policy(const char* path, size_t length, uint32_t final_symlink,
+	struct darling_readonly_operand* operand, struct darling_readonly_metadata* metadata)
+{
+	return open_absolute(path, length, final_symlink, 1, operand, metadata);
 }
 
 static long read_bounded(const struct darling_readonly_operand* operand,

@@ -16,6 +16,8 @@
 #include <darlingserver/rpc.h>
 
 static unsigned checks, failures, status_calls, classify_calls, open_calls;
+static unsigned open_policy_calls;
+static uint32_t observed_policy = UINT32_MAX;
 static unsigned read_calls, seek_calls, describe_calls, set_flags_calls, close_calls;
 static unsigned memory_calls, native_read_calls;
 static int memory_error;
@@ -116,11 +118,10 @@ static void metadata(uint32_t* kind, uint32_t* uid, uint32_t* gid, uint32_t* mod
     *size = sizeof(contents) - 1; *links = 2; *revision = 3;
 }
 
-int dserver_rpc_readonly_filesystem_open(uint32_t length, const uint8_t* path,
+static int open_reply(uint32_t length, const uint8_t* path,
     int* writer, uint32_t* kind, uint32_t* uid, uint32_t* gid, uint32_t* mode,
     uint64_t* size, uint64_t* links, uint64_t* revision)
 {
-    ++open_calls;
     check(length == 7 && memcmp(path, "/object", 7) == 0, "adapter sends exact bounded absolute path");
     if (open_error)
         return open_error;
@@ -137,6 +138,23 @@ int dserver_rpc_readonly_filesystem_open(uint32_t length, const uint8_t* path,
     *writer = ends[1];
     metadata(kind, uid, gid, mode, size, links, revision);
     return 0;
+}
+
+int dserver_rpc_readonly_filesystem_open(uint32_t length, const uint8_t* path,
+    int* writer, uint32_t* kind, uint32_t* uid, uint32_t* gid, uint32_t* mode,
+    uint64_t* size, uint64_t* links, uint64_t* revision)
+{
+    ++open_calls;
+    return open_reply(length, path, writer, kind, uid, gid, mode, size, links, revision);
+}
+
+int dserver_rpc_readonly_filesystem_open_policy(uint32_t length, const uint8_t* path,
+    uint32_t final_symlink, int* writer, uint32_t* kind, uint32_t* uid, uint32_t* gid,
+    uint32_t* mode, uint64_t* size, uint64_t* links, uint64_t* revision)
+{
+    ++open_policy_calls;
+    observed_policy = final_symlink;
+    return open_reply(length, path, writer, kind, uid, gid, mode, size, links, revision);
 }
 
 static int read_reply(int fd, uint64_t offset, uint32_t count, uint32_t* actual,
@@ -322,15 +340,70 @@ static void open_controls(void)
         operand.fd == -1 && fcntl(last_received, F_GETFD) < 0 && errno == EBADF,
         "failed received-lease classification closes its owned descriptor");
     classify_error = 0;
+    capabilities &= ~DSERVER_READONLY_FILESYSTEM_CAP_OPEN_POLICY;
+    before = open_calls;
     check(darling_readonly_open_absolute("/object", 7, &operand, &metadata_value) == 0 &&
         operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED && metadata_value.uid == 701 &&
         metadata_value.gid == 702 && metadata_value.mode == 0400 && metadata_value.links == 2 &&
-        metadata_value.content_revision == 3 && (fcntl(operand.fd, F_GETFD) & FD_CLOEXEC),
-        "private open adopts CLOEXEC lease and publishes recorded guest metadata");
+        metadata_value.content_revision == 3 && (fcntl(operand.fd, F_GETFD) & FD_CLOEXEC) &&
+        open_calls == before + 1 && open_policy_calls == 0,
+        "legacy open still adopts CLOEXEC metadata with its original RPC and capability contract");
     before = open_calls;
     check(darling_readonly_open_absolute("/object", 7, &operand, &metadata_value) == -EINVAL &&
         open_calls == before, "a live owned operand cannot be overwritten by a second acquisition");
     darling_readonly_release(&operand);
+
+    memset(&metadata_value, 0x6d, sizeof(metadata_value));
+    before = open_policy_calls;
+    check(darling_readonly_open_absolute_policy("/object", 7,
+        DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT, &operand, &metadata_value) == -EOPNOTSUPP &&
+        open_policy_calls == before && operand.fd == -1 && operand.route == UINT32_MAX &&
+        memcmp(&metadata_value, &unchanged, sizeof(unchanged)) == 0,
+        "policy open refuses a peer without its capability before sending the appended RPC");
+    capabilities = DSERVER_READONLY_FILESYSTEM_CAPABILITIES;
+    before = status_calls;
+    check(darling_readonly_open_absolute_policy(NULL, SIZE_MAX, UINT32_MAX,
+        &operand, &metadata_value) == -EINVAL && status_calls == before && open_policy_calls == 0 &&
+        operand.fd == -1 && operand.route == UINT32_MAX &&
+        memcmp(&metadata_value, &unchanged, sizeof(unchanged)) == 0,
+        "invalid policy is terminal before path inspection or any RPC and preserves outputs");
+
+    const uint32_t policies[] = {DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW,
+        DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT};
+    before = open_calls;
+    for (unsigned index = 0; index < sizeof(policies) / sizeof(policies[0]); ++index) {
+        unsigned before_policy = open_policy_calls;
+        check(darling_readonly_open_absolute_policy("/object", 7, policies[index],
+            &operand, &metadata_value) == 0 && observed_policy == policies[index] &&
+            open_policy_calls == before_policy + 1 && open_calls == before &&
+            operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED &&
+            metadata_value.uid == 701 && metadata_value.size == sizeof(contents) - 1 &&
+            (fcntl(operand.fd, F_GETFD) & FD_CLOEXEC),
+            "each explicit policy uses the appended RPC and the shared owned-descriptor adoption");
+        darling_readonly_release(&operand);
+    }
+
+    memset(&metadata_value, 0x6d, sizeof(metadata_value));
+    open_error = -ELOOP;
+    before = open_policy_calls;
+    unsigned before_classify = classify_calls;
+    unsigned before_legacy = open_calls;
+    check(darling_readonly_open_absolute_policy("/object", 7,
+        DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT, &operand, &metadata_value) == -ELOOP &&
+        open_policy_calls == before + 1 && open_calls == before_legacy &&
+        classify_calls == before_classify && operand.fd == -1 && operand.route == UINT32_MAX &&
+        memcmp(&metadata_value, &unchanged, sizeof(unchanged)) == 0,
+        "final-symlink refusal remains ELOOP with no adoption or output publication");
+    open_error = 0;
+    malformed_metadata = 1;
+    before = close_calls;
+    check(darling_readonly_open_absolute_policy("/object", 7,
+        DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT, &operand, &metadata_value) == -EBADMSG &&
+        operand.fd == -1 && operand.route == UINT32_MAX && close_calls == before + 1 &&
+        fcntl(last_received, F_GETFD) < 0 && errno == EBADF &&
+        memcmp(&metadata_value, &unchanged, sizeof(unchanged)) == 0,
+        "policy open closes a malformed owned reply once and preserves caller outputs");
+    malformed_metadata = 0;
 }
 
 static void operation_controls(void)
