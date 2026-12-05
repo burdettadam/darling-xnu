@@ -134,6 +134,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/helper/misc/ownership.c
 	src/xnu_syscall/bsd/helper/misc/file_metadata.c
 	src/xnu_syscall/bsd/helper/misc/readonly_descriptor.c
+	src/xnu_syscall/bsd/helper/misc/readonly_guest_open.c
 	src/xnu_syscall/bsd/helper/misc/posix_ipc_name.c
 	src/xnu_syscall/bsd/helper/misc/host_platform.c
 	src/xnu_syscall/bsd/helper/misc/platform_identity.c

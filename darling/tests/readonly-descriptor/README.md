@@ -38,7 +38,7 @@ the appended RPC. Reject returns the server's final-symlink `ELOOP` refusal;
 prefix symlinks still follow the existing resolver policy. An unknown policy
 returns `EINVAL` before inspecting path storage or sending an RPC. Both entries
 share path validation, lease classification, close-on-exec verification and
-ownership cleanup. This adds no public flag parsing or syscall routing.
+ownership cleanup. This original policy entry adds no public flag parsing or syscall routing.
 
 The generated bounded open requires an explicitly available atomic close-on-exec
 receive hook. Providers without the hook refuse before sending the request.
@@ -111,9 +111,31 @@ the existing policy negotiation, absolute open and close-on-exec descriptor
 adoption handle the same trusted byte sequence. Failed acquisition performs no
 RPC or descriptor adoption and leaves operand/metadata outputs unchanged.
 
-This entry adds no public open flags, relative directory anchors, descriptor
-limits, exports or public wrapper activation. The existing trusted-path entry
+This original pathname entry adds no public open flags, relative directory anchors,
+descriptor limits, exports or public wrapper activation. The existing trusted-path entry
 points, including their private empty-input error, remain unchanged.
+
+## Dormant managed open flag and limit admission
+
+`darling_readonly_open_absolute_flags_guest` is only for a path already selected
+by a future routing layer. It accepts the existing BSD flag constants for
+read-only access with mandatory `O_CLOEXEC` and optional `O_NOFOLLOW`. Other
+flags, including ordinary opens without CLOEXEC, are refused with private
+negative Linux `EOPNOTSUPP` before guest copy or RPC. This deliberately narrow
+subset is not a public `open` ABI; it avoids silently discarding flags or
+promising inheritance before the exec/fork contract is qualified.
+
+The helper delegates pathname acquisition and final-symlink policy to the
+existing private adapter. It stages the received operand and recorded metadata
+locally, then calls the existing `nofile_limit_exceeded` on the newly acquired
+native descriptor. If refused, it closes only its unpublished native alias,
+returns negative Linux `EMFILE`, and leaves caller outputs unchanged. It does
+not promise that a previously admitted server lease is synchronously rolled
+back. All earlier path, provider and classification failures remain terminal.
+No public wrappers, relative routing, devices, guest close hooks or new limit
+state are introduced. The host test uses an explicit limit-query seam over a
+real native descriptor; actual guest RLIMIT state and the public syscall remain
+unqualified.
 
 ## Focused controls
 
@@ -131,7 +153,7 @@ unchanged caller outputs, bounded requests, no retry on interruption, and
 file-status conversion distinct from native pipe flags. This is adapter evidence,
 not execution of a Darwin syscall or of the actual Server.
 
-The expanded fixture expects **131 checks, zero failures**. Open-policy controls
+The fixture includes the previous 131 checks and the new flag/limit-admission controls. Open-policy controls
 cover legacy capability compatibility, negotiation before the appended call,
 both explicit values, early invalid-policy refusal, terminal `ELOOP` and owned
 reply cleanup with unchanged outputs. Guest delivery

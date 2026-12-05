@@ -59,6 +59,14 @@ int darling_readonly_open_absolute_policy(const char* path, size_t length, uint3
 int darling_readonly_open_absolute_policy_guest(const char* path, size_t native_page_size,
 	uint32_t final_symlink, struct darling_readonly_operand* operand,
 	struct darling_readonly_metadata* metadata);
+/* Dormant admission for an already-selected absolute regular-file path.
+ * Accept only BSD O_RDONLY|O_CLOEXEC with optional O_NOFOLLOW. Other flag
+ * combinations are unsupported, including removal of CLOEXEC before guest
+ * inheritance is qualified. Acquire into private storage and apply the guest
+ * descriptor limit to the received fd before publishing either output.
+ * Errors use negative Linux errno; no routing decision or fallback is made. */
+int darling_readonly_open_absolute_flags_guest(const char* path, size_t native_page_size,
+	int flags, struct darling_readonly_operand* operand, struct darling_readonly_metadata* metadata);
 void darling_readonly_release(struct darling_readonly_operand* operand);
 
 /* Each read is one bounded server operation, at most READ_LIMIT bytes. There

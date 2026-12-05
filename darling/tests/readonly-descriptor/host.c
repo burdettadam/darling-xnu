@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/nofile_limit.h>
 #include <darling/emulation/conversion/fcntl/open.h>
 #include <darlingserver/rpc.h>
 
@@ -21,7 +22,8 @@ static uint32_t observed_policy = UINT32_MAX;
 static unsigned read_calls, seek_calls, describe_calls, set_flags_calls, close_calls;
 static unsigned memory_calls, native_read_calls;
 static int memory_error;
-static unsigned input_memory_calls;
+static unsigned input_memory_calls, limit_calls;
+static int guest_limit = -1, limit_fd = -1;
 static int input_memory_error;
 static const char* expected_path = "/object";
 static char* guest_path_to_mutate;
@@ -39,7 +41,7 @@ struct lease {
     uint64_t offset;
     uint32_t flags;
 };
-static struct lease leases[16];
+static struct lease leases[24];
 static unsigned lease_count;
 
 static void check(int condition, const char* label)
@@ -80,6 +82,18 @@ static struct lease* lookup(int fd)
         if (leases[index].device == status.st_dev && leases[index].inode == status.st_ino)
             return &leases[index];
     return NULL;
+}
+
+/* Controlled guest-limit query. The candidate fd itself is a real native
+ * lease; the full guest limit state is outside this host fixture. */
+int nofile_limit_exceeded(int fd)
+{
+    ++limit_calls;
+    limit_fd = fd;
+    int flags = fcntl(fd, F_GETFD);
+    check(fd == last_received && flags >= 0 && (flags & FD_CLOEXEC) && lookup(fd),
+        "guest limit is checked against the actual owned received CLOEXEC lease");
+    return guest_limit >= 0 && fd >= guest_limit;
 }
 
 int dserver_rpc_readonly_filesystem_status(uint32_t* version, uint32_t* capacity,
@@ -751,6 +765,89 @@ static void guest_delivery_controls(void)
         "guest delivery controls release their native mappings");
 }
 
+static void guest_open_admission_controls(void)
+{
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) abort();
+    const int admitted = BSD_O_CLOEXEC;
+    struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+    struct darling_readonly_metadata metadata_value, unchanged;
+    memset(&unchanged, 0x6d, sizeof(unchanged));
+    metadata_value = unchanged;
+    unsigned status_before = status_calls, memory_before = input_memory_calls;
+    unsigned limit_before = limit_calls, opens_before = open_policy_calls;
+    const int unsupported[] = {0, BSD_O_NOFOLLOW, BSD_O_WRONLY | admitted,
+        BSD_O_RDWR | admitted, BSD_O_CREAT | admitted, BSD_O_TRUNC | admitted,
+        BSD_O_APPEND | admitted, BSD_O_DIRECTORY | admitted, BSD_O_SYMLINK | admitted,
+        BSD_O_NONBLOCK | admitted, -1};
+    for (unsigned index = 0; index < sizeof(unsupported) / sizeof(unsupported[0]); ++index) {
+        check(darling_readonly_open_absolute_flags_guest(NULL, (size_t)page,
+            unsupported[index], &operand, &metadata_value) == -EOPNOTSUPP &&
+            status_calls == status_before && input_memory_calls == memory_before &&
+            open_policy_calls == opens_before && limit_calls == limit_before &&
+            operand.fd == -1 && operand.route == UINT32_MAX &&
+            memcmp(&metadata_value, &unchanged, sizeof(unchanged)) == 0,
+            "unsupported guest open flags refuse before copy, RPC, or output publication");
+    }
+    check(darling_readonly_open_absolute_flags_guest("/object", (size_t)page,
+        admitted, NULL, &metadata_value) == -EFAULT &&
+        darling_readonly_open_absolute_flags_guest("/object", (size_t)page,
+        admitted, &operand, NULL) == -EFAULT &&
+        status_calls == status_before && input_memory_calls == memory_before &&
+        limit_calls == limit_before,
+        "guest open validates publication destinations before acquiring a lease");
+
+    check(darling_readonly_open_absolute_flags_guest("/object", (size_t)page,
+        admitted, &operand, &metadata_value) == 0 &&
+        observed_policy == DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW &&
+        operand.fd == limit_fd && operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED &&
+        metadata_value.uid == 701 && limit_calls == limit_before + 1 &&
+        (fcntl(operand.fd, F_GETFD) & FD_CLOEXEC),
+        "supported read-only CLOEXEC open checks limit then publishes recorded metadata");
+    int owned = operand.fd;
+    status_before = status_calls; memory_before = input_memory_calls; limit_before = limit_calls;
+    check(darling_readonly_open_absolute_flags_guest("/object", (size_t)page,
+        admitted, &operand, &metadata_value) == -EINVAL &&
+        operand.fd == owned && fcntl(owned, F_GETFD) >= 0 &&
+        status_calls == status_before && input_memory_calls == memory_before && limit_calls == limit_before,
+        "live operand is never replaced or closed by another managed open");
+    darling_readonly_release(&operand);
+
+    metadata_value = unchanged; guest_limit = 0;
+    unsigned close_before = close_calls;
+    check(darling_readonly_open_absolute_flags_guest("/object", (size_t)page,
+        admitted | BSD_O_NOFOLLOW, &operand, &metadata_value) == -EMFILE &&
+        observed_policy == DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT &&
+        limit_calls == limit_before + 1 && close_calls == close_before + 1 &&
+        fcntl(limit_fd, F_GETFD) < 0 && errno == EBADF &&
+        operand.fd == -1 && operand.route == UINT32_MAX &&
+        memcmp(&metadata_value, &unchanged, sizeof(unchanged)) == 0,
+        "guest limit refusal closes exactly the unpublished received alias and preserves outputs");
+    guest_limit = -1; limit_before = limit_calls;
+    open_error = -ELOOP;
+    check(darling_readonly_open_absolute_flags_guest("/object", (size_t)page,
+        admitted | BSD_O_NOFOLLOW, &operand, &metadata_value) == -ELOOP &&
+        observed_policy == DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT &&
+        limit_calls == limit_before && operand.fd == -1 &&
+        memcmp(&metadata_value, &unchanged, sizeof(unchanged)) == 0,
+        "server final-symlink refusal is terminal before limit checking");
+    open_error = 0;
+    flagless_open = 1; close_before = close_calls;
+    check(darling_readonly_open_absolute_flags_guest("/object", (size_t)page,
+        admitted, &operand, &metadata_value) == -EBADMSG &&
+        limit_calls == limit_before && close_calls == close_before + 1 &&
+        fcntl(last_received, F_GETFD) < 0 && errno == EBADF && operand.fd == -1 &&
+        memcmp(&metadata_value, &unchanged, sizeof(unchanged)) == 0,
+        "malformed provider reply is refused before limit checking without flag repair");
+    flagless_open = 0;
+    status_before = status_calls;
+    check(darling_readonly_open_absolute_flags_guest(NULL, (size_t)page,
+        admitted, &operand, &metadata_value) == -EFAULT &&
+        status_calls == status_before && limit_calls == limit_before && operand.fd == -1 &&
+        memcmp(&metadata_value, &unchanged, sizeof(unchanged)) == 0,
+        "guest pathname fault remains terminal before RPC and limit checking");
+}
+
 int main(void)
 {
     native_controls();
@@ -758,6 +855,7 @@ int main(void)
     operation_controls();
     guest_delivery_controls();
     guest_path_controls();
+    guest_open_admission_controls();
     for (unsigned index = 0; index < lease_count; ++index)
         close(leases[index].reader);
     printf("dormant readonly adapter: %u checks, %u failures\n", checks, failures);
