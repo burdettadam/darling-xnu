@@ -495,6 +495,11 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_HOST_SYSTEM_PROCESSOR STREQ
 		COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/readonly-descriptor/run-host.sh"
 			"${CMAKE_SOURCE_DIR}/src/external/darlingserver" "${HOST_CC}")
 	set_tests_properties(xnu_readonly_descriptor_adapter PROPERTIES TIMEOUT 60 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+	add_test(NAME xnu_s2c_receive
+		COMMAND ${CMAKE_COMMAND} -E env "CC=${HOST_CC}"
+			sh "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/rpc-receive-s2c/run-host.sh"
+			"${CMAKE_SOURCE_DIR}/src/external/darlingserver")
+	set_tests_properties(xnu_s2c_receive PROPERTIES TIMEOUT 30 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 	add_test(NAME xnu_counted_user_memory
 		COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/user-memory/run-host.sh" "${HOST_CC}")
 	set_tests_properties(xnu_counted_user_memory PROPERTIES TIMEOUT 60 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
@@ -509,6 +514,7 @@ else()
 	message(STATUS "xnu_shared_path_operations not registered: its host fixture requires Linux x86_64")
 	message(STATUS "xnu_metadata_mutations not registered: its host fixture requires Linux x86_64")
 	message(STATUS "xnu_readonly_descriptor_adapter not registered: its host fixture requires Linux x86_64")
+	message(STATUS "xnu_s2c_receive not registered: its host fixture requires Linux x86_64")
 	message(STATUS "xnu_counted_user_memory not registered: its host fixture requires Linux x86_64")
 	message(STATUS "xnu_read_count_width not registered: its host fixture requires Linux x86_64")
 endif()

@@ -77,6 +77,9 @@ struct linux_sockaddr_un {
 #define dserver_rpc_hooks_get_server_address_length() sizeof(struct linux_sockaddr_un)
 
 #define dserver_rpc_hooks_memcpy memcpy
+#define dserver_rpc_hooks_close_fd(fd) ((int)LINUX_SYSCALL1(__NR_close, fd))
+
+#include <darlingserver/rpc-received-fds.h>
 
 static long int dserver_rpc_hooks_send_message(int socket, const dserver_rpc_hooks_msghdr_t* message) {
 #ifdef __NR_socketcall
@@ -94,6 +97,7 @@ static long int dserver_rpc_receive_message_with_flags(int socket, dserver_rpc_h
 
 retry:
 	out_message->msg_controllen = controllen;
+	out_message->msg_flags = 0;
 #ifdef __NR_socketcall
 	ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_RECVMSG, ((long[6]) { socket, out_message, flags }));
 #else
@@ -103,12 +107,48 @@ retry:
 		return ret;
 	}
 
-	if (ret >= sizeof(dserver_s2c_callhdr_t)) {
+	if (ret >= sizeof(int)) {
+		int call_number;
+		dserver_rpc_hooks_memcpy(&call_number, out_message->msg_iov->iov_base, sizeof(call_number));
 		dserver_s2c_callhdr_t* callhdr = out_message->msg_iov->iov_base;
 
-		if (callhdr->call_number == 0x52cca11) {
-			// this is an S2C call
-			// handle it
+		if (call_number == 0x52cca11) {
+			/* The generated wrapper validates ordinary replies only after this
+			 * hook returns. S2C messages are consumed here, so validate their
+			 * complete body and owned rights before accessing any body fields.
+			 * Scratch capacity is the caller's retained receive buffer capacity,
+			 * never the peer's returned ancillary length. */
+			int received[controllen / sizeof(int) + 1];
+			size_t received_count = 0, expected_size = 0;
+			bool valid = dserver_rpc_collect_received_fds(out_message, controllen,
+				received, &received_count);
+			if (ret < sizeof(*callhdr)) {
+				valid = false;
+			} else switch (callhdr->s2c_number) {
+				case dserver_s2c_msgnum_mmap: expected_size = sizeof(dserver_s2c_call_mmap_t); break;
+				case dserver_s2c_msgnum_munmap: expected_size = sizeof(dserver_s2c_call_munmap_t); break;
+				case dserver_s2c_msgnum_mprotect: expected_size = sizeof(dserver_s2c_call_mprotect_t); break;
+				case dserver_s2c_msgnum_msync: expected_size = sizeof(dserver_s2c_call_msync_t); break;
+				default: valid = false; break;
+			}
+			valid = valid && ret == expected_size &&
+				!(out_message->msg_flags & (LINUX_MSG_TRUNC | LINUX_MSG_CTRUNC));
+			if (valid && callhdr->s2c_number == dserver_s2c_msgnum_mmap) {
+				dserver_s2c_call_mmap_t* mmap_call = out_message->msg_iov->iov_base;
+				valid = (mmap_call->fd == -1 && received_count == 0) ||
+					(mmap_call->fd == 0 && received_count == 1);
+			} else if (valid) {
+				valid = received_count == 0;
+			}
+			if (!valid) {
+				dserver_rpc_close_received_fds(received, received_count);
+				/* The server is waiting for this callback. Preserve the fatal
+				 * protocol refusal rather than return the enclosing RPC while
+				 * that callback remains outstanding. */
+				__simple_printf("Bad S2C call: invalid message or descriptors");
+				__simple_abort();
+			}
+
 			switch (callhdr->s2c_number) {
 				case dserver_s2c_msgnum_mmap: {
 					dserver_s2c_call_mmap_t* mmap_call = out_message->msg_iov->iov_base;
@@ -124,15 +164,7 @@ retry:
 					};
 
 					if (mmap_call->fd == 0) {
-						dserver_rpc_hooks_cmsghdr_t* reply_cmsg = DSERVER_RPC_HOOKS_CMSG_FIRSTHDR(out_message);
-						if (!reply_cmsg || reply_cmsg->cmsg_level != DSERVER_RPC_HOOKS_SOL_SOCKET || reply_cmsg->cmsg_type != DSERVER_RPC_HOOKS_SCM_RIGHTS || reply_cmsg->cmsg_len != DSERVER_RPC_HOOKS_CMSG_LEN(sizeof(int))) {
-							__simple_printf("Bad S2C call: no FD, but expected one");
-							__simple_abort();
-						}
-						dserver_rpc_hooks_memcpy(&mmap_call->fd, DSERVER_RPC_HOOKS_CMSG_DATA(reply_cmsg), sizeof(int));
-					} else if (mmap_call->fd != -1) {
-						__simple_printf("Bad S2C call: invalid FD number");
-						__simple_abort();
+						mmap_call->fd = received[0];
 					}
 
 #ifdef __NR_mmap2
@@ -141,9 +173,7 @@ retry:
 					call_ret = (void*)LINUX_SYSCALL(__NR_mmap, mmap_call->address, mmap_call->length, mmap_call->protection, mmap_call->flags, mmap_call->fd, mmap_call->offset);
 #endif
 
-					if (mmap_call->fd >= 0) {
-						close_internal(mmap_call->fd);
-					}
+					dserver_rpc_close_received_fds(received, received_count);
 
 					if ((unsigned long)call_ret > (unsigned long)-4096) {
 						// this is actually an errno
@@ -259,9 +289,7 @@ retry:
 					}
 				} break;
 
-				default:
-					__simple_printf("Invalid S2C call number: %d", callhdr->s2c_number);
-					__simple_abort();
+				default: __simple_abort(); // rejected before any operation above
 			}
 
 			// go back and wait for another message
@@ -292,8 +320,6 @@ static long int dserver_rpc_receive_message_cloexec(int socket, dserver_rpc_hook
 #define dserver_rpc_hooks_get_communication_error_status() (-LINUX_ECOMM)
 
 #define dserver_rpc_hooks_get_broken_pipe_status() (-LINUX_EPIPE)
-
-#define dserver_rpc_hooks_close_fd(fd) ((int)LINUX_SYSCALL1(__NR_close, fd))
 
 #define dserver_rpc_hooks_get_socket mach_driver_get_fd
 

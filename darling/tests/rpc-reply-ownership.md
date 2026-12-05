@@ -36,9 +36,10 @@ original received descriptors after that hook returns. This component does not
 change the existing unchecked acknowledgement-read result or establish that
 an interrupted acknowledgement wait preserves the pointed-to reply lifetime.
 
-S2C full-message/truncation checks and unexpected ancillary-data disposal remain
-separate work. Generated reply cleanup does not cover messages consumed inside
-the receive hook.
+S2C full-message/truncation checks and ancillary-data disposal are handled at
+the [receive-hook boundary](rpc-receive-s2c/README.md). It shares the generated
+reply collector/closer but owns messages it consumes before returning. Generated
+reply cleanup alone cannot cover those messages.
 
 ## Validation and provenance
 
