@@ -66,14 +66,13 @@ result is synthesized by substituting a controlled copy or skipping those cases.
 
 ## Public boundary still pending
 
-The existing public implementation pairs
-`src/xnu_syscall/bsd/impl/unistd/{read,pread}.c` and corresponding
-`include/xnu_syscall/bsd/impl/unistd/{read,pread}.h` use `int len` and an `int ret`
-temporary in each common body, while the documented public byte count is
-`size_t` and the result is `ssize_t`. Their declarations, syscall dispatch,
-architecture bridges and error/result paths need a coordinated ABI audit and
-public tests before widening or chunking a public request. This change does not
-modify those wrappers or claim that a private 4096-byte limit is a public
+The public implementation pairs
+`src/xnu_syscall/bsd/impl/unistd/{read,pread}.c` and their headers now retain
+`size_t` counts and native `long` results, including the BPF read hook's complete
+input count. The separate [read-count control](../read-count/README.md) verifies
+argument and result width through the actual generic dispatcher and existing
+native cancellation routes. It does not qualify guest execution, managed
+routing or a public chunking policy. The private 4096-byte limit is not a public
 short-read rule.
 
 Cancelable wrappers currently enter `CANCELATION_POINT` and use the native
