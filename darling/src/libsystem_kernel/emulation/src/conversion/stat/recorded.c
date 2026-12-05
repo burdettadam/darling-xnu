@@ -1,0 +1,99 @@
+/* Use the same Darwin public layout selection as conversion/stat/common.c. */
+#if !defined(__aarch64__) && !defined(__arm64__)
+#define _DARWIN_NO_64_BIT_INODE
+#endif
+#include <sys/stat.h>
+#include <darling/emulation/conversion/stat/recorded.h>
+#include <darling/emulation/conversion/duct_errno.h>
+
+static int check_time(struct darling_recorded_stat_time time, unsigned width)
+{
+	if (time.nanoseconds < 0 || time.nanoseconds >= 1000000000)
+		return -LINUX_EINVAL;
+	if (width == 4 && (time.seconds < INT32_MIN || time.seconds > INT32_MAX))
+		return -LINUX_EOVERFLOW;
+	return 0;
+}
+
+static int validate(const struct darling_recorded_regular_stat* v,
+	unsigned inode_width, unsigned time_width, int wide)
+{
+	if (!v)
+		return -LINUX_EFAULT;
+	uint32_t required = wide ? DARLING_RECORDED_STAT_ALL : DARLING_RECORDED_STAT_BASE;
+	if (v->present & ~DARLING_RECORDED_STAT_ALL)
+		return -LINUX_EINVAL;
+	if ((v->present & required) != required)
+		return -LINUX_ENODATA;
+	if (!v->inode || v->permissions > 07777 || v->uid == UINT32_MAX ||
+		v->gid == UINT32_MAX || !v->block_size)
+		return -LINUX_EINVAL;
+	if ((inode_width == 4 && v->inode > UINT32_MAX) || v->links > UINT16_MAX ||
+		v->size > INT64_MAX || v->blocks512 > INT64_MAX || v->block_size > INT32_MAX)
+		return -LINUX_EOVERFLOW;
+	int result = check_time(v->access, time_width);
+	if (!result) result = check_time(v->modification, time_width);
+	if (!result) result = check_time(v->change, time_width);
+	if (!result && wide) result = check_time(v->birth, time_width);
+	return result;
+}
+
+#define ASSIGN_TIME(dst, src) do { \
+	(dst).tv_sec = (src).seconds; \
+	(dst).tv_nsec = (src).nanoseconds; \
+} while (0)
+
+/* Identity, owner, mode, link count and generation are supplied by guest
+ * policy, never native pipe status or calling-process IDs. Regular files
+ * have no special-device number; reserved storage is explicitly zeroed. */
+#define PROJECT_COMMON(dst, v) do { \
+	(dst).st_dev = (v)->device; \
+	(dst).st_ino = (v)->inode; \
+	(dst).st_mode = S_IFREG | (v)->permissions; \
+	(dst).st_nlink = (v)->links; \
+	(dst).st_uid = (v)->uid; \
+	(dst).st_gid = (v)->gid; \
+	(dst).st_size = (v)->size; \
+	(dst).st_blocks = (v)->blocks512; \
+	(dst).st_blksize = (v)->block_size; \
+	(dst).st_flags = (v)->flags; \
+	(dst).st_gen = (v)->generation; \
+	ASSIGN_TIME((dst).st_atimespec, (v)->access); \
+	ASSIGN_TIME((dst).st_mtimespec, (v)->modification); \
+	ASSIGN_TIME((dst).st_ctimespec, (v)->change); \
+} while (0)
+
+int darling_recorded_regular_stat_project64(const struct darling_recorded_regular_stat* v,
+	darling_stat64_t* output)
+{
+	if (!output)
+		return -LINUX_EFAULT;
+	darling_stat64_t candidate;
+	int result = validate(v, sizeof(candidate.st_ino), sizeof(candidate.st_atimespec.tv_sec), 1);
+	if (result)
+		return result;
+	__builtin_memset(&candidate, 0, sizeof(candidate));
+	PROJECT_COMMON(candidate, v);
+	ASSIGN_TIME(candidate.st_birthtimespec, v->birth);
+	__builtin_memcpy(output, &candidate, sizeof(candidate));
+	return 0;
+}
+
+int darling_recorded_regular_stat_project(const struct darling_recorded_regular_stat* v,
+	struct stat* output)
+{
+#if defined(__aarch64__) || defined(__arm64__)
+	return darling_recorded_regular_stat_project64(v, output);
+#else
+	if (!output)
+		return -LINUX_EFAULT;
+	struct stat candidate;
+	int result = validate(v, sizeof(candidate.st_ino), sizeof(candidate.st_atimespec.tv_sec), 0);
+	if (result)
+		return result;
+	__builtin_memset(&candidate, 0, sizeof(candidate));
+	PROJECT_COMMON(candidate, v);
+	__builtin_memcpy(output, &candidate, sizeof(candidate));
+	return 0;
+#endif
+}

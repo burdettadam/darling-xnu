@@ -1,0 +1,27 @@
+# Recorded regular-file stat projection
+
+The production converter consumes an explicitly complete, trusted guest-policy
+tuple and projects it into the selected Darwin legacy or wide public stat
+structure. It refuses missing source groups, unknown availability bits,
+invalid nanoseconds and unrepresentable inode, link, size or block fields.
+The wide layout requires explicit birth time; the legacy layout does not have
+that field. It preserves recorded UID/GID/mode, flags, generation and identity;
+it does not use the native descriptor, current caller credentials or guess
+missing fields. Only regular files are supported. Failed conversions preserve
+the trusted output; no public wrapper or guest copyout is enabled.
+
+The host test selects the public stat structure declarations from the pinned
+XNU header and maps their declared primitive types for Linux x86_64. It
+compiles the actual production converter, checks both selected layout sizes,
+field widths, explicit metadata, refusals and output preservation. This is
+not execution through the Mach-O guest, full SDK, ARM64, or 32-bit ABI. The
+32-bit timestamp check is implemented but not exercised by this host fixture.
+
+Run: `python3 darling/tests/recorded-stat/run-host.py cc`.
+
+Provenance: public XNU `bsd/sys/stat.h` and `bsd/sys/_types.h`, public
+[Apple stat(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/stat.2.html),
+and Darling's existing conversion/stat/types.h and layout selection. No
+third-party implementation copying or restricted material. This converter
+does not decide guest device assignment, inode lifetime, timestamp or
+allocation policy, nor equate record content revision with st_gen.

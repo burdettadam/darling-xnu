@@ -64,6 +64,7 @@ set(conversion_sources
 	src/conversion/signal/duct_signals.c
 	src/conversion/signal/sigaction.c
 	src/conversion/stat/common.c
+	src/conversion/stat/recorded.c
 	src/conversion/errno.c
 )
 
@@ -496,6 +497,9 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_HOST_SYSTEM_PROCESSOR STREQ
 		COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/readonly-descriptor/run-host.sh"
 			"${CMAKE_SOURCE_DIR}/src/external/darlingserver" "${HOST_CC}")
 	set_tests_properties(xnu_readonly_descriptor_adapter PROPERTIES TIMEOUT 60 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+	add_test(NAME xnu_recorded_stat_projection
+		COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/recorded-stat/run-host.py" "${HOST_CC}")
+	set_tests_properties(xnu_recorded_stat_projection PROPERTIES TIMEOUT 60 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 	add_test(NAME xnu_s2c_receive
 		COMMAND ${CMAKE_COMMAND} -E env "CC=${HOST_CC}"
 			sh "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/rpc-receive-s2c/run-host.sh"
