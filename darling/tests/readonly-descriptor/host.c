@@ -1,0 +1,421 @@
+/* Actual dormant adapter with real Linux descriptor identity/lifetime and a
+ * controlled matching RPC peer. These controls do not qualify a guest ABI. */
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
+#include <darling/emulation/conversion/fcntl/open.h>
+#include <darlingserver/rpc.h>
+
+static unsigned checks, failures, status_calls, classify_calls, open_calls;
+static unsigned read_calls, seek_calls, describe_calls, set_flags_calls, close_calls;
+static int status_error, classify_error, operation_error, open_error;
+static int malformed_route, malformed_metadata, malformed_count, malformed_offset;
+static int malformed_access, malformed_flags, flagless_open, last_received = -1;
+static uint32_t capabilities = DSERVER_READONLY_FILESYSTEM_CAPABILITIES;
+static int replace_fd = -1, replacement_fd = -1;
+static const char contents[] = "selected-data";
+struct lease {
+    int reader;
+    dev_t device;
+    ino_t inode;
+    uint64_t offset;
+    uint32_t flags;
+};
+static struct lease leases[16];
+static unsigned lease_count;
+
+static void check(int condition, const char* label)
+{
+    ++checks;
+    if (!condition) {
+        ++failures;
+        fprintf(stderr, "FAIL: %s (errno %d)\n", label, errno);
+    }
+}
+
+long linux_syscall(long a1, long a2, long a3, long a4, long a5, long a6, int number)
+{
+    if (number == SYS_close)
+        ++close_calls;
+    long result = syscall(number, a1, a2, a3, a4, a5, a6);
+    return result < 0 ? -errno : result;
+}
+
+static struct lease* lookup(int fd)
+{
+    struct stat status;
+    if (fstat(fd, &status) != 0)
+        return NULL;
+    for (unsigned index = 0; index < lease_count; ++index)
+        if (leases[index].device == status.st_dev && leases[index].inode == status.st_ino)
+            return &leases[index];
+    return NULL;
+}
+
+int dserver_rpc_readonly_filesystem_status(uint32_t* version, uint32_t* capacity,
+    uint32_t* limit, uint32_t* features)
+{
+    ++status_calls;
+    if (replace_fd >= 0) {
+        check(dup2(replacement_fd, replace_fd) == replace_fd,
+            "fixture replaces original number while adapter holds the captured object");
+        replace_fd = -1;
+    }
+    *version = DSERVER_READONLY_FILESYSTEM_PROTOCOL_VERSION;
+    *capacity = DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY;
+    *limit = DSERVER_READONLY_FILESYSTEM_READ_LIMIT;
+    *features = capabilities;
+    return status_error;
+}
+
+int dserver_rpc_readonly_filesystem_classify(int fd, uint32_t* route)
+{
+    ++classify_calls;
+    check((fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0, "classification receives a retained CLOEXEC alias");
+    *route = UINT32_MAX;
+    if (classify_error)
+        return classify_error;
+    if (malformed_route)
+        return 0;
+    struct stat status;
+    if (fstat(fd, &status) != 0)
+        return -errno;
+    if (lookup(fd) && (fcntl(fd, F_GETFL) & O_ACCMODE) == O_WRONLY)
+        *route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
+    else if (S_ISFIFO(status.st_mode))
+        return -EBADF;
+    else
+        *route = DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE;
+    return 0;
+}
+
+static void metadata(uint32_t* kind, uint32_t* uid, uint32_t* gid, uint32_t* mode,
+    uint64_t* size, uint64_t* links, uint64_t* revision)
+{
+    *kind = malformed_metadata ? 9 : DSERVER_READONLY_FILESYSTEM_KIND_REGULAR;
+    *uid = 701; *gid = 702; *mode = 0400;
+    *size = sizeof(contents) - 1; *links = 2; *revision = 3;
+}
+
+int dserver_rpc_readonly_filesystem_open(uint32_t length, const uint8_t* path,
+    int* writer, uint32_t* kind, uint32_t* uid, uint32_t* gid, uint32_t* mode,
+    uint64_t* size, uint64_t* links, uint64_t* revision)
+{
+    ++open_calls;
+    check(length == 7 && memcmp(path, "/object", 7) == 0, "adapter sends exact bounded absolute path");
+    if (open_error)
+        return open_error;
+    int ends[2];
+    if (lease_count == sizeof(leases) / sizeof(leases[0]) || pipe2(ends, O_CLOEXEC) != 0)
+        abort();
+    struct stat status;
+    if (fstat(ends[1], &status) != 0)
+        abort();
+    leases[lease_count++] = (struct lease){ends[0], status.st_dev, status.st_ino, 0, 0};
+    if (flagless_open && fcntl(ends[1], F_SETFD, 0) != 0)
+        abort();
+    last_received = ends[1];
+    *writer = ends[1];
+    metadata(kind, uid, gid, mode, size, links, revision);
+    return 0;
+}
+
+static int read_reply(int fd, uint64_t offset, uint32_t count, uint32_t* actual,
+    uint8_t* data, int sequential)
+{
+    ++read_calls;
+    struct lease* lease = lookup(fd);
+    if (!lease)
+        return -EBADF;
+    /* Deliberately change local reply storage even on refusal: the adapter
+     * must not expose uncommitted outputs to its caller. */
+    if (operation_error) {
+        *actual = count;
+        memset(data, 0x5c, count);
+        return operation_error;
+    }
+    if (sequential)
+        offset = lease->offset;
+    uint32_t available = offset >= sizeof(contents) - 1 ? 0 : (uint32_t)(sizeof(contents) - 1 - offset);
+    *actual = available < count ? available : count;
+    if (*actual)
+        memcpy(data, contents + offset, *actual);
+    if (sequential)
+        lease->offset += *actual;
+    if (malformed_count)
+        *actual = count + 1;
+    return 0;
+}
+
+int dserver_rpc_readonly_filesystem_read(int fd, uint32_t count, uint32_t* actual, uint8_t* data)
+{
+    return read_reply(fd, 0, count, actual, data, 1);
+}
+
+int dserver_rpc_readonly_filesystem_read_at(int fd, uint64_t offset, uint32_t count,
+    uint32_t* actual, uint8_t* data)
+{
+    return read_reply(fd, offset, count, actual, data, 0);
+}
+
+int dserver_rpc_readonly_filesystem_seek(int fd, int64_t displacement, uint32_t origin, uint64_t* offset)
+{
+    ++seek_calls;
+    struct lease* lease = lookup(fd);
+    if (!lease)
+        return -EBADF;
+    *offset = UINT64_MAX;
+    if (operation_error)
+        return operation_error;
+    if (malformed_offset)
+        return 0;
+    uint64_t base = origin == DSERVER_READONLY_FILESYSTEM_SEEK_BEGIN ? 0 :
+        origin == DSERVER_READONLY_FILESYSTEM_SEEK_CURRENT ? lease->offset : sizeof(contents) - 1;
+    if (displacement < 0 && (uint64_t)(-(displacement + 1)) + 1 > base)
+        return -EINVAL;
+    lease->offset = base + displacement;
+    *offset = lease->offset;
+    return 0;
+}
+
+int dserver_rpc_readonly_filesystem_describe(int fd, uint32_t* kind, uint32_t* uid,
+    uint32_t* gid, uint32_t* mode, uint64_t* size, uint64_t* links, uint64_t* revision,
+    uint64_t* offset, uint32_t* access, uint32_t* flags)
+{
+    ++describe_calls;
+    struct lease* lease = lookup(fd);
+    if (!lease)
+        return -EBADF;
+    metadata(kind, uid, gid, mode, size, links, revision);
+    *offset = malformed_offset ? UINT64_MAX : lease->offset;
+    *access = malformed_access ? 3 : DSERVER_READONLY_FILESYSTEM_ACCESS_READ;
+    *flags = malformed_flags ? 2 : lease->flags;
+    return operation_error;
+}
+
+int dserver_rpc_readonly_filesystem_set_flags(int fd, uint32_t flags)
+{
+    ++set_flags_calls;
+    struct lease* lease = lookup(fd);
+    if (!lease)
+        return -EBADF;
+    if (operation_error)
+        return operation_error;
+    lease->flags = flags;
+    return 0;
+}
+
+static void native_controls(void)
+{
+    char first[] = "/tmp/darling-readonly-first-XXXXXX";
+    char second[] = "/tmp/darling-readonly-second-XXXXXX";
+    int original = mkstemp(first), replacement = mkstemp(second);
+    if (original < 0 || replacement < 0 || unlink(first) || unlink(second) ||
+        write(original, "old", 3) != 3 || write(replacement, "new", 3) != 3)
+        abort();
+    struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+    replace_fd = original; replacement_fd = replacement;
+    check(darling_readonly_acquire(original, &operand) == 0 &&
+        operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE && operand.fd != original,
+        "native classification owns a distinct descriptor captured before status RPC");
+    char value[3];
+    check(pread(operand.fd, value, sizeof(value), 0) == 3 && memcmp(value, "old", 3) == 0 &&
+        pread(original, value, sizeof(value), 0) == 3 && memcmp(value, "new", 3) == 0,
+        "explicit native dispatch retains object despite original-number replacement");
+    unsigned before = read_calls;
+    check(darling_readonly_read(&operand, value, 3) == -EOPNOTSUPP && read_calls == before,
+        "managed operation on native route refuses without RPC or implicit fallback");
+    check(fcntl(original, F_GETFD) == 0 && (fcntl(operand.fd, F_GETFD) & FD_CLOEXEC),
+        "internal retention changes only its own alias flags");
+    int retained = operand.fd;
+    before = close_calls;
+    darling_readonly_release(&operand);
+    darling_readonly_release(&operand);
+    check(close_calls == before + 1 && operand.fd == -1 && operand.route == UINT32_MAX &&
+        fcntl(retained, F_GETFD) < 0 && errno == EBADF && fcntl(original, F_GETFD) == 0,
+        "release closes owned alias once and preserves original descriptor");
+
+    const int errors[] = {-EACCES, -ENXIO, -EBADF, -EIO, -EINTR};
+    for (unsigned index = 0; index < sizeof(errors) / sizeof(errors[0]); ++index) {
+        classify_error = errors[index];
+        before = close_calls;
+        check(darling_readonly_acquire(original, &operand) == errors[index] &&
+            operand.fd == -1 && operand.route == UINT32_MAX && close_calls == before + 1,
+            "classification refusal is terminal and releases unpublished alias");
+    }
+    classify_error = 0; malformed_route = 1;
+    check(darling_readonly_acquire(original, &operand) == -EBADMSG && operand.fd == -1,
+        "unknown successful route cannot authorize native fallback");
+    malformed_route = 0; capabilities = 7;
+    before = classify_calls;
+    check(darling_readonly_acquire(original, &operand) == -EOPNOTSUPP &&
+        operand.fd == -1 && classify_calls == before,
+        "old transport is refused before appended classification RPC");
+    capabilities = DSERVER_READONLY_FILESYSTEM_CAPABILITIES; status_error = -ENXIO;
+    check(darling_readonly_acquire(original, &operand) == -ENXIO && operand.fd == -1,
+        "unselected Process status does not grant native fallback");
+    status_error = 0;
+    before = status_calls;
+    check(darling_readonly_acquire(-1, &operand) == -EBADF && status_calls == before,
+        "invalid descriptor fails capture before any RPC");
+    int ordinary_pipe[2];
+    if (pipe2(ordinary_pipe, O_CLOEXEC)) abort();
+    check(darling_readonly_acquire(ordinary_pipe[1], &operand) == -EBADF && operand.fd == -1,
+        "unknown FIFO writer remains unsupported and never falls back");
+    check(darling_readonly_acquire(ordinary_pipe[0], &operand) == -EBADF && operand.fd == -1,
+        "unknown FIFO reader remains unsupported and never falls back");
+    darling_readonly_release(&operand);
+    close(ordinary_pipe[0]); close(ordinary_pipe[1]); close(original); close(replacement);
+}
+
+static void open_controls(void)
+{
+    struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+    struct darling_readonly_metadata metadata_value;
+    memset(&metadata_value, 0x6d, sizeof(metadata_value));
+    struct darling_readonly_metadata unchanged = metadata_value;
+    unsigned before = status_calls;
+    check(darling_readonly_open_absolute(NULL, 1, &operand, &metadata_value) == -EFAULT &&
+        darling_readonly_open_absolute("", 0, &operand, &metadata_value) == -EINVAL &&
+        darling_readonly_open_absolute("relative", 8, &operand, &metadata_value) == -EINVAL &&
+        darling_readonly_open_absolute("/a\0b", 4, &operand, &metadata_value) == -EINVAL &&
+        darling_readonly_open_absolute("/", SIZE_MAX, &operand, &metadata_value) == -ENAMETOOLONG &&
+        status_calls == before && operand.fd == -1 &&
+        memcmp(&metadata_value, &unchanged, sizeof(unchanged)) == 0,
+        "invalid private path inputs preserve outputs and perform no RPC");
+    open_error = -EACCES;
+    check(darling_readonly_open_absolute("/object", 7, &operand, &metadata_value) == -EACCES &&
+        operand.fd == -1 && memcmp(&metadata_value, &unchanged, sizeof(unchanged)) == 0,
+        "managed open permission refusal is terminal and leaves outputs unchanged");
+    open_error = 0; flagless_open = 1;
+    check(darling_readonly_open_absolute("/object", 7, &operand, &metadata_value) == -EBADMSG &&
+        operand.fd == -1 && fcntl(last_received, F_GETFD) < 0 && errno == EBADF &&
+        memcmp(&metadata_value, &unchanged, sizeof(unchanged)) == 0,
+        "non-CLOEXEC provider reply is closed, never repaired or adopted");
+    flagless_open = 0; malformed_metadata = 1;
+    check(darling_readonly_open_absolute("/object", 7, &operand, &metadata_value) == -EBADMSG &&
+        operand.fd == -1 && fcntl(last_received, F_GETFD) < 0 && errno == EBADF,
+        "unsupported received metadata closes its owned descriptor");
+    malformed_metadata = 0; classify_error = -EBADF;
+    check(darling_readonly_open_absolute("/object", 7, &operand, &metadata_value) == -EBADF &&
+        operand.fd == -1 && fcntl(last_received, F_GETFD) < 0 && errno == EBADF,
+        "failed received-lease classification closes its owned descriptor");
+    classify_error = 0;
+    check(darling_readonly_open_absolute("/object", 7, &operand, &metadata_value) == 0 &&
+        operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED && metadata_value.uid == 701 &&
+        metadata_value.gid == 702 && metadata_value.mode == 0400 && metadata_value.links == 2 &&
+        metadata_value.content_revision == 3 && (fcntl(operand.fd, F_GETFD) & FD_CLOEXEC),
+        "private open adopts CLOEXEC lease and publishes recorded guest metadata");
+    before = open_calls;
+    check(darling_readonly_open_absolute("/object", 7, &operand, &metadata_value) == -EINVAL &&
+        open_calls == before, "a live owned operand cannot be overwritten by a second acquisition");
+    darling_readonly_release(&operand);
+}
+
+static void operation_controls(void)
+{
+    struct darling_readonly_operand first = DARLING_READONLY_OPERAND_INITIALIZER;
+    struct darling_readonly_operand alias = DARLING_READONLY_OPERAND_INITIALIZER;
+    struct darling_readonly_metadata metadata_value;
+    check(darling_readonly_open_absolute("/object", 7, &first, &metadata_value) == 0 &&
+        darling_readonly_acquire(first.fd, &alias) == 0 &&
+        alias.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED,
+        "managed alias retains the same native lease identity");
+    char bytes[32]; memset(bytes, 0x61, sizeof(bytes));
+    check(darling_readonly_read(&first, bytes, 3) == 3 && memcmp(bytes, "sel", 3) == 0 && bytes[3] == 0x61 &&
+        darling_readonly_read(&alias, bytes, 3) == 3 && memcmp(bytes, "ect", 3) == 0,
+        "sequential alias operations delegate to one server cursor and preserve output tail");
+    check(darling_readonly_read_at(&alias, bytes, 3, 0) == 3 && memcmp(bytes, "sel", 3) == 0,
+        "positional read is independent of the shared cursor");
+    struct darling_readonly_description description;
+    check(darling_readonly_describe(&first, &description) == 0 && description.offset == 6 &&
+        description.metadata.uid == 701 && description.access == DSERVER_READONLY_FILESYSTEM_ACCESS_READ,
+        "description exposes recorded status and cursor without native pipe substitution");
+    int flags = -1;
+    check(darling_readonly_get_status_flags(&first, &flags) == 0 && flags == BSD_O_RDONLY &&
+        (fcntl(first.fd, F_GETFL) & O_ACCMODE) == O_WRONLY,
+        "file status conversion uses server read access instead of pipe write access");
+    int native_flags = fcntl(first.fd, F_GETFL), descriptor_flags = fcntl(first.fd, F_GETFD);
+    check(darling_readonly_set_status_flags(&first, BSD_O_APPEND) == 0 &&
+        darling_readonly_get_status_flags(&alias, &flags) == 0 && flags == BSD_O_APPEND &&
+        fcntl(first.fd, F_GETFL) == native_flags && fcntl(first.fd, F_GETFD) == descriptor_flags,
+        "file-status flags are shared through server and leave native alias flags untouched");
+    unsigned before = set_flags_calls;
+    check(darling_readonly_set_status_flags(&alias, BSD_O_NONBLOCK) == -EOPNOTSUPP &&
+        darling_readonly_set_status_flags(&alias, BSD_O_WRONLY) == -EOPNOTSUPP &&
+        set_flags_calls == before, "unsupported file-status semantics are explicit local refusals");
+    check(darling_readonly_set_status_flags(&alias, BSD_O_RDONLY) == 0 &&
+        darling_readonly_get_status_flags(&first, &flags) == 0 && flags == BSD_O_RDONLY,
+        "clearing append updates the same description");
+    uint64_t offset = 999;
+    check(darling_readonly_seek(&alias, -2, DSERVER_READONLY_FILESYSTEM_SEEK_CURRENT, &offset) == 0 && offset == 4,
+        "signed seek delegates against shared cursor");
+    darling_readonly_release(&first);
+    check(darling_readonly_read(&alias, bytes, 3) == 3 && memcmp(bytes, "cte", 3) == 0,
+        "retained managed alias remains usable after original close");
+    before = read_calls;
+    check(darling_readonly_read(&alias, NULL, 0) == 0 && read_calls == before + 1,
+        "zero-byte read is still an admitted server operation");
+    before = read_calls;
+    check(darling_readonly_read(&alias, NULL, 1) == -EFAULT &&
+        darling_readonly_read(&alias, bytes, 4097) == -EINVAL &&
+        darling_readonly_read_at(&alias, bytes, 1, -1) == -EINVAL && read_calls == before,
+        "bounded input checks reject invalid memory/count/offset before RPC");
+    before = seek_calls; offset = 999;
+    check(darling_readonly_seek(&alias, 0, 3, &offset) == -EINVAL && offset == 999 &&
+        darling_readonly_seek(&alias, 0, 0, NULL) == -EFAULT && seek_calls == before,
+        "unsupported seek origin and absent output are rejected locally");
+    operation_error = -EINTR; memset(bytes, 0x61, sizeof(bytes)); before = read_calls;
+    check(darling_readonly_read(&alias, bytes, 3) == -EINTR && read_calls == before + 1 &&
+        bytes[0] == 0x61 && bytes[1] == 0x61 && bytes[2] == 0x61,
+        "interrupted operation is not retried and does not publish local reply bytes");
+    memset(&description, 0x61, sizeof(description));
+    struct darling_readonly_description unchanged = description;
+    check(darling_readonly_describe(&alias, &description) == -EINTR &&
+        memcmp(&description, &unchanged, sizeof(description)) == 0,
+        "status refusal preserves caller tuple");
+    offset = 999;
+    check(darling_readonly_seek(&alias, 0, 0, &offset) == -EINTR && offset == 999,
+        "seek refusal preserves caller offset");
+    operation_error = 0; malformed_count = 1;
+    check(darling_readonly_read_at(&alias, bytes, 3, 0) == -EBADMSG && bytes[0] == 0x61,
+        "overlong reply is refused before copying bytes");
+    malformed_count = 0; malformed_offset = 1;
+    check(darling_readonly_seek(&alias, 0, 0, &offset) == -EBADMSG && offset == 999 &&
+        darling_readonly_describe(&alias, &description) == -EBADMSG &&
+        memcmp(&description, &unchanged, sizeof(description)) == 0,
+        "unrepresentable offset never escapes private adapter");
+    malformed_offset = 0; malformed_access = 1; flags = 444;
+    check(darling_readonly_get_status_flags(&alias, &flags) == -EBADMSG && flags == 444,
+        "unknown access contract preserves public-flag output");
+    malformed_access = 0; malformed_flags = 1;
+    check(darling_readonly_describe(&alias, &description) == -EBADMSG &&
+        memcmp(&description, &unchanged, sizeof(description)) == 0,
+        "unknown status bits remain terminal unsupported wire semantics");
+    malformed_flags = 0;
+    check(darling_readonly_seek(&alias, 0, DSERVER_READONLY_FILESYSTEM_SEEK_END, &offset) == 0 &&
+        darling_readonly_read(&alias, bytes, sizeof(bytes)) == 0,
+        "end-relative seek and EOF are server outcomes");
+    darling_readonly_release(&alias);
+    check(darling_readonly_read(&alias, bytes, 1) == -EBADF,
+        "released operand cannot be reused as an authorization handle");
+}
+
+int main(void)
+{
+    native_controls();
+    open_controls();
+    operation_controls();
+    for (unsigned index = 0; index < lease_count; ++index)
+        close(leases[index].reader);
+    printf("dormant readonly adapter: %u checks, %u failures\n", checks, failures);
+    return failures ? 1 : 0;
+}

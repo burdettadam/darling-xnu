@@ -1,0 +1,74 @@
+/* Dormant internal adapter for the selected read-only filesystem transport.
+ * No public syscall or Darwin descriptor ABI is activated by this interface. */
+#ifndef DARLING_READONLY_DESCRIPTOR_H
+#define DARLING_READONLY_DESCRIPTOR_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <darlingserver/readonly-filesystem-protocol.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* A single owner of a real native descriptor, never a server numeric handle.
+ * Initialize before acquisition; do not copy, concurrently mutate or close fd
+ * independently. Keep this operand alive through classification and dispatch.
+ * A native route must use this retained fd, never the original descriptor
+ * number. Release after either native or managed dispatch. */
+struct darling_readonly_operand {
+	int fd;
+	uint32_t route;
+};
+#define DARLING_READONLY_OPERAND_INITIALIZER { -1, UINT32_MAX }
+
+struct darling_readonly_metadata {
+	uint32_t kind, uid, gid, mode;
+	uint64_t size, links, content_revision;
+};
+
+struct darling_readonly_description {
+	struct darling_readonly_metadata metadata;
+	uint64_t offset;
+	uint32_t access, flags;
+};
+
+/* All errors are negative Linux errno, for conversion by a later public
+ * wrapper. Errors are terminal: in particular ENXIO/EBADF/unsupported/transport
+ * failure never permits native fallback. All caller storage is trusted,
+ * valid internal memory; this is not a guest copyin/copyout boundary.
+ * Successful calls alone publish outputs. Acquire/open require an empty
+ * operand. A returned operand always owns a close-on-exec native descriptor.
+ */
+int darling_readonly_probe(void);
+int darling_readonly_acquire(int fd, struct darling_readonly_operand* operand);
+int darling_readonly_open_absolute(const char* path, size_t length,
+	struct darling_readonly_operand* operand, struct darling_readonly_metadata* metadata);
+void darling_readonly_release(struct darling_readonly_operand* operand);
+
+/* Each read is one bounded server operation, at most READ_LIMIT bytes. There
+ * is no client cursor, chunk/retry loop, cancellation or public memory-fault
+ * contract. A transport failure may follow a committed sequential operation;
+ * it must not be retried. Read-at preserves the shared server cursor. */
+long darling_readonly_read(const struct darling_readonly_operand* operand,
+	void* destination, size_t count);
+long darling_readonly_read_at(const struct darling_readonly_operand* operand,
+	void* destination, size_t count, int64_t offset);
+int darling_readonly_seek(const struct darling_readonly_operand* operand,
+	int64_t displacement, int origin, uint64_t* offset);
+int darling_readonly_describe(const struct darling_readonly_operand* operand,
+	struct darling_readonly_description* description);
+
+/* Only the recorded read access and APPEND status bit are supported. These
+ * conversions use BSD O_RDONLY/O_APPEND; they do not inspect the inert pipe's
+ * native O_WRONLY status or change per-alias native descriptor flags. */
+int darling_readonly_get_status_flags(const struct darling_readonly_operand* operand,
+	int* flags);
+int darling_readonly_set_status_flags(const struct darling_readonly_operand* operand,
+	int flags);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

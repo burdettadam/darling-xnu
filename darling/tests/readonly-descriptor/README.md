@@ -1,0 +1,131 @@
+# Dormant read-only descriptor adapter
+
+This increment supplies a private libsystem_kernel adapter for the authenticated
+selected-filesystem RPCs. It is compiled into emulation, but **no public syscall
+wrapper invokes it**. Production selection, public Darwin descriptor routing,
+guest fork/exec inheritance and unchanged sudo remain unqualified.
+
+## Implemented boundary
+
+`readonly_descriptor.c` keeps the acquired native kernel object through
+classification and dispatch. Acquisition uses native `F_DUPFD_CLOEXEC` before
+the status or classification RPC, so closing/replacing the original descriptor
+number during either call cannot redirect the operation. The caller must use
+the retained operand's `fd` for a successful native route, then release it.
+There is no descriptor-number cache or server development handle. Operands are
+single owners and must not be copied, concurrently mutated or independently
+closed by the caller.
+
+An error is terminal, including admission, permission, lifetime, unsupported
+feature and communication failures. Only the explicit successful `NATIVE` result
+permits native dispatch. The matching classifier conservatively refuses every
+unknown FIFO object, regardless of its read/write endpoint flags; it cannot
+establish an ordinary pipe's provenance in this slice. Public routing must not
+be enabled while ordinary pipe routing remains unsupported.
+
+The adapter checks the existing status operation for the required capabilities
+before invoking an appended RPC. It does not cache admission. Its private open
+accepts 1..4095 absolute path bytes without a terminator or embedded NUL. It
+adopts only a received close-on-exec lease that the server classifies as managed.
+It publishes recorded kind, UID, GID, mode, size, link count and content revision,
+not native pipe attributes or a fabricated Darwin `stat` structure.
+
+The generated bounded open requires an explicitly available atomic close-on-exec
+receive hook. Providers without the hook refuse before sending the request.
+The XNU provider opts in through a narrowly scoped wrapper using native
+`MSG_CMSG_CLOEXEC`. Its ordinary RPC wrapper still receives with flags zero.
+The existing S2C handling body is shared unchanged; the push-reply acknowledgment
+implementation is untouched. New descriptor adoption verifies the native
+close-on-exec flag and closes a nonconforming reply instead of attempting a
+racy `F_SETFD` repair. Received-descriptor rejection and exact rights validation
+remain responsibilities of the matching generated transport.
+
+Sequential read, positional read, signed seek, recorded description and
+file-status flags delegate to one server-owned description. An alias has no
+client-owned cursor. Each read is one RPC of at most 4096 bytes; it never loops
+or retries a completed or failed operation. Reply bytes and status tuples are
+staged before publication. Read-at leaves the shared cursor untouched. The
+supported BSD file-status conversion is exactly read access plus optional
+`O_APPEND`; it never returns the native pipe's `O_WRONLY` flag or changes its
+native file-status/descriptor flags. Other status semantics are refused.
+
+All private errors are negative Linux errno. Public wrappers must perform the
+existing Darwin errno conversion when they are eventually integrated. These
+functions require valid internal memory, not arbitrary guest pointers. A server
+operation can commit before a reply is lost; an adapter error does not promise
+that a sequential cursor or file-status mutation was rolled back.
+
+## Focused controls
+
+```sh
+sh darling/tests/readonly-descriptor/run-host.sh /path/to/matching/darlingserver cc
+```
+
+The host test compiles the actual production C adapter with freshly generated
+matching RPC declarations. Its controlled RPC peer exercises local failure and
+malformed-result handling; real Linux descriptors establish the identity and
+ownership observations. It covers replacement of the original descriptor
+number during negotiation, terminal classification errors, unknown FIFO
+objects, alias lifetime, shared-operation delegation, close-on-exec adoption,
+unchanged caller outputs, bounded requests, no retry on interruption, and
+file-status conversion distinct from native pipe flags. This is adapter evidence,
+not execution of a Darwin syscall or of the actual Server.
+
+The same production module can be linked into the native Server fixture using
+its real generated RPC provider. It needs the normal emulation include mapping,
+matching generated/server headers, `memcpy`, and the existing native syscall ABI
+`linux_syscall(long, long, long, long, long, long, int)`. No replacement adapter
+implementation or test-only dispatch abstraction is required. That join remains
+a native fixture, with its own results and source inventory.
+
+Optional memory controls use the same focused test:
+
+```sh
+READONLY_ADAPTER_SANITIZE=1 sh darling/tests/readonly-descriptor/run-host.sh /path/to/matching/darlingserver cc
+```
+
+The test is registered both in the ordinary emulation CTest list and its
+standalone CMake project. Host controls require Linux x86_64. Generated headers
+use system include paths as in the other XNU controls; an initial strict compile
+using ordinary `-I` for them stopped on the generator's existing static
+`always_inline` and unused-function warnings. Adapter diagnostics remain strict.
+
+## Gates before a public adapter
+
+- Complete guest input/output-memory and partial-transfer semantics, including
+  interruption, cancellation and the disposition of a committed operation
+  whose reply or output copy fails. The trusted-memory staging here is not
+  public copyin/copyout.
+- Resolve guest descriptor limits, per-alias descriptor flags, close/dup2
+  subsystem hooks, unsupported ordinary FIFO objects, and native/managed
+  replacement in both directions. Native references kept for one operation do
+  not qualify guest fork/exec inheritance.
+- Define complete guest stat identity, timestamps, blocks, flags and both
+  layouts. The recorded tuple intentionally supplies none of the missing fields.
+- Integrate logical guest pathname routing, directory/relative anchors, flags,
+  final-symlink policy and devices before using this absolute regular read-only
+  open as a public open/openat implementation.
+- Cover vector reads and explicitly route or reject write, mapping, readiness,
+  pathname queries, storage-control and descriptor export. Ordinary operations
+  must not observe inert-pipe behavior as file semantics.
+- Keep internal RPC, S2C and acknowledgment reads/closes on native paths so
+  public file routing cannot recursively intercept its transport.
+
+## Provenance
+
+Implementation uses the existing Darling adapter/provider interfaces, the
+matching internally documented server protocol and these public contracts:
+
+- [Apple dup documentation](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/dup.2.html):
+  aliases share file offset and file-status state while descriptor close-on-exec
+  is separate. The new private retained alias does not implement public dup.
+- [Apple fcntl documentation](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fcntl.2.html):
+  descriptor flags are distinct from shared file-status flags.
+- [Linux F_DUPFD/F_DUPFD_CLOEXEC documentation](https://man7.org/linux/man-pages/man2/F_DUPFD.2const.html):
+  native duplication can establish close-on-exec at allocation.
+- [Linux recvmsg documentation](https://man7.org/linux/man-pages/man2/recvmsg.2.html):
+  `MSG_CMSG_CLOEXEC` sets close-on-exec when SCM_RIGHTS descriptors are received.
+
+The supported private subset is explicit; it does not infer undocumented Apple
+behavior. No Apple binary inspection, restricted implementation source,
+third-party implementation copying or new dependency was used.

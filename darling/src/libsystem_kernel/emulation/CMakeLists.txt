@@ -132,6 +132,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/helper/misc/nofile_limit.c
 	src/xnu_syscall/bsd/helper/misc/ownership.c
 	src/xnu_syscall/bsd/helper/misc/file_metadata.c
+	src/xnu_syscall/bsd/helper/misc/readonly_descriptor.c
 	src/xnu_syscall/bsd/helper/misc/posix_ipc_name.c
 	src/xnu_syscall/bsd/helper/misc/host_platform.c
 	src/xnu_syscall/bsd/helper/misc/platform_identity.c
@@ -489,6 +490,10 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_HOST_SYSTEM_PROCESSOR STREQ
 		COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/metadata-mutations/run-host.py"
 			--server "${CMAKE_SOURCE_DIR}/src/external/darlingserver" --cc "${HOST_CC}")
 	set_tests_properties(xnu_metadata_mutations PROPERTIES TIMEOUT 60 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+	add_test(NAME xnu_readonly_descriptor_adapter
+		COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/readonly-descriptor/run-host.sh"
+			"${CMAKE_SOURCE_DIR}/src/external/darlingserver" "${HOST_CC}")
+	set_tests_properties(xnu_readonly_descriptor_adapter PROPERTIES TIMEOUT 60 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 else()
 	message(STATUS "xnu_vchroot_object_metadata not registered: its host fixture requires Linux x86_64")
 	message(STATUS "xnu_vchroot_ancestor_resolution not registered: its host fixture requires Linux x86_64")
@@ -496,6 +501,7 @@ else()
 	message(STATUS "xnu_getattrlist_basic_metadata not registered: its host fixture requires Linux x86_64")
 	message(STATUS "xnu_shared_path_operations not registered: its host fixture requires Linux x86_64")
 	message(STATUS "xnu_metadata_mutations not registered: its host fixture requires Linux x86_64")
+	message(STATUS "xnu_readonly_descriptor_adapter not registered: its host fixture requires Linux x86_64")
 endif()
 
 # Compile the actual syscall adapters with a generated matching RPC interface

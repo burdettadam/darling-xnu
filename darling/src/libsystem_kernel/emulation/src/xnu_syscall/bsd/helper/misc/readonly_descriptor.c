@@ -1,0 +1,274 @@
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
+
+#include <darling/emulation/common/base.h>
+#include <darling/emulation/conversion/duct_errno.h>
+#include <darling/emulation/conversion/fcntl/fcntl.h>
+#include <darling/emulation/conversion/fcntl/open.h>
+#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darlingserver/rpc.h>
+
+extern void* memcpy(void* destination, const void* source, size_t count);
+
+/* The native primitives here must never call public descriptor wrappers:
+ * those wrappers may eventually route through this adapter themselves. */
+static long native_fcntl(int fd, int command, int value)
+{
+#ifdef __NR_fcntl64
+	return LINUX_SYSCALL(__NR_fcntl64, fd, command, value);
+#else
+	return LINUX_SYSCALL(__NR_fcntl, fd, command, value);
+#endif
+}
+
+static void native_close(int fd)
+{
+	/* Never retry close: a returned error does not retain the descriptor slot. */
+	LINUX_SYSCALL(__NR_close, fd);
+}
+
+static int empty_operand(const struct darling_readonly_operand* operand)
+{
+	if (!operand)
+		return -LINUX_EFAULT;
+	return operand->fd == -1 ? 0 : -LINUX_EINVAL;
+}
+
+static int managed_operand(const struct darling_readonly_operand* operand)
+{
+	if (!operand)
+		return -LINUX_EFAULT;
+	if (operand->fd < 0)
+		return -LINUX_EBADF;
+	if (operand->route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE)
+		return -LINUX_EOPNOTSUPP;
+	return operand->route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED ? 0 : -LINUX_EBADMSG;
+}
+
+static int valid_metadata(const struct darling_readonly_metadata* metadata)
+{
+	return metadata->kind == DSERVER_READONLY_FILESYSTEM_KIND_REGULAR &&
+		(metadata->mode & ~UINT32_C(07777)) == 0;
+}
+
+int darling_readonly_probe(void)
+{
+	uint32_t version = 0, capacity = 0, limit = 0, capabilities = 0;
+	int result = dserver_rpc_readonly_filesystem_status(&version, &capacity,
+		&limit, &capabilities);
+	if (result < 0)
+		return result;
+	if (result != 0)
+		return -LINUX_EBADMSG;
+	/* Negotiate with the already-known status RPC before any appended call.
+	 * Do not cache admission or reinterpret an old server's missing features. */
+	if (version != DSERVER_READONLY_FILESYSTEM_PROTOCOL_VERSION ||
+		capacity != DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY ||
+		limit != DSERVER_READONLY_FILESYSTEM_READ_LIMIT ||
+		(capabilities & DSERVER_READONLY_FILESYSTEM_CAPABILITIES) !=
+			DSERVER_READONLY_FILESYSTEM_CAPABILITIES)
+		return -LINUX_EOPNOTSUPP;
+	return 0;
+}
+
+void darling_readonly_release(struct darling_readonly_operand* operand)
+{
+	if (!operand)
+		return;
+	int fd = operand->fd;
+	operand->fd = -1;
+	operand->route = UINT32_MAX;
+	if (fd >= 0)
+		native_close(fd);
+}
+
+int darling_readonly_acquire(int fd, struct darling_readonly_operand* operand)
+{
+	int result = empty_operand(operand);
+	if (result < 0)
+		return result;
+	/* Capture before status/classification; another thread can close and reuse
+	 * the caller's number during either RPC. F_DUPFD_CLOEXEC closes the exec
+	 * window that a separate F_SETFD after duplication would leave. */
+	long retained = native_fcntl(fd, LINUX_F_DUPFD_CLOEXEC, 0);
+	if (retained < 0)
+		return (int)retained;
+	uint32_t route = UINT32_MAX;
+	result = darling_readonly_probe();
+	if (result == 0)
+		result = dserver_rpc_readonly_filesystem_classify((int)retained, &route);
+	if (result == 0 && route != DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE &&
+		route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
+		result = -LINUX_EBADMSG;
+	if (result != 0) {
+		native_close((int)retained);
+		return result < 0 ? result : -LINUX_EBADMSG;
+	}
+	operand->fd = (int)retained;
+	operand->route = route;
+	return 0;
+}
+
+int darling_readonly_open_absolute(const char* path, size_t length,
+	struct darling_readonly_operand* operand, struct darling_readonly_metadata* metadata)
+{
+	int result = empty_operand(operand);
+	if (result < 0)
+		return result;
+	if (!path || !metadata)
+		return -LINUX_EFAULT;
+	if (length == 0)
+		return -LINUX_EINVAL;
+	if (length >= DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY)
+		return -LINUX_ENAMETOOLONG;
+	if (path[0] != '/')
+		return -LINUX_EINVAL;
+	for (size_t index = 0; index < length; ++index)
+		if (path[index] == '\0')
+			return -LINUX_EINVAL;
+	result = darling_readonly_probe();
+	if (result < 0)
+		return result;
+	struct darling_readonly_metadata recorded = {0};
+	int writer = -1;
+	result = dserver_rpc_readonly_filesystem_open((uint32_t)length,
+		(const uint8_t*)path, &writer, &recorded.kind, &recorded.uid, &recorded.gid,
+		&recorded.mode, &recorded.size, &recorded.links, &recorded.content_revision);
+	if (result != 0)
+		return result < 0 ? result : -LINUX_EBADMSG;
+	if (writer < 0)
+		return -LINUX_EBADMSG;
+	/* The generated open requires an atomic CLOEXEC receive provider. Check
+	 * that contract before adopting its newly owned descriptor; do not repair
+	 * a flagless reply after a concurrent exec could already have inherited it. */
+	long flags = native_fcntl(writer, LINUX_F_GETFD, 0);
+	if (flags < 0)
+		result = (int)flags;
+	else if (!(flags & FD_CLOEXEC) || !valid_metadata(&recorded))
+		result = -LINUX_EBADMSG;
+	uint32_t route = UINT32_MAX;
+	if (result == 0)
+		result = dserver_rpc_readonly_filesystem_classify(writer, &route);
+	if (result == 0 && route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
+		result = -LINUX_EBADMSG;
+	if (result != 0) {
+		native_close(writer);
+		return result < 0 ? result : -LINUX_EBADMSG;
+	}
+	*metadata = recorded;
+	operand->fd = writer;
+	operand->route = route;
+	return 0;
+}
+
+static long read_bounded(const struct darling_readonly_operand* operand,
+	void* destination, size_t count, int positional, int64_t offset)
+{
+	int result = managed_operand(operand);
+	if (result < 0)
+		return result;
+	if (count > DSERVER_READONLY_FILESYSTEM_READ_LIMIT || (positional && offset < 0))
+		return -LINUX_EINVAL;
+	if (count != 0 && !destination)
+		return -LINUX_EFAULT;
+	uint8_t data[DSERVER_READONLY_FILESYSTEM_READ_LIMIT];
+	uint32_t actual = 0;
+	if (positional)
+		result = dserver_rpc_readonly_filesystem_read_at(operand->fd, (uint64_t)offset,
+			(uint32_t)count, &actual, data);
+	else
+		result = dserver_rpc_readonly_filesystem_read(operand->fd, (uint32_t)count,
+			&actual, data);
+	if (result < 0)
+		return result;
+	if (result != 0 || actual > count)
+		return -LINUX_EBADMSG;
+	if (actual != 0)
+		memcpy(destination, data, actual);
+	return actual;
+}
+
+long darling_readonly_read(const struct darling_readonly_operand* operand,
+	void* destination, size_t count)
+{
+	return read_bounded(operand, destination, count, 0, 0);
+}
+
+long darling_readonly_read_at(const struct darling_readonly_operand* operand,
+	void* destination, size_t count, int64_t offset)
+{
+	return read_bounded(operand, destination, count, 1, offset);
+}
+
+int darling_readonly_seek(const struct darling_readonly_operand* operand,
+	int64_t displacement, int origin, uint64_t* offset)
+{
+	int result = managed_operand(operand);
+	if (result < 0)
+		return result;
+	if (!offset)
+		return -LINUX_EFAULT;
+	if (origin != DSERVER_READONLY_FILESYSTEM_SEEK_BEGIN &&
+		origin != DSERVER_READONLY_FILESYSTEM_SEEK_CURRENT &&
+		origin != DSERVER_READONLY_FILESYSTEM_SEEK_END)
+		return -LINUX_EINVAL;
+	uint64_t changed = 0;
+	result = dserver_rpc_readonly_filesystem_seek(operand->fd, displacement,
+		(uint32_t)origin, &changed);
+	if (result < 0)
+		return result;
+	if (result != 0 || changed > INT64_MAX)
+		return -LINUX_EBADMSG;
+	*offset = changed;
+	return 0;
+}
+
+int darling_readonly_describe(const struct darling_readonly_operand* operand,
+	struct darling_readonly_description* description)
+{
+	int result = managed_operand(operand);
+	if (result < 0)
+		return result;
+	if (!description)
+		return -LINUX_EFAULT;
+	struct darling_readonly_description recorded = {0};
+	struct darling_readonly_metadata* metadata = &recorded.metadata;
+	result = dserver_rpc_readonly_filesystem_describe(operand->fd,
+		&metadata->kind, &metadata->uid, &metadata->gid, &metadata->mode,
+		&metadata->size, &metadata->links, &metadata->content_revision,
+		&recorded.offset, &recorded.access, &recorded.flags);
+	if (result < 0)
+		return result;
+	if (result != 0 || !valid_metadata(metadata) || recorded.offset > INT64_MAX ||
+		recorded.access != DSERVER_READONLY_FILESYSTEM_ACCESS_READ ||
+		(recorded.flags & ~DSERVER_READONLY_FILESYSTEM_FLAG_APPEND))
+		return -LINUX_EBADMSG;
+	*description = recorded;
+	return 0;
+}
+
+int darling_readonly_get_status_flags(const struct darling_readonly_operand* operand,
+	int* flags)
+{
+	if (!flags)
+		return -LINUX_EFAULT;
+	struct darling_readonly_description description;
+	int result = darling_readonly_describe(operand, &description);
+	if (result < 0)
+		return result;
+	*flags = BSD_O_RDONLY | ((description.flags & DSERVER_READONLY_FILESYSTEM_FLAG_APPEND) ?
+		BSD_O_APPEND : 0);
+	return 0;
+}
+
+int darling_readonly_set_status_flags(const struct darling_readonly_operand* operand,
+	int flags)
+{
+	int result = managed_operand(operand);
+	if (result < 0)
+		return result;
+	if (flags & ~BSD_O_APPEND)
+		return -LINUX_EOPNOTSUPP;
+	uint32_t recorded = (flags & BSD_O_APPEND) ? DSERVER_READONLY_FILESYSTEM_FLAG_APPEND : 0;
+	result = dserver_rpc_readonly_filesystem_set_flags(operand->fd, recorded);
+	return result <= 0 ? result : -LINUX_EBADMSG;
+}

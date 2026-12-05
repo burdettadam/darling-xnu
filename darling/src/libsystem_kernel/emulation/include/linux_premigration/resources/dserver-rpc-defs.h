@@ -86,7 +86,7 @@ static long int dserver_rpc_hooks_send_message(int socket, const dserver_rpc_hoo
 #endif
 };
 
-static long int dserver_rpc_hooks_receive_message(int socket, dserver_rpc_hooks_msghdr_t* out_message) {
+static long int dserver_rpc_receive_message_with_flags(int socket, dserver_rpc_hooks_msghdr_t* out_message, int flags) {
 	long int ret = 0;
 	// recvmsg() shrinks msg_controllen to the size of the control data it received. after an S2C call, restore it
 	// for the next message, or a descriptor that comes with it (an S2C mmap after an S2C munmap) would be dropped.
@@ -95,9 +95,9 @@ static long int dserver_rpc_hooks_receive_message(int socket, dserver_rpc_hooks_
 retry:
 	out_message->msg_controllen = controllen;
 #ifdef __NR_socketcall
-	ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_RECVMSG, ((long[6]) { socket, out_message, 0 }));
+	ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_RECVMSG, ((long[6]) { socket, out_message, flags }));
 #else
-	ret = LINUX_SYSCALL(__NR_recvmsg, socket, out_message, 0);
+	ret = LINUX_SYSCALL(__NR_recvmsg, socket, out_message, flags);
 #endif
 	if (ret < 0) {
 		return ret;
@@ -272,6 +272,20 @@ retry:
 
 	return ret;
 };
+
+static long int dserver_rpc_hooks_receive_message(int socket, dserver_rpc_hooks_msghdr_t* out_message) {
+	return dserver_rpc_receive_message_with_flags(socket, out_message, 0);
+};
+
+/* Only the bounded descriptor-returning transport selects this hook. Keep
+ * ordinary RPC receives and internal S2C/push acknowledgment routing native.
+ * Received rights must already be close-on-exec when they enter the table;
+ * setting F_SETFD after receipt would leave a concurrent exec leak window. */
+static long int dserver_rpc_receive_message_cloexec(int socket, dserver_rpc_hooks_msghdr_t* out_message) {
+	return dserver_rpc_receive_message_with_flags(socket, out_message, LINUX_MSG_CMSG_CLOEXEC);
+};
+#define dserver_rpc_hooks_receive_message_cloexec dserver_rpc_receive_message_cloexec
+#define dserver_rpc_hooks_get_unsupported_status() (-LINUX_EOPNOTSUPP)
 
 #define dserver_rpc_hooks_get_bad_message_status() (-LINUX_EBADMSG)
 
