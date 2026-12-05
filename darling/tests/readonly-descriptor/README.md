@@ -93,6 +93,28 @@ wrappers and the paused acknowledgment path remain unchanged. The
 [common memory contract](../user-memory/README.md) records these boundaries and
 the native copy controls.
 
+## Dormant guest pathname acquisition
+
+`darling_readonly_open_absolute_policy_guest` accepts a guest string pointer,
+the trusted caller's actual native page size and the existing explicit final
+symlink policy. Operand and metadata storage remain trusted internal memory.
+The entry validates its internal arguments, then uses the common
+`darling_copyinstr` helper to acquire a bounded NUL-terminated string before any
+RPC. The existing 4096-byte private capacity includes NUL; it does not declare a
+new public Darwin `PATH_MAX`.
+
+Empty guest strings return negative Linux `ENOENT`. Inaccessible or incomplete
+strings return `EFAULT`, and a missing terminator within capacity returns
+`ENAMETOOLONG`. Relative names retain this private adapter's `EINVAL` refusal.
+Native errors are terminal without retry or native-open fallback. After capture,
+the existing policy negotiation, absolute open and close-on-exec descriptor
+adoption handle the same trusted byte sequence. Failed acquisition performs no
+RPC or descriptor adoption and leaves operand/metadata outputs unchanged.
+
+This entry adds no public open flags, relative directory anchors, descriptor
+limits, exports or public wrapper activation. The existing trusted-path entry
+points, including their private empty-input error, remain unchanged.
+
 ## Focused controls
 
 ```sh
@@ -109,7 +131,7 @@ unchanged caller outputs, bounded requests, no retry on interruption, and
 file-status conversion distinct from native pipe flags. This is adapter evidence,
 not execution of a Darwin syscall or of the actual Server.
 
-The expanded fixture expects **114 checks, zero failures**. Open-policy controls
+The expanded fixture expects **131 checks, zero failures**. Open-policy controls
 cover legacy capability compatibility, negotiation before the appended call,
 both explicit values, early invalid-policy refusal, terminal `ELOOP` and owned
 reply cleanup with unchanged outputs. Guest delivery
@@ -121,6 +143,14 @@ ordering, mapping changes during the source operation, source and delivery
 refusals, malformed reply counts, zero-byte admission, EOF, bounds, unchanged
 shared state, and no native read fallback or retry. A local host policy that
 denies the native memory syscall leaves those real transfer checks failed.
+
+Guest pathname controls exercise real copies from a readable page ending next
+to a protected page, pathname mutation during capability negotiation, empty and
+relative inputs, inaccessible and unterminated strings, exact capacity, and
+terminal copy/refusal outcomes. The existing RPC peer verifies the captured
+bytes and shared descriptor adoption. Failed copies leave its in-peer assertions
+unreached, so a locally blocked run has fewer executed checks than a complete
+native pass; those failures are retained rather than skipped.
 
 The same production module can be linked into the native Server fixture using
 its real generated RPC provider. It needs the normal emulation include mapping,
@@ -171,6 +201,10 @@ matching internally documented server protocol and these public contracts:
 - [Apple open documentation](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/open.2.html):
   final-symlink refusal with `O_NOFOLLOW` reports `ELOOP`. The private policy is
   preparatory; it does not accept or activate public open flags.
+- [Apple syscall error documentation](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/intro.2.html):
+  an empty pathname reports `ENOENT`; the open documentation also identifies
+  invalid pathname addresses and excessive pathname lengths. The guest helper
+  uses these error meanings while retaining its narrower private routing limit.
 - [Apple dup documentation](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/dup.2.html):
   aliases share file offset and file-status state while descriptor close-on-exec
   is separate. The new private retained alias does not implement public dup.

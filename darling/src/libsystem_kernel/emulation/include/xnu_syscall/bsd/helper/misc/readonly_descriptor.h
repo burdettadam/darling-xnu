@@ -36,8 +36,8 @@ struct darling_readonly_description {
 /* All errors are negative Linux errno, for conversion by a later public
  * wrapper. Errors are terminal: in particular ENXIO/EBADF/unsupported/transport
  * failure never permits native fallback. Except for the explicitly named
- * read_at_guest destination below, caller storage is trusted, valid internal
- * memory; the existing entry points are not guest copyin/copyout boundaries.
+ * *_guest path or destination below, caller storage is trusted, valid internal
+ * memory; other entry points are not guest copyin/copyout boundaries.
  * Successful calls alone publish outputs. Acquire/open require an empty
  * operand. A returned operand always owns a close-on-exec native descriptor.
  */
@@ -51,6 +51,14 @@ int darling_readonly_open_absolute(const char* path, size_t length,
  * prevent prefix-symlink traversal. No public open flags are accepted here. */
 int darling_readonly_open_absolute_policy(const char* path, size_t length, uint32_t final_symlink,
 	struct darling_readonly_operand* operand, struct darling_readonly_metadata* metadata);
+/* Acquire a NUL-terminated guest pathname before any RPC, using the caller's
+ * actual native page size. Only path is untrusted; operand/metadata remain
+ * trusted internal storage. Empty paths return -ENOENT. The existing private
+ * absolute-path, final-symlink and PATH_CAPACITY limits otherwise apply. No
+ * public open flags, relative routing or syscall entry point are activated. */
+int darling_readonly_open_absolute_policy_guest(const char* path, size_t native_page_size,
+	uint32_t final_symlink, struct darling_readonly_operand* operand,
+	struct darling_readonly_metadata* metadata);
 void darling_readonly_release(struct darling_readonly_operand* operand);
 
 /* Each read is one bounded server operation, at most READ_LIMIT bytes. There

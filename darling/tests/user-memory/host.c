@@ -9,6 +9,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -16,6 +17,7 @@
 
 static unsigned checks, failures, read_calls, write_calls, pid_calls;
 static int forced_error;
+static size_t string_page, short_read;
 
 static void check(int condition, const char* label)
 {
@@ -37,6 +39,17 @@ long linux_syscall(long a1, long a2, long a3, long a4, long a5, long a6, int num
             ++write_calls;
         if (forced_error)
             return -forced_error;
+    }
+    if (number == SYS_process_vm_readv && string_page) {
+        struct iovec local = *(struct iovec*)a2, remote = *(struct iovec*)a4;
+        /* Model a kernel that refuses the whole cross-page iovec. Accepted
+         * requests still use the real native copy; no successful copy is faked. */
+        if (remote.iov_len > string_page - (uintptr_t)remote.iov_base % string_page)
+            return -EFAULT;
+        if (short_read && remote.iov_len > short_read)
+            local.iov_len = remote.iov_len = short_read;
+        long result = syscall(number, a1, &local, a3, &remote, a5, a6);
+        return result < 0 ? -errno : result;
     }
     long result = syscall(number, a1, a2, a3, a4, a5, a6);
     return result < 0 ? -errno : result;
@@ -65,12 +78,75 @@ static int filled(const unsigned char* bytes, size_t count, unsigned char value)
     return 1;
 }
 
+static void string_controls(size_t page)
+{
+    char* source = (char*)mapping(2 * page);
+    char output[64];
+    unsigned before = read_calls;
+    check(darling_copyinstr(output, source, sizeof(output), 0) == -EINVAL &&
+        darling_copyinstr(output, source, sizeof(output), 3) == -EINVAL &&
+        darling_copyinstr(output, source, sizeof(output), SIZE_MAX) == -EINVAL &&
+        darling_copyinstr(NULL, NULL, 0, page) == -ENAMETOOLONG &&
+        darling_copyinstr(output, source, (size_t)LONG_MAX + 1, page) == -EINVAL &&
+        darling_copyinstr(output, (char*)(UINTPTR_MAX - 7), 16, page) == -EFAULT &&
+        darling_copyinstr((char*)(UINTPTR_MAX - 7), source, 16, page) == -EFAULT &&
+        read_calls == before, "string page, capacity and range bounds refuse before native reads");
+
+    string_page = page;
+    memcpy(source + page - 8, "/object", 8);
+    protection(source + page, page, PROT_NONE);
+    memset(output, 0x6d, sizeof(output));
+    before = read_calls;
+    check(darling_copyinstr(output, source + page - 8, sizeof(output), page) == 7 &&
+        memcmp(output, "/object", 8) == 0 && output[8] == 0x6d && read_calls == before + 1,
+        "string ending at a guard boundary succeeds without a cross-page request");
+    source[page - 1] = 'x';
+    memset(output, 0x6d, sizeof(output));
+    before = read_calls;
+    check(darling_copyinstr(output, source + page - 8, sizeof(output), page) == -EFAULT &&
+        memcmp(output, "/objectx", 8) == 0 && output[8] == 0x6d && read_calls == before + 2,
+        "unterminated readable prefix faults on its next page without retry or rollback");
+    source[page - 1] = '\0';
+    before = read_calls;
+    check(darling_copyinstr(output, source + page - 1, sizeof(output), page) == 0 &&
+        output[0] == '\0' && read_calls == before + 1,
+        "empty string at the final readable byte does not require the following page");
+
+    protection(source + page, page, PROT_READ | PROT_WRITE);
+    const char across[] = "across-page-value";
+    memcpy(source + page - 4, across, sizeof(across));
+    before = read_calls;
+    check(darling_copyinstr(output, source + page - 4, sizeof(across), page) == (long)sizeof(across) - 1 &&
+        memcmp(output, across, sizeof(across)) == 0 && read_calls == before + 2,
+        "a string spanning accessible pages uses separate bounded reads");
+    memset(source, 'x', 16); source[16] = '\0';
+    check(darling_copyinstr(output, source, 16, page) == -ENAMETOOLONG &&
+        darling_copyinstr(output, source, 17, page) == 16 && output[16] == '\0',
+        "capacity includes the required terminator and accepts it at the exact limit");
+
+    short_read = 3;
+    memcpy(source, "ab\0suffix", 10);
+    before = read_calls;
+    long terminated = darling_copyinstr(output, source, 16, page);
+    source[2] = 'c';
+    long incomplete = darling_copyinstr(output, source, 16, page);
+    check(terminated == 2 && incomplete == -EFAULT && read_calls == before + 2,
+        "a real short copy succeeds only with a terminator and never retries the missing suffix");
+    short_read = 0; forced_error = EINTR;
+    before = read_calls;
+    check(darling_copyinstr(output, source, sizeof(output), page) == -EINTR &&
+        read_calls == before + 1, "interrupted string acquisition remains terminal");
+    forced_error = 0; string_page = 0;
+    check(munmap(source, 2 * page) == 0, "string controls release their native mapping");
+}
+
 int main(void)
 {
     long native_page = sysconf(_SC_PAGESIZE);
     if (native_page <= 0)
         abort();
     size_t page = (size_t)native_page;
+    string_controls(page);
     unsigned char* source = mapping(3 * page);
     unsigned char* destination = mapping(3 * page);
     unsigned char* hole = mapping(3 * page);

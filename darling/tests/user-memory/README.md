@@ -30,12 +30,36 @@ does not undo a prefix that was already copied.
 - Native errors are terminal and remain negative Linux errno. These helpers
   define neither Darwin errno conversion nor public cancellation/restart rules.
 
-The dormant descriptor adapter uses this primitive only in its explicitly named
-`darling_readonly_read_at_guest` operation. It first completes one admitted,
-bounded positional source read, then copies the validated reply's actual bytes.
-Its trusted-memory read operations retain their previous interface. See the
-[adapter contract](../readonly-descriptor/README.md) for source ordering and
+The dormant descriptor adapter uses these primitives in explicitly named guest
+pathname acquisition and positional delivery operations. Positional delivery
+first completes one admitted, bounded source read, then copies the validated
+reply's actual bytes. Trusted-memory operations retain their previous interface.
+See the [adapter contract](../readonly-descriptor/README.md) for ordering and
 the remaining public boundary.
+
+## Bounded guest strings
+
+`darling_copyinstr` acquires a NUL-terminated string through the existing counted
+copyin primitive. Its trusted caller supplies capacity including NUL and the
+actual native page size. A future public wrapper must obtain that size from its
+established native runtime; an arbitrary guest value or unverified Darwin page
+size does not satisfy the contract. This lower layer adds no runtime lookup or
+initialization dependency.
+
+Each request ends at the current native page boundary or the remaining capacity.
+Only bytes returned by that copy are searched. The first copied NUL completes
+acquisition, including when it appears in a positive short prefix. A short
+prefix without NUL returns negative `EFAULT` and is not retried. A completely
+copied capacity without NUL returns negative `ENAMETOOLONG`; zero capacity has
+the same result without accessing memory. Invalid page size or a capacity above
+native `LONG_MAX` returns negative `EINVAL`, and wrapping declared ranges return
+negative `EFAULT` before any copy. Other native errors remain unchanged.
+
+Success returns the string length excluding NUL. The trusted buffer may contain
+a copied prefix on failure; it is not a published caller output. Multiple page
+copies do not establish an atomic snapshot while another thread mutates the
+source. Once acquired, higher layers use the captured bytes rather than reading
+the original guest pathname during an RPC.
 
 ## Focused native controls
 
@@ -43,7 +67,7 @@ the remaining public boundary.
 sh darling/tests/user-memory/run-host.sh cc
 ```
 
-The expected complete result is **30 checks, zero failures**. The test compiles
+The expected complete result is **39 checks, zero failures**. The test compiles
 the actual production common module and uses real Linux mappings, protections,
 unmapped pages and guarded page boundaries. It checks both complete and counted
 entry points, positive short copies, unchanged tails, read-only mappings,
@@ -51,6 +75,14 @@ non-dumpable self-copy, zero bytes, signed-count and address-range bounds, and
 PID freshness after a native fork. The fork case does not qualify guest
 descriptor inheritance. Deliberately injected native errors additionally check
 that refusal never causes a retry or unsafe fallback.
+
+String controls cover page boundaries, a terminator next to a protected page,
+empty strings, exact capacity, missing terminators, short-copy prefixes,
+interruption and integer bounds. A deterministic syscall observer refuses any
+cross-page string iovec in its entirety, so success cannot depend on Linux
+returning a partial prefix for that request. Accepted requests still perform
+real native transfers. The short-copy control limits an actual native request;
+it does not synthesize transferred data or replace failed real-copy cases.
 
 Optional sanitizer controls use the same test:
 
@@ -95,7 +127,8 @@ into a common lower layer and preserves its complete-transfer callers. New
 counted semantics and native test cases follow the public
 [Linux process_vm documentation](https://man7.org/linux/man-pages/man2/process_vm_readv.2.html):
 transfers return their actual count, can stop with a positive prefix at an
-inaccessible page, and are not atomic. The
+inaccessible page, and are not atomic. Its guidance for unknown-length strings
+also informs the separate page-bounded acquisition requests. The
 [Apple read/pread contract](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/read.2.html)
 informs the remaining public audit, including positional offset preservation;
 this private operation does not infer additional Darwin partial-fault behavior.

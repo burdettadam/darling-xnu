@@ -21,6 +21,10 @@ static uint32_t observed_policy = UINT32_MAX;
 static unsigned read_calls, seek_calls, describe_calls, set_flags_calls, close_calls;
 static unsigned memory_calls, native_read_calls;
 static int memory_error;
+static unsigned input_memory_calls;
+static int input_memory_error;
+static const char* expected_path = "/object";
+static char* guest_path_to_mutate;
 static void (*read_reply_hook)(void);
 static int status_error, classify_error, operation_error, open_error;
 static int malformed_route, malformed_metadata, malformed_count, malformed_offset;
@@ -58,6 +62,11 @@ long linux_syscall(long a1, long a2, long a3, long a4, long a5, long a6, int num
         if (memory_error)
             return -memory_error;
     }
+    if (number == SYS_process_vm_readv) {
+        ++input_memory_calls;
+        if (input_memory_error)
+            return -input_memory_error;
+    }
     long result = syscall(number, a1, a2, a3, a4, a5, a6);
     return result < 0 ? -errno : result;
 }
@@ -77,6 +86,10 @@ int dserver_rpc_readonly_filesystem_status(uint32_t* version, uint32_t* capacity
     uint32_t* limit, uint32_t* features)
 {
     ++status_calls;
+    if (guest_path_to_mutate) {
+        guest_path_to_mutate[0] = '!';
+        guest_path_to_mutate = NULL;
+    }
     if (replace_fd >= 0) {
         check(dup2(replacement_fd, replace_fd) == replace_fd,
             "fixture replaces original number while adapter holds the captured object");
@@ -122,7 +135,8 @@ static int open_reply(uint32_t length, const uint8_t* path,
     int* writer, uint32_t* kind, uint32_t* uid, uint32_t* gid, uint32_t* mode,
     uint64_t* size, uint64_t* links, uint64_t* revision)
 {
-    check(length == 7 && memcmp(path, "/object", 7) == 0, "adapter sends exact bounded absolute path");
+    check(length == strlen(expected_path) && memcmp(path, expected_path, length) == 0,
+        "adapter sends exact bounded absolute path");
     if (open_error)
         return open_error;
     int ends[2];
@@ -406,6 +420,85 @@ static void open_controls(void)
     malformed_metadata = 0;
 }
 
+static void guest_path_controls(void)
+{
+    long native_page = sysconf(_SC_PAGESIZE);
+    if (native_page <= 0) abort();
+    size_t page = (size_t)native_page, capacity = DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY;
+    size_t allocation = 3 * page + capacity;
+    char* pages = mmap(NULL, allocation, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (pages == MAP_FAILED || mprotect(pages + page, page, PROT_NONE)) abort();
+    char* boundary = pages + page - 8;
+    char* maximum = pages + 2 * page;
+    memcpy(boundary, "/object", 8);
+    memset(maximum, 'x', capacity);
+    struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+    struct darling_readonly_metadata metadata_value, unchanged;
+    memset(&unchanged, 0x6d, sizeof(unchanged));
+    metadata_value = unchanged;
+    unsigned before = status_calls, before_input = input_memory_calls;
+    check(darling_readonly_open_absolute_policy_guest(NULL, page, UINT32_MAX,
+        &operand, &metadata_value) == -EINVAL &&
+        darling_readonly_open_absolute_policy_guest(boundary, 0, 0, &operand, &metadata_value) == -EINVAL &&
+        darling_readonly_open_absolute_policy_guest(boundary, page, 0, &operand, NULL) == -EFAULT &&
+        status_calls == before && input_memory_calls == before_input && operand.fd == -1 &&
+        memcmp(&metadata_value, &unchanged, sizeof(unchanged)) == 0,
+        "guest open validates trusted policy, page-size and output arguments before copy or RPC");
+
+    guest_path_to_mutate = boundary;
+    before = open_policy_calls;
+    check(darling_readonly_open_absolute_policy_guest(boundary, page,
+        DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW, &operand, &metadata_value) == 0 &&
+        boundary[0] == '!' && observed_policy == DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW &&
+        open_policy_calls == before + 1 && operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED &&
+        metadata_value.uid == 701 && (fcntl(operand.fd, F_GETFD) & FD_CLOEXEC),
+        "guest open snapshots a guard-boundary path before RPC mutation and shares CLOEXEC adoption");
+    guest_path_to_mutate = NULL;
+    darling_readonly_release(&operand);
+    boundary[0] = '/'; boundary[7] = 'x';
+    const struct { const char* path; int error; } refused[] = {
+        {NULL, EFAULT}, {pages + page, EFAULT}, {boundary, EFAULT},
+        {"", ENOENT}, {"relative", EINVAL}, {maximum, ENAMETOOLONG},
+    };
+    for (unsigned index = 0; index < sizeof(refused) / sizeof(refused[0]); ++index) {
+        metadata_value = unchanged;
+        before = status_calls;
+        unsigned before_open = open_policy_calls, before_classify = classify_calls;
+        check(darling_readonly_open_absolute_policy_guest(refused[index].path, page,
+            DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT, &operand, &metadata_value) == -refused[index].error &&
+            status_calls == before && open_policy_calls == before_open && classify_calls == before_classify &&
+            operand.fd == -1 && operand.route == UINT32_MAX &&
+            memcmp(&metadata_value, &unchanged, sizeof(unchanged)) == 0,
+            "faulted, incomplete, empty, relative or over-capacity guest paths refuse before any RPC or adoption");
+    }
+
+    maximum[0] = '/'; maximum[capacity - 1] = '\0';
+    expected_path = maximum;
+    check(darling_readonly_open_absolute_policy_guest(maximum, page,
+        DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT, &operand, &metadata_value) == 0 &&
+        observed_policy == DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT && operand.fd >= 0,
+        "guest path terminator at the private capacity boundary is admitted intact");
+    expected_path = "/object";
+    darling_readonly_release(&operand);
+
+    metadata_value = unchanged; open_error = -ELOOP;
+    before = classify_calls;
+    check(darling_readonly_open_absolute_policy_guest("/object", page,
+        DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT, &operand, &metadata_value) == -ELOOP &&
+        classify_calls == before && operand.fd == -1 &&
+        memcmp(&metadata_value, &unchanged, sizeof(unchanged)) == 0,
+        "guest path final-symlink refusal preserves outputs without adoption");
+    open_error = 0; input_memory_error = EINTR;
+    before = status_calls; before_input = input_memory_calls;
+    check(darling_readonly_open_absolute_policy_guest("/object", page,
+        DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT, &operand, &metadata_value) == -EINTR &&
+        input_memory_calls == before_input + 1 && status_calls == before && operand.fd == -1 &&
+        memcmp(&metadata_value, &unchanged, sizeof(unchanged)) == 0,
+        "interrupted guest pathname acquisition is terminal before RPC or output publication");
+    input_memory_error = 0;
+    check(munmap(pages, allocation) == 0, "guest path controls release their native mapping");
+}
+
 static void operation_controls(void)
 {
     struct darling_readonly_operand first = DARLING_READONLY_OPERAND_INITIALIZER;
@@ -664,6 +757,7 @@ int main(void)
     open_controls();
     operation_controls();
     guest_delivery_controls();
+    guest_path_controls();
     for (unsigned index = 0; index < lease_count; ++index)
         close(leases[index].reader);
     printf("dormant readonly adapter: %u checks, %u failures\n", checks, failures);

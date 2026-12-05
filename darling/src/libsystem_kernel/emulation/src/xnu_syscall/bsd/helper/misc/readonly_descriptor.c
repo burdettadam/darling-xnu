@@ -124,7 +124,7 @@ int darling_readonly_acquire(int fd, struct darling_readonly_operand* operand)
 	return 0;
 }
 
-static int open_absolute(const char* path, size_t length, uint32_t final_symlink, int policy_rpc,
+static int open_arguments(uint32_t final_symlink,
 	struct darling_readonly_operand* operand, struct darling_readonly_metadata* metadata)
 {
 	if (final_symlink != DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW &&
@@ -133,7 +133,16 @@ static int open_absolute(const char* path, size_t length, uint32_t final_symlink
 	int result = empty_operand(operand);
 	if (result < 0)
 		return result;
-	if (!path || !metadata)
+	return metadata ? 0 : -LINUX_EFAULT;
+}
+
+static int open_absolute(const char* path, size_t length, uint32_t final_symlink, int policy_rpc,
+	struct darling_readonly_operand* operand, struct darling_readonly_metadata* metadata)
+{
+	int result = open_arguments(final_symlink, operand, metadata);
+	if (result < 0)
+		return result;
+	if (!path)
 		return -LINUX_EFAULT;
 	if (length == 0)
 		return -LINUX_EINVAL;
@@ -195,6 +204,22 @@ int darling_readonly_open_absolute_policy(const char* path, size_t length, uint3
 	struct darling_readonly_operand* operand, struct darling_readonly_metadata* metadata)
 {
 	return open_absolute(path, length, final_symlink, 1, operand, metadata);
+}
+
+int darling_readonly_open_absolute_policy_guest(const char* path, size_t native_page_size,
+	uint32_t final_symlink, struct darling_readonly_operand* operand,
+	struct darling_readonly_metadata* metadata)
+{
+	int result = open_arguments(final_symlink, operand, metadata);
+	if (result < 0)
+		return result;
+	char captured[DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY];
+	long length = darling_copyinstr(captured, path, sizeof(captured), native_page_size);
+	if (length < 0)
+		return (int)length;
+	if (length == 0)
+		return -LINUX_ENOENT;
+	return open_absolute(captured, (size_t)length, final_symlink, 1, operand, metadata);
 }
 
 static long read_bounded(const struct darling_readonly_operand* operand,
