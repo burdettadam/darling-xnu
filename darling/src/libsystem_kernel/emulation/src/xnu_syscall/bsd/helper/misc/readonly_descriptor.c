@@ -1,4 +1,5 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
+#include <sys/uio.h>
 
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/common/user_memory.h>
@@ -222,18 +223,24 @@ int darling_readonly_open_absolute_policy_guest(const char* path, size_t native_
 	return open_absolute(captured, (size_t)length, final_symlink, 1, operand, metadata);
 }
 
-static long read_bounded(const struct darling_readonly_operand* operand,
-	void* destination, size_t count, int positional, int64_t offset, int guest_destination)
+static int read_arguments(const struct darling_readonly_operand* operand,
+	size_t count, int positional, int64_t offset)
 {
 	int result = managed_operand(operand);
 	if (result < 0)
 		return result;
 	if (count > DSERVER_READONLY_FILESYSTEM_READ_LIMIT || (positional && offset < 0))
 		return -LINUX_EINVAL;
-	if (!guest_destination && count != 0 && !destination)
-		return -LINUX_EFAULT;
-	uint8_t data[DSERVER_READONLY_FILESYSTEM_READ_LIMIT];
+	return 0;
+}
+
+/* Arguments are validated by the calling bounded operation. The reply buffer
+ * is private storage; no guest output is published here. */
+static long read_bounded_reply(const struct darling_readonly_operand* operand,
+	uint8_t* data, size_t count, int positional, int64_t offset)
+{
 	uint32_t actual = 0;
+	int result;
 	if (positional)
 		result = dserver_rpc_readonly_filesystem_read_at(operand->fd, (uint64_t)offset,
 			(uint32_t)count, &actual, data);
@@ -244,13 +251,25 @@ static long read_bounded(const struct darling_readonly_operand* operand,
 		return result;
 	if (result != 0 || actual > count)
 		return -LINUX_EBADMSG;
-	/* Guest memory is touched only after the positional source operation and
-	 * bounded reply validation succeed. Deliver its actual bytes once; a short
-	 * copy is an observation, not a reason to repeat the source operation. */
+	return actual;
+}
+
+static long read_bounded(const struct darling_readonly_operand* operand,
+	void* destination, size_t count, int positional, int64_t offset, int guest_destination)
+{
+	int result = read_arguments(operand, count, positional, offset);
+	if (result < 0)
+		return result;
+	if (!guest_destination && count != 0 && !destination)
+		return -LINUX_EFAULT;
+	uint8_t data[DSERVER_READONLY_FILESYSTEM_READ_LIMIT];
+	long actual = read_bounded_reply(operand, data, count, positional, offset);
+	if (actual < 0)
+		return actual;
 	if (guest_destination)
-		return darling_copyout_counted(destination, data, actual);
+		return darling_copyout_counted(destination, data, (size_t)actual);
 	if (actual != 0)
-		memcpy(destination, data, actual);
+		memcpy(destination, data, (size_t)actual);
 	return actual;
 }
 
@@ -270,6 +289,48 @@ long darling_readonly_read_at_guest(const struct darling_readonly_operand* opera
 	void* destination, size_t count, int64_t offset)
 {
 	return read_bounded(operand, destination, count, 1, offset, 1);
+}
+
+long darling_readonly_readv_at_guest(const struct darling_readonly_operand* operand,
+	const struct iovec* vectors, size_t vector_count, int64_t offset)
+{
+	int result = read_arguments(operand, 0, 1, offset);
+	if (result < 0)
+		return result;
+	if (vector_count > DARLING_READONLY_VECTOR_LIMIT)
+		return -LINUX_EINVAL;
+	struct iovec captured[DARLING_READONLY_VECTOR_LIMIT];
+	size_t bytes = vector_count * sizeof(captured[0]);
+	long copied = darling_copyin_counted(captured, vectors, bytes);
+	if (copied < 0)
+		return copied;
+	if ((size_t)copied != bytes)
+		return -LINUX_EFAULT;
+	size_t count = 0;
+	for (size_t i = 0; i < vector_count; ++i) {
+		if (captured[i].iov_len > DSERVER_READONLY_FILESYSTEM_READ_LIMIT - count)
+			return -LINUX_EINVAL;
+		count += captured[i].iov_len;
+	}
+	uint8_t data[DSERVER_READONLY_FILESYSTEM_READ_LIMIT];
+	long actual = read_bounded_reply(operand, data, count, 1, offset);
+	if (actual < 0)
+		return actual;
+	size_t delivered = 0;
+	for (size_t i = 0; i < vector_count && delivered < (size_t)actual; ++i) {
+		size_t amount = (size_t)actual - delivered;
+		if (amount > captured[i].iov_len)
+			amount = captured[i].iov_len;
+		if (amount == 0)
+			continue;
+		long done = darling_copyout_counted(captured[i].iov_base, data + delivered, amount);
+		if (done < 0)
+			return delivered ? (long)delivered : done;
+		delivered += (size_t)done;
+		if ((size_t)done != amount)
+			return delivered ? (long)delivered : -LINUX_EFAULT;
+	}
+	return (long)delivered;
 }
 
 int darling_readonly_seek(const struct darling_readonly_operand* operand,

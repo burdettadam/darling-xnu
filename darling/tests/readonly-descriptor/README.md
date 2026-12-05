@@ -246,3 +246,18 @@ matching internally documented server protocol and these public contracts:
 The supported private subset is explicit; it does not infer undocumented Apple
 behavior. No Apple binary inspection, restricted implementation source,
 third-party implementation copying or new dependency was used.
+
+## Dormant positional vector delivery
+
+The internal readv-at helper snapshots at most 16 guest iovecs using the existing
+counted native copyin. An incomplete capture or aggregate byte count above the
+existing private 4096-byte read limit is refused before source admission. It
+shares bounded reply validation with scalar reads and delivers that one positional
+reply in vector order through counted copyout. Zero-length vectors are skipped;
+EOF does not touch destinations. A later fault returns any positive delivered
+prefix, and a short copy stops delivery without retry or native fallback. The
+shared offset is unchanged. Vector mutation during RPC cannot redirect the
+captured array. This is a private, bounded contract, not public IOV_MAX, preadv,
+readv, cancellation or sequential-delivery semantics. It follows the public
+[Apple readv contract](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/readv.2.html)
+and the existing counted copy mechanism; no public wrapper is activated.

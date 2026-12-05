@@ -90,6 +90,16 @@ long darling_readonly_read_at(const struct darling_readonly_operand* operand,
  * operation does not establish public pread or cancellation semantics. */
 long darling_readonly_read_at_guest(const struct darling_readonly_operand* operand,
 	void* destination, size_t count, int64_t offset);
+/* Dormant bounded positional vector delivery. The caller's iovec array and
+ * destinations are guest memory in the current native process. Snapshot at
+ * most 16 vectors before the source RPC; the sum must fit READ_LIMIT. One
+ * admitted read-at supplies all data. Delivery stops at the first short
+ * copy or error, returns any positive delivered prefix, and never advances
+ * the shared cursor. This is not the public IOV_MAX or preadv ABI. */
+struct iovec;
+#define DARLING_READONLY_VECTOR_LIMIT 16
+long darling_readonly_readv_at_guest(const struct darling_readonly_operand* operand,
+	const struct iovec* vectors, size_t vector_count, int64_t offset);
 int darling_readonly_seek(const struct darling_readonly_operand* operand,
 	int64_t displacement, int origin, uint64_t* offset);
 int darling_readonly_describe(const struct darling_readonly_operand* operand,

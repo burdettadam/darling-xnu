@@ -9,6 +9,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
@@ -848,6 +849,92 @@ static void guest_open_admission_controls(void)
         "guest pathname fault remains terminal before RPC and limit checking");
 }
 
+static struct iovec* vectors_to_mutate;
+static void mutate_vector_array(void)
+{
+    vectors_to_mutate[0].iov_base = NULL;
+    vectors_to_mutate[0].iov_len = 0;
+    read_reply_hook = NULL;
+}
+
+static void vector_delivery_controls(void)
+{
+    long native_page = sysconf(_SC_PAGESIZE);
+    if (native_page <= 0) abort();
+    size_t page = (size_t)native_page;
+    unsigned char* pages = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (pages == MAP_FAILED || mprotect(pages + page, page, PROT_NONE)) abort();
+    struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+    struct darling_readonly_metadata metadata_value;
+    uint64_t offset = 99;
+    check(darling_readonly_open_absolute("/object", 7, &operand, &metadata_value) == 0 &&
+        darling_readonly_seek(&operand, 4, DSERVER_READONLY_FILESYSTEM_SEEK_BEGIN, &offset) == 0,
+        "vector fixture starts with an admitted retained descriptor");
+    char first[8], last[8];
+    memset(first, 0x6d, sizeof(first)); memset(last, 0x6d, sizeof(last));
+    struct iovec vectors[] = {{first, 2}, {NULL, 0}, {last, 5}};
+    unsigned reads = read_calls, copies = memory_calls, inputs = input_memory_calls;
+    vectors_to_mutate = vectors; read_reply_hook = mutate_vector_array;
+    check(darling_readonly_readv_at_guest(&operand, vectors, 3, 0) == 7 &&
+        memcmp(first, "se", 2) == 0 && first[2] == 0x6d &&
+        memcmp(last, "lecte", 5) == 0 && last[5] == 0x6d &&
+        vectors[0].iov_base == NULL && read_calls == reads + 1 &&
+        input_memory_calls == inputs + 1 && memory_calls == copies + 2,
+        "vectors are captured once before RPC and filled in order from one positional reply");
+    read_reply_hook = NULL;
+    vectors[0] = (struct iovec){first, 2};
+    vectors[1] = (struct iovec){pages + page - 2, 4};
+    vectors[2] = (struct iovec){last, 2};
+    memset(last, 0x6d, sizeof(last)); reads = read_calls; copies = memory_calls;
+    check(darling_readonly_readv_at_guest(&operand, vectors, 3, 0) == 4 &&
+        memcmp(first, "se", 2) == 0 && memcmp(pages + page - 2, "le", 2) == 0 &&
+        last[0] == 0x6d && read_calls == reads + 1 && memory_calls == copies + 2,
+        "positive partial vector delivery stops before later vectors without retry");
+    vectors[0] = (struct iovec){pages + page, 2}; reads = read_calls; copies = memory_calls;
+    check(darling_readonly_readv_at_guest(&operand, vectors, 3, 0) == -EFAULT &&
+        read_calls == reads + 1 && memory_calls == copies + 1 && last[0] == 0x6d,
+        "initial output fault returns terminal error without reaching later vectors");
+    vectors[0] = (struct iovec){first, 2}; vectors[1] = (struct iovec){last, 5};
+    memset(first, 0x6d, sizeof(first)); reads = read_calls; copies = memory_calls;
+    operation_error = -EACCES;
+    check(darling_readonly_readv_at_guest(&operand, vectors, 2, 0) == -EACCES &&
+        read_calls == reads + 1 && memory_calls == copies && first[0] == 0x6d,
+        "source refusal leaves every destination untouched");
+    operation_error = 0; malformed_count = 1; reads = read_calls;
+    check(darling_readonly_readv_at_guest(&operand, vectors, 2, 0) == -EBADMSG &&
+        read_calls == reads + 1 && memory_calls == copies && first[0] == 0x6d,
+        "malformed source count leaves vector destinations untouched");
+    malformed_count = 0; reads = read_calls; inputs = input_memory_calls;
+    check(darling_readonly_readv_at_guest(&operand, NULL, 0, 0) == 0 &&
+        read_calls == reads + 1 && input_memory_calls == inputs && memory_calls == copies,
+        "zero vector count still admits source without touching guest pointers");
+    vectors[0] = (struct iovec){NULL, 7}; reads = read_calls;
+    check(darling_readonly_readv_at_guest(&operand, vectors, 1, sizeof(contents)) == 0 &&
+        read_calls == reads + 1 && memory_calls == copies,
+        "EOF does not access unused vector destinations");
+    reads = read_calls; inputs = input_memory_calls;
+    check(darling_readonly_readv_at_guest(&operand, NULL, DARLING_READONLY_VECTOR_LIMIT + 1, 0) == -EINVAL &&
+        darling_readonly_readv_at_guest(&operand, NULL, 0, -1) == -EINVAL &&
+        read_calls == reads && input_memory_calls == inputs,
+        "invalid vector count and offset are refused before capture or RPC");
+    vectors[0] = (struct iovec){first, DSERVER_READONLY_FILESYSTEM_READ_LIMIT};
+    vectors[1] = (struct iovec){last, 1};
+    check(darling_readonly_readv_at_guest(&operand, vectors, 2, 0) == -EINVAL &&
+        read_calls == reads && memory_calls == copies,
+        "aggregate vector limit rejects overflow before source or destination access");
+    struct iovec* guarded = (struct iovec*)(pages + page - sizeof(struct iovec));
+    *guarded = (struct iovec){first, 1};
+    check(darling_readonly_readv_at_guest(&operand, guarded, 2, 0) == -EFAULT &&
+        read_calls == reads && memory_calls == copies,
+        "incomplete vector capture is terminal before source admission");
+    struct darling_readonly_description description;
+    check(darling_readonly_describe(&operand, &description) == 0 && description.offset == 4 &&
+        native_read_calls == 0, "all positional vector outcomes preserve cursor and forbid native fallback");
+    darling_readonly_release(&operand);
+    check(munmap(pages, 2 * page) == 0, "vector fixture releases its native mapping");
+}
+
 int main(void)
 {
     native_controls();
@@ -856,6 +943,7 @@ int main(void)
     guest_delivery_controls();
     guest_path_controls();
     guest_open_admission_controls();
+    vector_delivery_controls();
     for (unsigned index = 0; index < lease_count; ++index)
         close(leases[index].reader);
     printf("dormant readonly adapter: %u checks, %u failures\n", checks, failures);
