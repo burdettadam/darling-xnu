@@ -37,6 +37,7 @@
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/common/tsd.h>
+#include <darling/emulation/common/user_memory.h>
 #include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/conversion/signal/sigaction.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
@@ -118,12 +119,6 @@ struct sq_timespec
 {
 	long tv_sec;
 	long tv_nsec;
-};
-
-struct sq_iovec
-{
-	void* base;
-	unsigned long len;
 };
 
 // ---- kill switch and region ------------------------------------------------------
@@ -290,18 +285,12 @@ bool mach_sq_defer_signal(int linux_signum, const struct linux_siginfo* info)
 // the fault-checked copies: a bad user buffer gives an error, as it does in the server
 static bool sq_copyin(void* dst, const void* src, unsigned long size)
 {
-	struct sq_iovec local = { dst, size };
-	struct sq_iovec remote = { (void*) src, size };
-	long ret = LINUX_SYSCALL(__NR_process_vm_readv, sq_pid, &local, 1, &remote, 1, 0);
-	return ret == (long) size;
+	return darling_copyin_complete(dst, src, size);
 }
 
 static bool sq_copyout(void* dst, const void* src, unsigned long size)
 {
-	struct sq_iovec local = { (void*) src, size };
-	struct sq_iovec remote = { dst, size };
-	long ret = LINUX_SYSCALL(__NR_process_vm_writev, sq_pid, &local, 1, &remote, 1, 0);
-	return ret == (long) size;
+	return darling_copyout_complete(dst, src, size);
 }
 
 static void sq_futex_wake(uint64_t* word, int count)

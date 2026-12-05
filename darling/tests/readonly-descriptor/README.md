@@ -50,10 +50,38 @@ supported BSD file-status conversion is exactly read access plus optional
 native file-status/descriptor flags. Other status semantics are refused.
 
 All private errors are negative Linux errno. Public wrappers must perform the
-existing Darwin errno conversion when they are eventually integrated. These
-functions require valid internal memory, not arbitrary guest pointers. A server
-operation can commit before a reply is lost; an adapter error does not promise
-that a sequential cursor or file-status mutation was rolled back.
+existing Darwin errno conversion when they are eventually integrated. The
+original functions require valid internal memory. The explicitly named
+`darling_readonly_read_at_guest` entry point below accepts a guest destination.
+A server operation can commit before a reply is lost; an adapter error does not
+promise that a sequential cursor or file-status mutation was rolled back.
+
+## Bounded positional guest delivery
+
+`darling_readonly_read_at_guest` keeps the operand in trusted internal storage
+and accepts an arbitrary destination address for guest data. It validates the
+managed operand, the nonnegative offset and the existing 4096-byte request
+limit, then performs exactly one authenticated positional source operation.
+Zero count still performs that source admission; an empty operand, invalid
+offset or refused source does not become successful because no bytes were
+requested.
+
+Only after a successful bounded reply does it call the lower common
+`darling_copyout_counted` primitive with the actual returned byte count. Source
+errors and malformed replies leave guest storage untouched. Zero bytes and EOF
+do not access the destination. A positive short copy returns exactly the number
+of bytes delivered; a copy that delivers none reports its negative Linux errno.
+The operation does not pre-probe guest mappings, repeat the source request,
+retry a failed copy, fall back to a native descriptor read, or roll back a
+changed destination prefix. It leaves the shared server cursor and flags alone.
+
+This is a private positional-delivery contract. Public `pread` width,
+partial-fault and cancellation behavior remain unqualified. There is no new
+sequential guest-delivery entry point: a copy after an already committed server
+cursor cannot establish the correct public sequential result. Public syscall
+wrappers and the paused acknowledgment path remain unchanged. The
+[common memory contract](../user-memory/README.md) records these boundaries and
+the native copy controls.
 
 ## Focused controls
 
@@ -71,9 +99,20 @@ unchanged caller outputs, bounded requests, no retry on interruption, and
 file-status conversion distinct from native pipe flags. This is adapter evidence,
 not execution of a Darwin syscall or of the actual Server.
 
+The expanded fixture expects **102 checks, zero failures**. Guest delivery
+controls use real native `process_vm_writev` calls and mapped, unmapped,
+read-only and guarded destination pages. The controlled source peer supplies
+only file contents and operation outcomes; it does not simulate successful
+memory delivery. Controls cover positive short copies, source-before-copy
+ordering, mapping changes during the source operation, source and delivery
+refusals, malformed reply counts, zero-byte admission, EOF, bounds, unchanged
+shared state, and no native read fallback or retry. A local host policy that
+denies the native memory syscall leaves those real transfer checks failed.
+
 The same production module can be linked into the native Server fixture using
 its real generated RPC provider. It needs the normal emulation include mapping,
-matching generated/server headers, `memcpy`, and the existing native syscall ABI
+matching generated/server headers, the actual `src/common/user_memory.c` module,
+`memcpy`, and the existing native syscall ABI
 `linux_syscall(long, long, long, long, long, long, int)`. No replacement adapter
 implementation or test-only dispatch abstraction is required. That join remains
 a native fixture, with its own results and source inventory.
@@ -92,10 +131,10 @@ using ordinary `-I` for them stopped on the generator's existing static
 
 ## Gates before a public adapter
 
-- Complete guest input/output-memory and partial-transfer semantics, including
+- Complete public guest input/output-memory and partial-transfer semantics, including
   interruption, cancellation and the disposition of a committed operation
-  whose reply or output copy fails. The trusted-memory staging here is not
-  public copyin/copyout.
+  whose reply or output copy fails. Private counted positional delivery is not
+  a public sequential-copy or cancellation contract.
 - Resolve guest descriptor limits, per-alias descriptor flags, close/dup2
   subsystem hooks, unsupported ordinary FIFO objects, and native/managed
   replacement in both directions. Native references kept for one operation do
@@ -125,6 +164,12 @@ matching internally documented server protocol and these public contracts:
   native duplication can establish close-on-exec at allocation.
 - [Linux recvmsg documentation](https://man7.org/linux/man-pages/man2/recvmsg.2.html):
   `MSG_CMSG_CLOEXEC` sets close-on-exec when SCM_RIGHTS descriptors are received.
+- [Linux process_vm documentation](https://man7.org/linux/man-pages/man2/process_vm_readv.2.html):
+  fault-checked native copies return the transferred count, including a positive
+  short prefix, without promising atomicity.
+- [Apple read/pread documentation](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/read.2.html):
+  positional reads leave the shared file offset unchanged. Public count and
+  delivered-result requirements remain separate from this bounded private API.
 
 The supported private subset is explicit; it does not infer undocumented Apple
 behavior. No Apple binary inspection, restricted implementation source,

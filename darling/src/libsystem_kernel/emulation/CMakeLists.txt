@@ -51,6 +51,7 @@ set(common_sources
 	src/common/guarded/table.c
 	src/common/base.c
 	src/common/simple.c
+	src/common/user_memory.c
 )
 
 set(conversion_sources
@@ -494,6 +495,9 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_HOST_SYSTEM_PROCESSOR STREQ
 		COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/readonly-descriptor/run-host.sh"
 			"${CMAKE_SOURCE_DIR}/src/external/darlingserver" "${HOST_CC}")
 	set_tests_properties(xnu_readonly_descriptor_adapter PROPERTIES TIMEOUT 60 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+	add_test(NAME xnu_counted_user_memory
+		COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/user-memory/run-host.sh" "${HOST_CC}")
+	set_tests_properties(xnu_counted_user_memory PROPERTIES TIMEOUT 60 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 else()
 	message(STATUS "xnu_vchroot_object_metadata not registered: its host fixture requires Linux x86_64")
 	message(STATUS "xnu_vchroot_ancestor_resolution not registered: its host fixture requires Linux x86_64")
@@ -502,6 +506,7 @@ else()
 	message(STATUS "xnu_shared_path_operations not registered: its host fixture requires Linux x86_64")
 	message(STATUS "xnu_metadata_mutations not registered: its host fixture requires Linux x86_64")
 	message(STATUS "xnu_readonly_descriptor_adapter not registered: its host fixture requires Linux x86_64")
+	message(STATUS "xnu_counted_user_memory not registered: its host fixture requires Linux x86_64")
 endif()
 
 # Compile the actual syscall adapters with a generated matching RPC interface

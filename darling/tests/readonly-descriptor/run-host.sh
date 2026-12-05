@@ -21,6 +21,7 @@ if [ "${READONLY_ADAPTER_SANITIZE:-0}" = 1 ]; then
     set -- "$@" -fsanitize=address,undefined -fno-omit-frame-pointer
 fi
 "$compiler" "$@" \
+    "$emulation/src/common/user_memory.c" \
     "$emulation/src/xnu_syscall/bsd/helper/misc/readonly_descriptor.c" \
     "$here/host.c" -o "$work/test"
 "$work/test"

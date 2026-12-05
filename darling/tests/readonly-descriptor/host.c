@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -16,6 +17,9 @@
 
 static unsigned checks, failures, status_calls, classify_calls, open_calls;
 static unsigned read_calls, seek_calls, describe_calls, set_flags_calls, close_calls;
+static unsigned memory_calls, native_read_calls;
+static int memory_error;
+static void (*read_reply_hook)(void);
 static int status_error, classify_error, operation_error, open_error;
 static int malformed_route, malformed_metadata, malformed_count, malformed_offset;
 static int malformed_access, malformed_flags, flagless_open, last_received = -1;
@@ -45,6 +49,13 @@ long linux_syscall(long a1, long a2, long a3, long a4, long a5, long a6, int num
 {
     if (number == SYS_close)
         ++close_calls;
+    if (number == SYS_read || number == SYS_pread64)
+        ++native_read_calls;
+    if (number == SYS_process_vm_writev) {
+        ++memory_calls;
+        if (memory_error)
+            return -memory_error;
+    }
     long result = syscall(number, a1, a2, a3, a4, a5, a6);
     return result < 0 ? -errno : result;
 }
@@ -152,6 +163,8 @@ static int read_reply(int fd, uint64_t offset, uint32_t count, uint32_t* actual,
         lease->offset += *actual;
     if (malformed_count)
         *actual = count + 1;
+    if (read_reply_hook)
+        read_reply_hook();
     return 0;
 }
 
@@ -409,11 +422,175 @@ static void operation_controls(void)
         "released operand cannot be reused as an authorization handle");
 }
 
+static void* delivery_page;
+static size_t delivery_page_size;
+static int delivery_protection;
+static unsigned delivery_hooks;
+
+static void change_delivery_mapping(void)
+{
+    ++delivery_hooks;
+    if (mprotect(delivery_page, delivery_page_size, delivery_protection))
+        abort();
+    read_reply_hook = NULL;
+}
+
+static void guest_delivery_controls(void)
+{
+    long native_page = sysconf(_SC_PAGESIZE);
+    if (native_page <= 0)
+        abort();
+    size_t page = (size_t)native_page;
+    unsigned char* pages = mmap(NULL, 3 * page, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    unsigned char* hole = mmap(NULL, 3 * page, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (pages == MAP_FAILED || hole == MAP_FAILED || munmap(hole + page, page))
+        abort();
+    memset(pages, 0x6d, 3 * page);
+    if (mprotect(pages + page, page, PROT_NONE))
+        abort();
+
+    struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+    struct darling_readonly_metadata metadata_value;
+    uint64_t offset = 99;
+    check(darling_readonly_open_absolute("/object", 7, &operand, &metadata_value) == 0 &&
+        darling_readonly_seek(&operand, 4, DSERVER_READONLY_FILESYSTEM_SEEK_BEGIN, &offset) == 0 &&
+        offset == 4 && darling_readonly_set_status_flags(&operand, BSD_O_APPEND) == 0,
+        "guest delivery begins with an admitted descriptor and existing shared state");
+
+    unsigned before = read_calls, before_memory = memory_calls;
+    check(darling_readonly_read_at_guest(&operand, pages, 3, 1) == 3 &&
+        memcmp(pages, "ele", 3) == 0 && pages[3] == 0x6d &&
+        read_calls == before + 1 && memory_calls == before_memory + 1,
+        "guest delivery reports actual copied positional bytes after one source RPC");
+    before = read_calls; before_memory = memory_calls;
+    check(darling_readonly_read_at_guest(&operand, pages + page - 5, 13, 0) == 5 &&
+        memcmp(pages + page - 5, "selec", 5) == 0 &&
+        pages[page - 6] == 0x6d && read_calls == before + 1 && memory_calls == before_memory + 1,
+        "guard-page guest delivery returns a positive short prefix without rereading or retrying");
+    before = read_calls; before_memory = memory_calls;
+    check(darling_readonly_read_at_guest(&operand, pages + page - (sizeof(contents) - 1),
+        DSERVER_READONLY_FILESYSTEM_READ_LIMIT, 0) == (long)(sizeof(contents) - 1) &&
+        memcmp(pages + page - (sizeof(contents) - 1), contents, sizeof(contents) - 1) == 0 &&
+        read_calls == before + 1 && memory_calls == before_memory + 1,
+        "only actual source bytes are delivered even when the requested span reaches a guard");
+    before = read_calls; before_memory = memory_calls;
+    check(darling_readonly_read_at_guest(&operand, pages + page, 3, 0) == -EFAULT &&
+        read_calls == before + 1 && memory_calls == before_memory + 1,
+        "an inaccessible guest page returns EFAULT after one admitted positional operation");
+    before = read_calls; before_memory = memory_calls;
+    check(darling_readonly_read_at_guest(&operand, hole + page, 3, 0) == -EFAULT &&
+        read_calls == before + 1 && memory_calls == before_memory + 1,
+        "an unmapped guest page returns EFAULT without unsafe native fallback");
+    if (mprotect(pages + page, page, PROT_READ))
+        abort();
+    before = read_calls; before_memory = memory_calls;
+    check(darling_readonly_read_at_guest(&operand, pages + page, 3, 0) == -EFAULT &&
+        pages[page] == 0x6d && read_calls == before + 1 && memory_calls == before_memory + 1,
+        "a read-only guest page remains unchanged on failed delivery");
+
+    before = read_calls; before_memory = memory_calls;
+    check(darling_readonly_read_at_guest(&operand, NULL, 0, 0) == 0 &&
+        darling_readonly_read_at_guest(&operand, (void*)UINTPTR_MAX, 0, 0) == 0 &&
+        read_calls == before + 2 && memory_calls == before_memory,
+        "zero-byte delivery still authenticates source operations without accessing guest addresses");
+    before = read_calls;
+    check(darling_readonly_read_at_guest(&operand, NULL, 7, (int64_t)sizeof(contents)) == 0 &&
+        read_calls == before + 1 && memory_calls == before_memory,
+        "source EOF does not probe or access an unused guest destination");
+    before = read_calls;
+    check(darling_readonly_read_at_guest(&operand, NULL, 0, -1) == -EINVAL &&
+        darling_readonly_read_at_guest(&operand, pages, DSERVER_READONLY_FILESYSTEM_READ_LIMIT + 1, 0) == -EINVAL &&
+        darling_readonly_read_at_guest(&operand, pages, SIZE_MAX, 0) == -EINVAL &&
+        read_calls == before && memory_calls == before_memory,
+        "negative offsets and over-limit counts are refused before transport even for zero bytes");
+    struct darling_readonly_operand empty = DARLING_READONLY_OPERAND_INITIALIZER;
+    check(darling_readonly_read_at_guest(&empty, NULL, 0, 0) == -EBADF &&
+        darling_readonly_read_at_guest(NULL, NULL, 0, 0) == -EFAULT &&
+        read_calls == before && memory_calls == before_memory,
+        "zero count does not bypass operand validation");
+    before = read_calls;
+    check(darling_readonly_read_at_guest(&operand, (void*)(UINTPTR_MAX - 3), 13, 0) == -EFAULT &&
+        read_calls == before + 1 && memory_calls == before_memory,
+        "wrapping actual guest output ranges are refused after source validation without a native copy");
+
+    const int source_errors[] = {-EACCES, -EBADF, -EIO, -EINTR, -EOPNOTSUPP, 1};
+    for (unsigned index = 0; index < sizeof(source_errors) / sizeof(source_errors[0]); ++index) {
+        operation_error = source_errors[index];
+        memset(pages, 0x6d, 32);
+        before = read_calls; before_memory = memory_calls;
+        int expected = operation_error > 0 ? -EBADMSG : operation_error;
+        check(darling_readonly_read_at_guest(&operand, pages, 3, 0) == expected &&
+            pages[0] == 0x6d && pages[1] == 0x6d && pages[2] == 0x6d &&
+            read_calls == before + 1 && memory_calls == before_memory,
+            "source refusal or invalid success status leaves guest storage untouched without retry");
+        before = read_calls;
+        check(darling_readonly_read_at_guest(&operand, NULL, 3, 0) == expected &&
+            read_calls == before + 1 && memory_calls == before_memory,
+            "source refusal takes precedence without probing a null destination");
+    }
+    operation_error = -EACCES;
+    before = read_calls; before_memory = memory_calls;
+    check(darling_readonly_read_at_guest(&operand, NULL, 0, 0) == -EACCES &&
+        read_calls == before + 1 && memory_calls == before_memory,
+        "zero-count source admission failure remains terminal");
+    operation_error = 0; malformed_count = 1;
+    before = read_calls;
+    check(darling_readonly_read_at_guest(&operand, pages, 3, 0) == -EBADMSG &&
+        pages[0] == 0x6d && read_calls == before + 1 && memory_calls == before_memory,
+        "a reply larger than the request is rejected before guest publication");
+    malformed_count = 0;
+
+    const int delivery_errors[] = {EINTR, EPERM, ENOSYS};
+    for (unsigned index = 0; index < sizeof(delivery_errors) / sizeof(delivery_errors[0]); ++index) {
+        memory_error = delivery_errors[index];
+        before = read_calls; before_memory = memory_calls;
+        check(darling_readonly_read_at_guest(&operand, pages, 3, 0) == -memory_error &&
+            pages[0] == 0x6d && read_calls == before + 1 && memory_calls == before_memory + 1,
+            "a native delivery refusal returns unchanged without retry or unchecked fallback");
+    }
+    memory_error = 0;
+
+    delivery_page = pages + page; delivery_page_size = page;
+    delivery_protection = PROT_READ | PROT_WRITE;
+    read_reply_hook = change_delivery_mapping;
+    before = delivery_hooks;
+    check(darling_readonly_read_at_guest(&operand, delivery_page, 3, 0) == 3 &&
+        memcmp(delivery_page, "sel", 3) == 0 && delivery_hooks == before + 1,
+        "guest accessibility is used at delivery time after the source reply, never pre-probed");
+    delivery_protection = PROT_NONE;
+    read_reply_hook = change_delivery_mapping;
+    before = delivery_hooks; before_memory = memory_calls;
+    check(darling_readonly_read_at_guest(&operand, delivery_page, 3, 0) == -EFAULT &&
+        delivery_hooks == before + 1 && memory_calls == before_memory + 1,
+        "a mapping revoked during the source RPC is handled by fault-safe delivery");
+
+    struct darling_readonly_description description;
+    check(darling_readonly_describe(&operand, &description) == 0 &&
+        description.offset == 4 && description.flags == DSERVER_READONLY_FILESYSTEM_FLAG_APPEND &&
+        native_read_calls == 0,
+        "successful, short, failed and zero guest delivery leave shared cursor/flags unchanged with no native read fallback");
+    uint32_t route = operand.route;
+    operand.route = DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE;
+    before = read_calls; before_memory = memory_calls;
+    check(darling_readonly_read_at_guest(&operand, pages, 3, 0) == -EOPNOTSUPP &&
+        read_calls == before && memory_calls == before_memory && native_read_calls == 0,
+        "the managed guest helper never dispatches a native route implicitly");
+    operand.route = route;
+    darling_readonly_release(&operand);
+    check(darling_readonly_read_at_guest(&operand, NULL, 0, 0) == -EBADF,
+        "a released operand remains refused for zero-byte guest delivery");
+    check(munmap(pages, 3 * page) == 0 && munmap(hole, 3 * page) == 0,
+        "guest delivery controls release their native mappings");
+}
+
 int main(void)
 {
     native_controls();
     open_controls();
     operation_controls();
+    guest_delivery_controls();
     for (unsigned index = 0; index < lease_count; ++index)
         close(leases[index].reader);
     printf("dormant readonly adapter: %u checks, %u failures\n", checks, failures);

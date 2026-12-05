@@ -35,8 +35,9 @@ struct darling_readonly_description {
 
 /* All errors are negative Linux errno, for conversion by a later public
  * wrapper. Errors are terminal: in particular ENXIO/EBADF/unsupported/transport
- * failure never permits native fallback. All caller storage is trusted,
- * valid internal memory; this is not a guest copyin/copyout boundary.
+ * failure never permits native fallback. Except for the explicitly named
+ * read_at_guest destination below, caller storage is trusted, valid internal
+ * memory; the existing entry points are not guest copyin/copyout boundaries.
  * Successful calls alone publish outputs. Acquire/open require an empty
  * operand. A returned operand always owns a close-on-exec native descriptor.
  */
@@ -53,6 +54,19 @@ void darling_readonly_release(struct darling_readonly_operand* operand);
 long darling_readonly_read(const struct darling_readonly_operand* operand,
 	void* destination, size_t count);
 long darling_readonly_read_at(const struct darling_readonly_operand* operand,
+	void* destination, size_t count, int64_t offset);
+
+/* One bounded positional operation followed by counted guest delivery. The
+ * operand remains trusted internal storage; only destination may be a guest
+ * address. Count must be <= READ_LIMIT and offset must be nonnegative. Even
+ * zero count validates the operand/offset and performs the admitted read-at
+ * RPC. Source refusal or malformed reply leaves destination untouched. After
+ * a successful reply, copy only its actual bytes and return the delivered
+ * count, including a positive short copy, or negative Linux errno if none were
+ * delivered. EOF/zero bytes do not access destination. No shared cursor moves,
+ * no retry/fallback occurs, and no partial copy is rolled back. This private
+ * operation does not establish public pread or cancellation semantics. */
+long darling_readonly_read_at_guest(const struct darling_readonly_operand* operand,
 	void* destination, size_t count, int64_t offset);
 int darling_readonly_seek(const struct darling_readonly_operand* operand,
 	int64_t displacement, int origin, uint64_t* offset);

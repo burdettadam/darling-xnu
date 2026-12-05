@@ -1,6 +1,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
 
 #include <darling/emulation/common/base.h>
+#include <darling/emulation/common/user_memory.h>
 #include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/conversion/fcntl/fcntl.h>
 #include <darling/emulation/conversion/fcntl/open.h>
@@ -161,14 +162,14 @@ int darling_readonly_open_absolute(const char* path, size_t length,
 }
 
 static long read_bounded(const struct darling_readonly_operand* operand,
-	void* destination, size_t count, int positional, int64_t offset)
+	void* destination, size_t count, int positional, int64_t offset, int guest_destination)
 {
 	int result = managed_operand(operand);
 	if (result < 0)
 		return result;
 	if (count > DSERVER_READONLY_FILESYSTEM_READ_LIMIT || (positional && offset < 0))
 		return -LINUX_EINVAL;
-	if (count != 0 && !destination)
+	if (!guest_destination && count != 0 && !destination)
 		return -LINUX_EFAULT;
 	uint8_t data[DSERVER_READONLY_FILESYSTEM_READ_LIMIT];
 	uint32_t actual = 0;
@@ -182,6 +183,11 @@ static long read_bounded(const struct darling_readonly_operand* operand,
 		return result;
 	if (result != 0 || actual > count)
 		return -LINUX_EBADMSG;
+	/* Guest memory is touched only after the positional source operation and
+	 * bounded reply validation succeed. Deliver its actual bytes once; a short
+	 * copy is an observation, not a reason to repeat the source operation. */
+	if (guest_destination)
+		return darling_copyout_counted(destination, data, actual);
 	if (actual != 0)
 		memcpy(destination, data, actual);
 	return actual;
@@ -190,13 +196,19 @@ static long read_bounded(const struct darling_readonly_operand* operand,
 long darling_readonly_read(const struct darling_readonly_operand* operand,
 	void* destination, size_t count)
 {
-	return read_bounded(operand, destination, count, 0, 0);
+	return read_bounded(operand, destination, count, 0, 0, 0);
 }
 
 long darling_readonly_read_at(const struct darling_readonly_operand* operand,
 	void* destination, size_t count, int64_t offset)
 {
-	return read_bounded(operand, destination, count, 1, offset);
+	return read_bounded(operand, destination, count, 1, offset, 0);
+}
+
+long darling_readonly_read_at_guest(const struct darling_readonly_operand* operand,
+	void* destination, size_t count, int64_t offset)
+{
+	return read_bounded(operand, destination, count, 1, offset, 1);
 }
 
 int darling_readonly_seek(const struct darling_readonly_operand* operand,
