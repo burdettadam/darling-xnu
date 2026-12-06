@@ -83,11 +83,13 @@ int main(void)
 		darling_recorded_regular_stat_project64(&v, &wide) == 0 && wide.st_ino == v.inode,
 		"wide inode is retained and legacy narrowing refuses without publication");
 	v = values(); v.present &= ~DARLING_RECORDED_STAT_BIRTH;
-	memcpy(&wide_old, &wide, sizeof(wide_old));
+	memset(&v.birth, 0, sizeof(v.birth));
 	check(darling_recorded_regular_stat_project(&v, &legacy) == 0 &&
-		darling_recorded_regular_stat_project64(&v, &wide) == -ENODATA &&
-		memcmp(&wide, &wide_old, sizeof(wide)) == 0,
-		"birth availability required only in the wide layout");
+		darling_recorded_regular_stat_project64(&v, &wide) == 0 &&
+		wide.st_birthtimespec.tv_sec == 0 && wide.st_birthtimespec.tv_nsec == 0,
+		"wide layout reports Darwin's zero birth time when the source says unavailable");
+	v = values(); v.present &= ~DARLING_RECORDED_STAT_BIRTH;
+	refuse_both(v, EINVAL, "unavailable birth time cannot carry an invented timestamp");
 	for (uint32_t bit = 1; bit <= DARLING_RECORDED_STAT_FLAGS_GENERATION; bit <<= 1) {
 		v = values(); v.present &= ~bit;
 		refuse_both(v, ENODATA, "missing source group is not fabricated from zeros");
