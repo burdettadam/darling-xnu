@@ -380,6 +380,34 @@ int darling_readonly_describe(const struct darling_readonly_operand* operand,
 	return 0;
 }
 
+int darling_readonly_regular_stat(const struct darling_readonly_operand* operand,
+	struct darling_recorded_regular_stat* output)
+{
+	int result = managed_operand(operand);
+	if (result < 0)
+		return result;
+	if (!output)
+		return -LINUX_EFAULT;
+	result = probe_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_REGULAR_STAT);
+	if (result < 0)
+		return result;
+	struct darling_recorded_regular_stat values = {0};
+	result = dserver_rpc_readonly_filesystem_regular_stat(operand->fd,
+		&values.present, &values.device, &values.inode,
+		&values.links, &values.size, &values.blocks512,
+		&values.block_size, &values.uid, &values.gid,
+		&values.permissions, &values.flags, &values.generation,
+		&values.access.seconds, &values.access.nanoseconds, &values.modification.seconds,
+		&values.modification.nanoseconds, &values.change.seconds, &values.change.nanoseconds,
+		&values.birth.seconds, &values.birth.nanoseconds);
+	if (result < 0)
+		return result;
+	if (result != 0 || !darling_recorded_regular_stat_valid_transport(&values))
+		return -LINUX_EBADMSG;
+	*output = values;
+	return 0;
+}
+
 int darling_readonly_get_status_flags(const struct darling_readonly_operand* operand,
 	int* flags)
 {

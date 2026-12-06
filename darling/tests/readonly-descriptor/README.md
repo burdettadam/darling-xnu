@@ -261,3 +261,12 @@ captured array. This is a private, bounded contract, not public IOV_MAX, preadv,
 readv, cancellation or sequential-delivery semantics. It follows the public
 [Apple readv contract](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/readv.2.html)
 and the existing counted copy mechanism; no public wrapper is activated.
+
+## Dormant regular-file metadata RPC
+
+The adapter negotiates the appended capability before borrowing the retained
+managed writer for a private scalar metadata reply. It validates availability,
+identity, mode, owner sentinels and timestamps with the shared Server header,
+then publishes the trusted tuple. Missing policy, absent birth and malformed
+metadata remain distinct outcomes. The existing stat converter will check
+Darwin layout widths; no public wrapper, guest copyout or fallback is enabled.

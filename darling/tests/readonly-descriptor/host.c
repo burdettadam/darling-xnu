@@ -21,6 +21,8 @@ static unsigned checks, failures, status_calls, classify_calls, open_calls;
 static unsigned open_policy_calls;
 static uint32_t observed_policy = UINT32_MAX;
 static unsigned read_calls, seek_calls, describe_calls, set_flags_calls, close_calls;
+static unsigned stat_calls;
+static int stat_case;
 static unsigned memory_calls, native_read_calls;
 static int memory_error;
 static unsigned input_memory_calls, limit_calls;
@@ -258,6 +260,51 @@ int dserver_rpc_readonly_filesystem_describe(int fd, uint32_t* kind, uint32_t* u
     *offset = malformed_offset ? UINT64_MAX : lease->offset;
     *access = malformed_access ? 3 : DSERVER_READONLY_FILESYSTEM_ACCESS_READ;
     *flags = malformed_flags ? 2 : lease->flags;
+    return operation_error;
+}
+
+int dserver_rpc_readonly_filesystem_regular_stat(int fd, uint32_t* present, int32_t* device, uint64_t* inode,
+    uint64_t* links, uint64_t* size, uint64_t* blocks512,
+    uint64_t* block_size, uint32_t* uid, uint32_t* gid,
+    uint32_t* permissions, uint32_t* flags, uint32_t* generation,
+    int64_t* access_seconds, int32_t* access_nanoseconds, int64_t* modification_seconds,
+    int32_t* modification_nanoseconds, int64_t* change_seconds, int32_t* change_nanoseconds,
+    int64_t* birth_seconds, int32_t* birth_nanoseconds)
+{
+    ++stat_calls;
+    if (!lookup(fd))
+        return -EBADF;
+    *present = DARLING_RECORDED_STAT_ALL;
+    *device = -301;
+    *inode = 77;
+    *links = 3;
+    *size = 99;
+    *blocks512 = 8;
+    *block_size = 4096;
+    *uid = 31;
+    *gid = 47;
+    *permissions = 04750;
+    *flags = 0;
+    *generation = 57;
+    *access_seconds = -7;
+    *access_nanoseconds = 123;
+    *modification_seconds = 15;
+    *modification_nanoseconds = 456;
+    *change_seconds = 20;
+    *change_nanoseconds = 789;
+    *birth_seconds = -8;
+    *birth_nanoseconds = 999;
+    if (stat_case == 1 || stat_case == 2) {
+        *present = DARLING_RECORDED_STAT_BASE;
+        *birth_seconds = stat_case == 1 ? 0 : -8;
+        *birth_nanoseconds = 0;
+    }
+    if (stat_case == 3) *present |= UINT32_C(0x80000000);
+    if (stat_case == 4) *modification_nanoseconds = 1000000000;
+    if (stat_case == 5) *device = 0;
+    if (stat_case == 6) *permissions = 0100000;
+    if (stat_case == 7) *uid = UINT32_MAX;
+    if (stat_case == 8) *inode = 0;
     return operation_error;
 }
 
@@ -935,6 +982,53 @@ static void vector_delivery_controls(void)
     check(munmap(pages, 2 * page) == 0, "vector fixture releases its native mapping");
 }
 
+static void regular_stat_controls(void)
+{
+    struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+    struct darling_readonly_metadata metadata;
+    struct darling_recorded_regular_stat result = {0};
+    check(darling_readonly_open_absolute("/object", 7, &operand, &metadata) == 0,
+        "stat fixture has a real admitted native lease");
+    uint64_t offset = 0;
+    check(darling_readonly_seek(&operand, 4, DSERVER_READONLY_FILESYSTEM_SEEK_BEGIN, &offset) == 0,
+        "stat fixture sets a shared cursor");
+    check(darling_readonly_regular_stat(&operand, &result) == 0 &&
+        result.device == -301 && result.inode == 77 && result.permissions == 04750 &&
+        result.uid == 31 && result.gid == 47 && result.size == 99 &&
+        result.present == DARLING_RECORDED_STAT_ALL && result.birth.seconds == -8 &&
+        result.birth.nanoseconds == 999,
+        "metadata adapter preserves explicit guest identity, ownership and signed timestamps");
+    stat_case = 1;
+    check(darling_readonly_regular_stat(&operand, &result) == 0 &&
+        result.present == DARLING_RECORDED_STAT_BASE && result.birth.seconds == 0 &&
+        result.birth.nanoseconds == 0, "unavailable birth is not fabricated");
+    unsigned char prior[sizeof(result)];
+    memcpy(prior, &result, sizeof(result));
+    for (stat_case = 2; stat_case <= 8; ++stat_case) {
+        check(darling_readonly_regular_stat(&operand, &result) == -EBADMSG &&
+            !memcmp(&result, prior, sizeof(result)),
+            "malformed scalar metadata preserves trusted caller output");
+    }
+    stat_case = 0; operation_error = -ENODATA;
+    check(darling_readonly_regular_stat(&operand, &result) == -ENODATA &&
+        !memcmp(&result, prior, sizeof(result)), "unbound policy is terminal");
+    operation_error = 0;
+    unsigned before = stat_calls;
+    capabilities &= ~DSERVER_READONLY_FILESYSTEM_CAP_REGULAR_STAT;
+    check(darling_readonly_regular_stat(&operand, &result) == -EOPNOTSUPP &&
+        stat_calls == before && !memcmp(&result, prior, sizeof(result)),
+        "old peer is refused before the appended RPC");
+    capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_REGULAR_STAT;
+    check(darling_readonly_regular_stat(&operand, NULL) == -EFAULT && stat_calls == before,
+        "null trusted projection destination is refused locally");
+    struct darling_readonly_description description;
+    check(darling_readonly_describe(&operand, &description) == 0 && description.offset == 4 &&
+        native_read_calls == 0, "stat operations never change cursor or dispatch native reads");
+    darling_readonly_release(&operand);
+    check(darling_readonly_regular_stat(&operand, &result) == -EBADF && stat_calls == before,
+        "retired operand cannot query metadata");
+}
+
 int main(void)
 {
     native_controls();
@@ -944,6 +1038,7 @@ int main(void)
     guest_path_controls();
     guest_open_admission_controls();
     vector_delivery_controls();
+    regular_stat_controls();
     for (unsigned index = 0; index < lease_count; ++index)
         close(leases[index].reader);
     printf("dormant readonly adapter: %u checks, %u failures\n", checks, failures);

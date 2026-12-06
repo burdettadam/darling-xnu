@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <darlingserver/readonly-filesystem-protocol.h>
+#include <darlingserver/recorded-regular-stat.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -102,6 +103,10 @@ long darling_readonly_readv_at_guest(const struct darling_readonly_operand* oper
 	const struct iovec* vectors, size_t vector_count, int64_t offset);
 int darling_readonly_seek(const struct darling_readonly_operand* operand,
 	int64_t displacement, int origin, uint64_t* offset);
+/* Obtain a trusted private projection tuple from one admitted lease.
+ * No guest copyout, public stat wrapper, cursor change or native fallback. */
+int darling_readonly_regular_stat(const struct darling_readonly_operand* operand,
+	struct darling_recorded_regular_stat* output);
 int darling_readonly_describe(const struct darling_readonly_operand* operand,
 	struct darling_readonly_description* description);
 
