@@ -70,6 +70,9 @@ with tempfile.TemporaryDirectory(prefix="darling-recorded-stat-") as temp:
     subprocess.run([sys.argv[1] if len(sys.argv) > 1 else "cc", "-std=gnu11",
                     "-Wall", "-Wextra", "-Werror", "-O1", "-I" + str(work / "include"),
                     "-I" + str(server / "include"),
-                    str(emulation / "src/conversion/stat/recorded.c"), str(here / "host.c"),
+                    str(emulation / "src/conversion/stat/recorded.c"),
+                    str(emulation / "src/common/user_memory.c"),
+                    str(emulation / "src/xnu_syscall/bsd/helper/stat/readonly_guest_stat.c"),
+                    str(here / "host.c"),
                     "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

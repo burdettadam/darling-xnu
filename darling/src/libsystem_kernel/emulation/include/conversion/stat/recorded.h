@@ -11,7 +11,8 @@
 
 /* Only regular-file projections. Both arguments are valid trusted internal
  * storage (null is refused); no field is synthesized for missing metadata.
- * The legacy inode layout does not require birth time; the wide layout does.
+ * The wide layout reports zero when birth time is explicitly unavailable;
+ * the legacy layout has no birth-time field. No other missing field is supplied.
  * The caller must supply policy-selected guest fields, not the inert pipe
  * or arbitrary native ownership/identity. Negative Linux errno on failure
  * leaves output unchanged; successful outputs zero reserved fields/padding.

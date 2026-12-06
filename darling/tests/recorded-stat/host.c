@@ -5,6 +5,12 @@
 #include <stdio.h>
 #include <string.h>
 #include <stddef.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/stat/readonly_guest_stat.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
 
 _Static_assert(sizeof(struct stat) == 120 && sizeof(struct stat64) == 144,
 	"selected x86_64 legacy and wide public stat layouts");
@@ -63,6 +69,95 @@ static void refuse_both(struct darling_recorded_regular_stat v, int expected, co
 		memcmp(&wide, &wide_before, sizeof(wide)) == 0, label);
 }
 
+/* Controlled metadata provider; the projector and native memory delivery
+ * are production code. The authenticated RPC/provider has a separate gate. */
+static struct darling_recorded_regular_stat source_values;
+static unsigned source_calls, copy_calls;
+static int source_error;
+static const struct darling_readonly_operand source_operand = {
+	.fd = 7, .route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED
+};
+
+int darling_readonly_regular_stat(const struct darling_readonly_operand* operand,
+	struct darling_recorded_regular_stat* output)
+{
+	++source_calls;
+	if (operand != &source_operand)
+		return -EBADF;
+	if (source_error)
+		return source_error;
+	*output = source_values;
+	return 0;
+}
+
+long linux_syscall(long a, long b, long c, long d, long e, long f, int number)
+{
+	if (number == SYS_process_vm_writev)
+		++copy_calls;
+	long result = syscall(number, a, b, c, d, e, f);
+	return result < 0 ? -errno : result;
+}
+
+static void delivery_controls(void)
+{
+	struct stat legacy, expected_legacy;
+	struct stat64 wide, expected_wide;
+	source_values = values();
+	if (darling_recorded_regular_stat_project(&source_values, &expected_legacy) ||
+		darling_recorded_regular_stat_project64(&source_values, &expected_wide))
+		abort();
+	check(darling_readonly_regular_stat_guest(&source_operand, &legacy) == 0 &&
+		memcmp(&legacy, &expected_legacy, sizeof(legacy)) == 0 &&
+		darling_readonly_regular_stat64_guest(&source_operand, &wide) == 0 &&
+		memcmp(&wide, &expected_wide, sizeof(wide)) == 0 &&
+		source_calls == 2 && copy_calls == 2,
+		"both private guest layouts deliver one complete projected object");
+	source_values.present &= ~DARLING_RECORDED_STAT_BIRTH;
+	memset(&source_values.birth, 0, sizeof(source_values.birth));
+	check(darling_readonly_regular_stat64_guest(&source_operand, &wide) == 0 &&
+		wide.st_birthtimespec.tv_sec == 0 && wide.st_birthtimespec.tv_nsec == 0 &&
+		source_calls == 3 && copy_calls == 3,
+		"unavailable birth time reaches wide guest memory as documented zero");
+	memcpy(&expected_wide, &wide, sizeof(wide));
+	source_error = -EACCES;
+	check(darling_readonly_regular_stat64_guest(&source_operand, &wide) == -EACCES &&
+		memcmp(&wide, &expected_wide, sizeof(wide)) == 0 &&
+		source_calls == 4 && copy_calls == 3,
+		"source refusal is terminal before any guest copy");
+	source_error = 0;
+	source_values.inode = 0;
+	check(darling_readonly_regular_stat64_guest(&source_operand, &wide) == -EINVAL &&
+		memcmp(&wide, &expected_wide, sizeof(wide)) == 0 &&
+		source_calls == 5 && copy_calls == 3,
+		"projection refusal preserves guest output without native copy");
+	source_values = values();
+	if (darling_recorded_regular_stat_project64(&source_values, &expected_wide))
+		abort();
+	size_t page = (size_t)sysconf(_SC_PAGESIZE);
+	if (page < sizeof(wide))
+		abort();
+	unsigned char* memory = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE,
+		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (memory == MAP_FAILED)
+		abort();
+	memset(memory, 0x6d, 2 * page);
+	if (mprotect(memory + page, page, PROT_NONE))
+		abort();
+	check(darling_readonly_regular_stat64_guest(&source_operand, (struct stat64*)(memory + page)) == -EFAULT &&
+		source_calls == 6 && copy_calls == 4,
+		"inaccessible guest result is a native copyout fault");
+	check(darling_readonly_regular_stat64_guest(&source_operand, (struct stat64*)(memory + page - 16)) == -EFAULT &&
+		memcmp(memory + page - 16, &expected_wide, 16) == 0 &&
+		memory[page - 17] == 0x6d && source_calls == 7 && copy_calls == 5,
+		"positive short copy returns EFAULT, retains prefix and never retries");
+	if (mprotect(memory + page, page, PROT_READ | PROT_WRITE))
+		abort();
+	check(memory[page] == 0x6d && memory[page + sizeof(wide) - 17] == 0x6d,
+		"unwritten suffix remains unchanged after short copy");
+	if (munmap(memory, 2 * page))
+		abort();
+}
+
 int main(void)
 {
 	struct stat legacy, old;
@@ -118,6 +213,7 @@ int main(void)
 	check(darling_recorded_regular_stat_project(NULL, &legacy) == -EFAULT &&
 		darling_recorded_regular_stat_project64(&v, NULL) == -EFAULT,
 		"null internal storage refuses");
-	printf("recorded stat projection: %u checks, %u failures\n", checks, failures);
+	delivery_controls();
+	printf("recorded stat projection and delivery: %u checks, %u failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

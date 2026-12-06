@@ -23,6 +23,17 @@ not execution through the Mach-O guest, full SDK, ARM64, or 32-bit ABI. The
 The projection tuple now comes from the matching Server's shared private
 `darlingserver/recorded-regular-stat.h`. It is not an RPC wire format.
 
+## Private descriptor-stat delivery
+
+The dormant helper composes one existing selected regular-stat request, the
+existing checked projector, and one counted self-process copyout. It reports
+success only for a complete ABI object. Source or projection refusal never
+touches guest storage; a short copy reports EFAULT and does not roll back the
+written prefix. There is no public wrapper, fallback, or retry. The host
+controls use a controlled metadata source and the actual production copy
+primitive against writable and guard-page mappings; they are not an
+authenticated transport or Mach-O guest qualification.
+
 Run: `python3 darling/tests/recorded-stat/run-host.py cc /path/to/darlingserver`.
 
 Provenance: public XNU `bsd/sys/stat.h` and `bsd/sys/_types.h`, public
