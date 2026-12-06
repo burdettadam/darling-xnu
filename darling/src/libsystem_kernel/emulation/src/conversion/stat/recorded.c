@@ -20,11 +20,17 @@ static int validate(const struct darling_recorded_regular_stat* v,
 {
 	if (!v)
 		return -LINUX_EFAULT;
-	uint32_t required = wide ? DARLING_RECORDED_STAT_ALL : DARLING_RECORDED_STAT_BASE;
+	// Darwin stat(2) specifies a zero birth time when the filesystem does
+	// not provide one. Keep absence explicit in the transport; do not derive
+	// a synthetic value from ctime.
+	uint32_t required = DARLING_RECORDED_STAT_BASE;
 	if (v->present & ~DARLING_RECORDED_STAT_ALL)
 		return -LINUX_EINVAL;
 	if ((v->present & required) != required)
 		return -LINUX_ENODATA;
+	if (!(v->present & DARLING_RECORDED_STAT_BIRTH) &&
+		(v->birth.seconds || v->birth.nanoseconds))
+		return -LINUX_EINVAL;
 	if (!v->inode || v->permissions > 07777 || v->uid == UINT32_MAX ||
 		v->gid == UINT32_MAX || !v->block_size)
 		return -LINUX_EINVAL;
@@ -34,7 +40,8 @@ static int validate(const struct darling_recorded_regular_stat* v,
 	int result = check_time(v->access, time_width);
 	if (!result) result = check_time(v->modification, time_width);
 	if (!result) result = check_time(v->change, time_width);
-	if (!result && wide) result = check_time(v->birth, time_width);
+	if (!result && wide && (v->present & DARLING_RECORDED_STAT_BIRTH))
+		result = check_time(v->birth, time_width);
 	return result;
 }
 
