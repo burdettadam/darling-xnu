@@ -2,13 +2,16 @@
 
 The production converter consumes an explicitly complete, trusted guest-policy
 tuple and projects it into the selected Darwin legacy or wide public stat
-structure. It refuses missing source groups, unknown availability bits,
-invalid nanoseconds and unrepresentable inode, link, size or block fields.
-The wide layout requires explicit birth time; the legacy layout does not have
-that field. It preserves recorded UID/GID/mode, flags, generation and identity;
-it does not use the native descriptor, current caller credentials or guess
-missing fields. Only regular files are supported. Failed conversions preserve
-the trusted output; no public wrapper or guest copyout is enabled.
+structure. It refuses missing required source groups, unknown availability
+bits, invalid nanoseconds and unrepresentable inode, link, size or block fields.
+The legacy layout has no birth-time field. The wide layout reports zero when
+the source availability mask says birth time is unavailable, matching the
+public XNU `bsd/man/man2/stat.2` contract; it never substitutes ctime. An
+unavailable birth field must also carry zero transport values. It preserves
+recorded UID/GID/mode, flags, generation and identity; it does not use the
+native descriptor or current caller credentials. Only regular files are
+supported. Failed conversions preserve the trusted output; no public wrapper
+or guest copyout is enabled.
 
 The host test selects the public stat structure declarations from the pinned
 XNU header and maps their declared primitive types for Linux x86_64. It
