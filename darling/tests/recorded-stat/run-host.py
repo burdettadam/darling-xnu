@@ -12,6 +12,9 @@ import tempfile
 here = pathlib.Path(__file__).resolve().parent
 xnu = here.parents[2]
 emulation = here.parent.parent / "src/libsystem_kernel/emulation"
+server = pathlib.Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else xnu.parent / "darlingserver"
+if not (server / "include/darlingserver/recorded-regular-stat.h").is_file():
+    sys.exit("BLOCKED: matching Server projection header is required")
 if platform.system() != "Linux" or platform.machine() != "x86_64":
     sys.exit("BLOCKED: recorded stat fixture requires Linux x86_64")
 
@@ -66,6 +69,7 @@ with tempfile.TemporaryDirectory(prefix="darling-recorded-stat-") as temp:
     binary = work / "test"
     subprocess.run([sys.argv[1] if len(sys.argv) > 1 else "cc", "-std=gnu11",
                     "-Wall", "-Wextra", "-Werror", "-O1", "-I" + str(work / "include"),
+                    "-I" + str(server / "include"),
                     str(emulation / "src/conversion/stat/recorded.c"), str(here / "host.c"),
                     "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

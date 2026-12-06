@@ -17,7 +17,10 @@ field widths, explicit metadata, refusals and output preservation. This is
 not execution through the Mach-O guest, full SDK, ARM64, or 32-bit ABI. The
 32-bit timestamp check is implemented but not exercised by this host fixture.
 
-Run: `python3 darling/tests/recorded-stat/run-host.py cc`.
+The projection tuple now comes from the matching Server's shared private
+`darlingserver/recorded-regular-stat.h`. It is not an RPC wire format.
+
+Run: `python3 darling/tests/recorded-stat/run-host.py cc /path/to/darlingserver`.
 
 Provenance: public XNU `bsd/sys/stat.h` and `bsd/sys/_types.h`, public
 [Apple stat(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/stat.2.html),
