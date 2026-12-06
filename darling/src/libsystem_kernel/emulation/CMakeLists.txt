@@ -446,7 +446,14 @@ include_directories(
 	${CMAKE_SOURCE_DIR}/src/libsimple/include
 )
 
-add_darling_object_library(emulation ${emulation_sources})
+# Only the isolated signed initial-image test build opts in. Never add the
+# probe to emulation_dyld or the default production library.
+option(DARLING_TEST_READONLY_STAT_PROBE "Build fixed-path private stat investigation probe" OFF)
+set(readonly_stat_probe_sources)
+if(DARLING_TEST_READONLY_STAT_PROBE)
+	list(APPEND readonly_stat_probe_sources ../../../tests/recorded-stat/macho-probe.c)
+endif()
+add_darling_object_library(emulation ${emulation_sources} ${readonly_stat_probe_sources})
 add_darling_object_library(emulation_dyld ${emulation_sources})
 set_target_properties(emulation_dyld PROPERTIES COMPILE_FLAGS "-ffunction-sections -DVARIANT_DYLD")
 add_dependencies(emulation rtsig_h generate_dserver_rpc_wrappers)
