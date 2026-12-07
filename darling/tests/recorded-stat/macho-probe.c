@@ -1,6 +1,7 @@
 /* Test-only fixed-path probe, built solely by DARLING_TEST_READONLY_STAT_PROBE.
  * The authenticated lease, metadata and counted copyout are the existing
- * production implementations. No public syscall or privilege change. */
+ * production implementations, joined through the dormant fstat dispatcher.
+ * No public syscall or privilege change. */
 #if !defined(__aarch64__) && !defined(__arm64__)
 #define _DARWIN_NO_64_BIT_INODE
 #endif
@@ -37,13 +38,22 @@ int __darling_test_readonly_stat(void* output)
 		result = -LINUX_EIO;
 		goto cleanup;
 	}
-	result = darling_readonly_regular_stat_guest(&operand, &legacy);
+	/* An invalid caller descriptor must fail capture before delivery. */
+	if (darling_readonly_fstat_dispatch(-1, &legacy, 0) != -LINUX_EBADF ||
+		darling_readonly_fstat64_dispatch(-1, &wide, 0) != -LINUX_EBADF) {
+		result = -LINUX_EIO;
+		goto cleanup;
+	}
+
+	/* No native callback is supplied: this selected managed fixture must
+	 * classify and deliver through the dispatcher, never native fallback. */
+	result = darling_readonly_fstat_dispatch(operand.fd, &legacy, 0);
 	if (result)
 		goto cleanup;
 
 	/* Closing the first alias must not retire the open description. */
 	darling_readonly_release(&operand);
-	result = darling_readonly_regular_stat64_guest(&alias, &wide);
+	result = darling_readonly_fstat64_dispatch(alias.fd, &wide, 0);
 	if (result)
 		goto cleanup;
 	if (legacy.st_dev != wide.st_dev || legacy.st_ino != wide.st_ino ||
@@ -59,7 +69,7 @@ int __darling_test_readonly_stat(void* output)
 
 	/* Keep the actual guest output, including inaccessible and partial
 	 * guard-page destinations, on the same production delivery path. */
-	result = darling_readonly_regular_stat64_guest(&alias, (darling_stat64_t*)output);
+	result = darling_readonly_fstat64_dispatch(alias.fd, (darling_stat64_t*)output, 0);
 cleanup:
 	darling_readonly_release(&alias);
 	darling_readonly_release(&operand);

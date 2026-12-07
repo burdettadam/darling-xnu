@@ -17,4 +17,19 @@ int darling_readonly_regular_stat_guest(const struct darling_readonly_operand* o
 int darling_readonly_regular_stat64_guest(const struct darling_readonly_operand* operand,
 	darling_stat64_t* output);
 
+/* Dormant descriptor dispatcher for an explicitly selected caller. Capture and
+ * classify the fd once, then retain it for either route. Native callbacks use
+ * only the retained fd and return negative Linux errno; they are responsible
+ * for native ABI conversion and guest copyout. A NULL callback refuses the
+ * native route with -EOPNOTSUPP. A failed classification or managed operation
+ * is terminal, never native fallback. The dispatcher always releases its
+ * retained operand. Public wrappers remain unchanged. */
+typedef int (*darling_native_stat_guest_fn)(int retained_fd, struct stat* output);
+typedef int (*darling_native_stat64_guest_fn)(int retained_fd, darling_stat64_t* output);
+
+int darling_readonly_fstat_dispatch(int fd, struct stat* output,
+	darling_native_stat_guest_fn native_stat);
+int darling_readonly_fstat64_dispatch(int fd, darling_stat64_t* output,
+	darling_native_stat64_guest_fn native_stat);
+
 #endif

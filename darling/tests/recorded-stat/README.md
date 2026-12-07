@@ -42,3 +42,15 @@ and Darling's existing conversion/stat/types.h and layout selection. No
 third-party implementation copying or restricted material. This converter
 does not decide guest device assignment, inode lifetime, timestamp or
 allocation policy, nor equate record content revision with st_gen.
+
+## Dormant descriptor dispatch
+
+The typed legacy/wide dispatcher composes the existing capture/classification,
+private managed projection and copyout with an explicit native callback.
+It passes only the retained fd to that callback and releases the operand
+once after either route or refusal. Missing native handling is unsupported,
+not an authorization or metadata fallback. The host controls use a controlled
+capture/route fixture to test dispatch and lifetime; the real capture adapter
+has separate native and isolated Mach-O controls. Public wrappers are unchanged.
+Native BPF descriptor alias handling, normal startup and older peers, and
+complete public path/device/directory routing require further qualification.
