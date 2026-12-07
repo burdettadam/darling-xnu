@@ -7,20 +7,63 @@
 #include <sys/stat.h>
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
+#include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/stat/readonly_guest_stat.h>
+
+#define SAME_TIME(field) (legacy.st_##field##timespec.tv_sec == wide.st_##field##timespec.tv_sec && \
+	legacy.st_##field##timespec.tv_nsec == wide.st_##field##timespec.tv_nsec)
 
 VISIBLE
 int __darling_test_readonly_stat(void* output)
 {
 	static const char path[] = "/private/config";
 	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+	struct darling_readonly_operand alias = DARLING_READONLY_OPERAND_INITIALIZER;
 	struct darling_readonly_metadata metadata;
+	struct stat legacy;
+	darling_stat64_t wide;
 	int result = darling_readonly_open_absolute_policy(path, sizeof(path) - 1,
 		DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW, &operand, &metadata);
 	if (result)
-		return errno_linux_to_bsd(result);
-	result = darling_readonly_regular_stat64_guest(&operand, (darling_stat64_t*)output);
+		goto cleanup;
+
+	/* Exercise the real retained-descriptor classifier, not a fabricated
+	 * operand or an independent reopen of the path. */
+	result = darling_readonly_acquire(operand.fd, &alias);
+	if (result)
+		goto cleanup;
+	if (alias.fd == operand.fd || alias.route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED) {
+		result = -LINUX_EIO;
+		goto cleanup;
+	}
+	result = darling_readonly_regular_stat_guest(&operand, &legacy);
+	if (result)
+		goto cleanup;
+
+	/* Closing the first alias must not retire the open description. */
+	darling_readonly_release(&operand);
+	result = darling_readonly_regular_stat64_guest(&alias, &wide);
+	if (result)
+		goto cleanup;
+	if (legacy.st_dev != wide.st_dev || legacy.st_ino != wide.st_ino ||
+		legacy.st_mode != wide.st_mode || legacy.st_nlink != wide.st_nlink ||
+		legacy.st_uid != wide.st_uid || legacy.st_gid != wide.st_gid ||
+		legacy.st_rdev != wide.st_rdev || legacy.st_size != wide.st_size ||
+		legacy.st_blocks != wide.st_blocks || legacy.st_blksize != wide.st_blksize ||
+		legacy.st_flags != wide.st_flags || legacy.st_gen != wide.st_gen ||
+		!SAME_TIME(a) || !SAME_TIME(m) || !SAME_TIME(c)) {
+		result = -LINUX_EIO;
+		goto cleanup;
+	}
+
+	/* Keep the actual guest output, including inaccessible and partial
+	 * guard-page destinations, on the same production delivery path. */
+	result = darling_readonly_regular_stat64_guest(&alias, (darling_stat64_t*)output);
+cleanup:
+	darling_readonly_release(&alias);
 	darling_readonly_release(&operand);
 	return result ? errno_linux_to_bsd(result) : 0;
 }
+
+#undef SAME_TIME
