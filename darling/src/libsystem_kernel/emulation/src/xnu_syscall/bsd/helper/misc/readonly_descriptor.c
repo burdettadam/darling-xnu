@@ -98,6 +98,53 @@ void darling_readonly_release(struct darling_readonly_operand* operand)
 		native_close(fd);
 }
 
+/* Own retained on entry. Classification is the same for raw capture and
+ * a private capture provider that has already retained its native object. */
+static int classify_retained(int retained, struct darling_readonly_operand* operand)
+{
+	int result;
+	uint32_t route = UINT32_MAX;
+	result = darling_readonly_probe();
+	if (result == 0)
+		result = dserver_rpc_readonly_filesystem_classify(retained, &route);
+	if (result == 0 && route != DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE &&
+		route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
+		result = -LINUX_EBADMSG;
+	if (result != 0) {
+		native_close(retained);
+		return result < 0 ? result : -LINUX_EBADMSG;
+	}
+	operand->fd = retained;
+	operand->route = route;
+	return 0;
+}
+
+int darling_readonly_adopt_retained(int* owned_fd, struct darling_readonly_operand* operand)
+{
+	int result = empty_operand(operand);
+	if (result < 0)
+		return result;
+	if (!owned_fd)
+		return -LINUX_EFAULT;
+	if (*owned_fd < 0)
+		return -LINUX_EBADF;
+
+	/* Consume before any RPC: the caller no longer owns this alias on
+	 * either success or failure. A flagless capture cannot be repaired. */
+	int retained = *owned_fd;
+	*owned_fd = -1;
+	long flags = native_fcntl(retained, LINUX_F_GETFD, 0);
+	if (flags < 0) {
+		native_close(retained);
+		return (int)flags;
+	}
+	if (!(flags & FD_CLOEXEC)) {
+		native_close(retained);
+		return -LINUX_EBADMSG;
+	}
+	return classify_retained(retained, operand);
+}
+
 int darling_readonly_acquire(int fd, struct darling_readonly_operand* operand)
 {
 	int result = empty_operand(operand);
@@ -109,20 +156,7 @@ int darling_readonly_acquire(int fd, struct darling_readonly_operand* operand)
 	long retained = native_fcntl(fd, LINUX_F_DUPFD_CLOEXEC, 0);
 	if (retained < 0)
 		return (int)retained;
-	uint32_t route = UINT32_MAX;
-	result = darling_readonly_probe();
-	if (result == 0)
-		result = dserver_rpc_readonly_filesystem_classify((int)retained, &route);
-	if (result == 0 && route != DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE &&
-		route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
-		result = -LINUX_EBADMSG;
-	if (result != 0) {
-		native_close((int)retained);
-		return result < 0 ? result : -LINUX_EBADMSG;
-	}
-	operand->fd = (int)retained;
-	operand->route = route;
-	return 0;
+	return classify_retained((int)retained, operand);
 }
 
 static int open_arguments(uint32_t final_symlink,

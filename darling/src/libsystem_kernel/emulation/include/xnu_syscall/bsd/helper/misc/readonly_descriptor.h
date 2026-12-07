@@ -44,6 +44,15 @@ struct darling_readonly_description {
  */
 int darling_readonly_probe(void);
 int darling_readonly_acquire(int fd, struct darling_readonly_operand* operand);
+/* Adopt an already owned, private CLOEXEC alias from a capture provider.
+ * This is trusted internal storage, not a guest descriptor number or a
+ * routing override. Invalid arguments (including an occupied operand)
+ * leave ownership unchanged. With an empty operand and nonnegative fd,
+ * consumes *owned_fd (sets it to -1) before validation/classification;
+ * failure closes it, success publishes that exact fd with its authenticated
+ * route. No second duplicate, flag repair, native fallback or retry.
+ * Caller must keep the fd private and owned until this transfer. */
+int darling_readonly_adopt_retained(int* owned_fd, struct darling_readonly_operand* operand);
 int darling_readonly_open_absolute(const char* path, size_t length,
 	struct darling_readonly_operand* operand, struct darling_readonly_metadata* metadata);
 /* The original open follows the final symlink through its unchanged RPC. This

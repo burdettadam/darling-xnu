@@ -383,6 +383,74 @@ static void native_controls(void)
     close(ordinary_pipe[0]); close(ordinary_pipe[1]); close(original); close(replacement);
 }
 
+static void retained_adoption_controls(void)
+{
+    char first[] = "/tmp/darling-readonly-adopt-first-XXXXXX";
+    char second[] = "/tmp/darling-readonly-adopt-second-XXXXXX";
+    int original = mkstemp(first), replacement = mkstemp(second);
+    if (original < 0 || replacement < 0 || unlink(first) || unlink(second) ||
+        write(original, "old", 3) != 3 || write(replacement, "new", 3) != 3)
+        abort();
+    struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+    int owned = fcntl(original, F_DUPFD_CLOEXEC, 0);
+    if (owned < 0) abort();
+    const int captured = owned;
+    replace_fd = original; replacement_fd = replacement;
+    check(darling_readonly_adopt_retained(&owned, &operand) == 0 &&
+        owned == -1 && operand.fd == captured &&
+        operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE,
+        "adoption authenticates and transfers the exact captured alias without a second duplicate");
+    char value[3];
+    check(pread(operand.fd, value, sizeof(value), 0) == 3 && !memcmp(value, "old", 3) &&
+        pread(original, value, sizeof(value), 0) == 3 && !memcmp(value, "new", 3),
+        "capture-provider identity survives original-number replacement during negotiation");
+    owned = fcntl(original, F_DUPFD_CLOEXEC, 0);
+    if (owned < 0) abort();
+    int unconsumed = owned;
+    unsigned before = status_calls;
+    check(darling_readonly_adopt_retained(&owned, &operand) == -EINVAL &&
+        owned == unconsumed && operand.fd == captured && status_calls == before &&
+        fcntl(owned, F_GETFD) >= 0,
+        "occupied output rejects transfer without consuming either alias");
+    darling_readonly_release(&operand);
+    check(fcntl(captured, F_GETFD) < 0 && errno == EBADF,
+        "released adopted alias is closed");
+    before = close_calls;
+    capabilities = 7;
+    unsigned prior_classify = classify_calls;
+    check(darling_readonly_adopt_retained(&owned, &operand) == -EOPNOTSUPP &&
+        owned == -1 && operand.fd == -1 && operand.route == UINT32_MAX &&
+        classify_calls == prior_classify && close_calls == before + 1 &&
+        fcntl(unconsumed, F_GETFD) < 0 && errno == EBADF,
+        "older peer refuses transfer before classification and closes the consumed alias");
+    capabilities = DSERVER_READONLY_FILESYSTEM_CAPABILITIES;
+
+    owned = dup(original);
+    if (owned < 0) abort();
+    int flagless = owned;
+    before = status_calls;
+    check(darling_readonly_adopt_retained(&owned, &operand) == -EBADMSG &&
+        owned == -1 && operand.fd == -1 && status_calls == before &&
+        fcntl(flagless, F_GETFD) < 0 && errno == EBADF,
+        "flagless provider capture is closed without flag repair or an RPC");
+    owned = fcntl(original, F_DUPFD_CLOEXEC, 0);
+    if (owned < 0) abort();
+    int refused = owned;
+    classify_error = -ENXIO;
+    before = close_calls;
+    check(darling_readonly_adopt_retained(&owned, &operand) == -ENXIO &&
+        owned == -1 && operand.fd == -1 && operand.route == UINT32_MAX &&
+        close_calls == before + 1 && fcntl(refused, F_GETFD) < 0 && errno == EBADF,
+        "classification failure closes exactly the transferred descriptor");
+    classify_error = 0;
+    before = status_calls;
+    check(darling_readonly_adopt_retained(&owned, &operand) == -EBADF &&
+        darling_readonly_adopt_retained(NULL, &operand) == -EFAULT &&
+        status_calls == before, "absent captures never start negotiation");
+    darling_readonly_release(&operand);
+    close(original); close(replacement);
+}
+
 static void open_controls(void)
 {
     struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
@@ -1032,6 +1100,7 @@ static void regular_stat_controls(void)
 int main(void)
 {
     native_controls();
+    retained_adoption_controls();
     open_controls();
     operation_controls();
     guest_delivery_controls();

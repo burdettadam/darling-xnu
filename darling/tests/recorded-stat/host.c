@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/stat/readonly_guest_stat.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
 
 _Static_assert(sizeof(struct stat) == 120 && sizeof(struct stat64) == 144,
 	"selected x86_64 legacy and wide public stat layouts");
@@ -74,18 +75,34 @@ static void refuse_both(struct darling_recorded_regular_stat v, int expected, co
 static struct darling_recorded_regular_stat source_values;
 static unsigned source_calls, copy_calls;
 static int source_error;
-static int capture_error, native_error;
-static unsigned captures, releases, native_calls;
+static int capture_error, adopt_error, native_error, capture_bpf;
+static unsigned captures, adoptions, releases, native_calls;
 static uint32_t captured_route;
 static const struct darling_readonly_operand* live_operand;
 
-int darling_readonly_acquire(int fd, struct darling_readonly_operand* operand)
+/* Controlled capture and authentication boundaries. The retained-fd adapter
+ * and actual cookie capture are exercised independently in their own suites. */
+long bpf_device_capture_stat(int fd, struct bpf_stat_snapshot* snapshot)
 {
 	++captures;
-	if (fd != 19 || operand->fd != -1 || operand->route != UINT32_MAX || live_operand)
+	if (fd != 19 || !snapshot || live_operand)
 		abort();
 	if (capture_error)
 		return capture_error;
+	*snapshot = (struct bpf_stat_snapshot){ .is_bpf = capture_bpf,
+		.mode = capture_bpf ? 0020600 : 0, .rdev = capture_bpf ? 17 : 0 };
+	return 27;
+}
+
+int darling_readonly_adopt_retained(int* owned_fd, struct darling_readonly_operand* operand)
+{
+	++adoptions;
+	if (!owned_fd || *owned_fd != 27 || operand->fd != -1 ||
+		operand->route != UINT32_MAX || live_operand)
+		abort();
+	*owned_fd = -1;
+	if (adopt_error)
+		return adopt_error;
 	operand->fd = 27;
 	operand->route = captured_route;
 	live_operand = operand;
@@ -189,20 +206,26 @@ static void delivery_controls(void)
 
 /* The native callback is deliberately a fixture, not a native stat
  * implementation. It must run while the retained descriptor is live. */
-static int native_legacy(int fd, struct stat* output)
+static int native_legacy(int fd, const struct bpf_stat_snapshot* snapshot, struct stat* output)
 {
 	++native_calls;
 	if (!live_operand || fd != 27 || fd != live_operand->fd ||
-		live_operand->route != DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE || !output)
+		live_operand->route != DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE || !output ||
+		!snapshot || snapshot->is_bpf != capture_bpf ||
+		snapshot->mode != (capture_bpf ? 0020600u : 0u) ||
+		snapshot->rdev != (capture_bpf ? 17 : 0))
 		abort();
 	return native_error;
 }
 
-static int native_wide(int fd, struct stat64* output)
+static int native_wide(int fd, const struct bpf_stat_snapshot* snapshot, struct stat64* output)
 {
 	++native_calls;
 	if (!live_operand || fd != 27 || fd != live_operand->fd ||
-		live_operand->route != DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE || !output)
+		live_operand->route != DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE || !output ||
+		!snapshot || snapshot->is_bpf != capture_bpf ||
+		snapshot->mode != (capture_bpf ? 0020600u : 0u) ||
+		snapshot->rdev != (capture_bpf ? 17 : 0))
 		abort();
 	return native_error;
 }
@@ -268,6 +291,35 @@ static void dispatch_controls(void)
 		captures == 10 && releases == 9 && !live_operand &&
 		source_calls == 5 && copy_calls == prior_copies && native_calls == 2,
 		"invalid classified route defensively refuses both dispatches");
+	check(adoptions == 9, "only successful captures transfer exactly one alias");
+	captured_route = DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE;
+	capture_bpf = 1;
+	native_error = 0;
+	check(darling_readonly_fstat_dispatch(19, &legacy, native_legacy) == 0 &&
+		darling_readonly_fstat64_dispatch(19, &wide, native_wide) == 0 &&
+		captures == 12 && adoptions == 11 && releases == 11 &&
+		native_calls == 4 && !live_operand,
+		"authenticated native callbacks receive the retained BPF snapshot for both ABIs");
+	check(darling_readonly_fstat64_dispatch(19, &wide, NULL) == -EOPNOTSUPP &&
+		captures == 13 && adoptions == 12 && releases == 12 &&
+		native_calls == 4 && !live_operand,
+		"missing BPF-aware callback fails closed");
+	captured_route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
+	check(darling_readonly_fstat_dispatch(19, &legacy, native_legacy) == -EBADMSG &&
+		captures == 14 && adoptions == 13 && releases == 13 &&
+		native_calls == 4 && source_calls == 5 && copy_calls == prior_copies && !live_operand,
+		"BPF snapshot cannot override the authenticated managed route");
+	adopt_error = -EACCES;
+	check(darling_readonly_fstat64_dispatch(19, &wide, native_wide) == -EACCES &&
+		captures == 15 && adoptions == 14 && releases == 13 &&
+		native_calls == 4 && source_calls == 5 && copy_calls == prior_copies && !live_operand,
+		"authentication refusal is terminal even with a BPF identity");
+	adopt_error = 0;
+	capture_error = -EOPNOTSUPP;
+	check(darling_readonly_fstat_dispatch(19, &legacy, native_legacy) == -EOPNOTSUPP &&
+		captures == 16 && adoptions == 14 && releases == 13 &&
+		native_calls == 4 && source_calls == 5 && copy_calls == prior_copies && !live_operand,
+		"unrecognized packet capture cannot enter classification or delivery");
 }
 
 int main(void)

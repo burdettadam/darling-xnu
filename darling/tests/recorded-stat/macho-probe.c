@@ -16,6 +16,7 @@
 #include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/stat/readonly_guest_stat.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
 
 #define SAME_TIME(field) (legacy.st_##field##timespec.tv_sec == wide.st_##field##timespec.tv_sec && \
 	legacy.st_##field##timespec.tv_nsec == wide.st_##field##timespec.tv_nsec)
@@ -88,8 +89,10 @@ cleanup:
  * counted guest copyout. The existing sys_fstat helpers return Darwin errno;
  * this test treats any native observation failure as EIO, not a generic
  * Linux-to-Darwin error roundtrip. No public callback or BPF support claimed. */
-static int native_pipe_stat(int fd, struct stat* output)
+static int native_pipe_stat(int fd, const struct bpf_stat_snapshot* snapshot, struct stat* output)
 {
+	if (!snapshot || snapshot->is_bpf)
+		return -LINUX_EOPNOTSUPP;
 	struct stat candidate;
 	__builtin_memset(&candidate, 0, sizeof(candidate));
 	if (sys_fstat(fd, &candidate) || !S_ISFIFO(candidate.st_mode))
@@ -98,8 +101,10 @@ static int native_pipe_stat(int fd, struct stat* output)
 	return count < 0 ? (int)count : ((size_t)count == sizeof(candidate) ? 0 : -LINUX_EFAULT);
 }
 
-static int native_pipe_stat64(int fd, darling_stat64_t* output)
+static int native_pipe_stat64(int fd, const struct bpf_stat_snapshot* snapshot, darling_stat64_t* output)
 {
+	if (!snapshot || snapshot->is_bpf)
+		return -LINUX_EOPNOTSUPP;
 	darling_stat64_t candidate;
 	__builtin_memset(&candidate, 0, sizeof(candidate));
 	if (sys_fstat64(fd, &candidate) || !S_ISFIFO(candidate.st_mode))
