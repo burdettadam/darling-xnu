@@ -7,6 +7,11 @@
 #endif
 #include <sys/stat.h>
 #include <darling/emulation/common/base.h>
+#include <darling/emulation/common/user_memory.h>
+#include <darling/emulation/conversion/fcntl/open.h>
+#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/stat/fstat.h>
+#include <darlingserver/rpc.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
@@ -77,3 +82,107 @@ cleanup:
 }
 
 #undef SAME_TIME
+
+/* Test-only native callbacks for the selected, authenticated ordinary pipe.
+ * Reuse the current native stat converters with trusted zeroed storage, then
+ * counted guest copyout. The existing sys_fstat helpers return Darwin errno;
+ * this test treats any native observation failure as EIO, not a generic
+ * Linux-to-Darwin error roundtrip. No public callback or BPF support claimed. */
+static int native_pipe_stat(int fd, struct stat* output)
+{
+	struct stat candidate;
+	__builtin_memset(&candidate, 0, sizeof(candidate));
+	if (sys_fstat(fd, &candidate) || !S_ISFIFO(candidate.st_mode))
+		return -LINUX_EIO;
+	long count = darling_copyout_counted(output, &candidate, sizeof(candidate));
+	return count < 0 ? (int)count : (count == sizeof(candidate) ? 0 : -LINUX_EFAULT);
+}
+
+static int native_pipe_stat64(int fd, darling_stat64_t* output)
+{
+	darling_stat64_t candidate;
+	__builtin_memset(&candidate, 0, sizeof(candidate));
+	if (sys_fstat64(fd, &candidate) || !S_ISFIFO(candidate.st_mode))
+		return -LINUX_EIO;
+	long count = darling_copyout_counted(output, &candidate, sizeof(candidate));
+	return count < 0 ? (int)count : (count == sizeof(candidate) ? 0 : -LINUX_EFAULT);
+}
+
+static void close_test_fd(int* fd)
+{
+	if (*fd >= 0)
+		LINUX_SYSCALL(__NR_close, *fd);
+	*fd = -1;
+}
+
+VISIBLE
+int __darling_test_native_fstat(void)
+{
+	int owned[2] = { -1, -1 }, unowned[2] = { -1, -1 };
+	struct darling_readonly_operand alias = DARLING_READONLY_OPERAND_INITIALIZER;
+	struct stat legacy;
+	darling_stat64_t wide, writer, untouched;
+	int result = darling_readonly_probe();
+	if (result)
+		goto cleanup;
+	result = dserver_rpc_native_pipe_create(&owned[0], &owned[1]);
+	if (result)
+		goto cleanup;
+	if (owned[0] < 0 || owned[1] < 0 || owned[0] == owned[1]) {
+		result = -LINUX_EIO;
+		goto cleanup;
+	}
+	result = darling_readonly_acquire(owned[0], &alias);
+	if (result)
+		goto cleanup;
+	if (alias.fd == owned[0] || alias.route != DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE) {
+		result = -LINUX_EIO;
+		goto cleanup;
+	}
+	result = darling_readonly_fstat_dispatch(owned[0], &legacy, native_pipe_stat);
+	if (result)
+		goto cleanup;
+	close_test_fd(&owned[0]);
+	result = darling_readonly_fstat64_dispatch(alias.fd, &wide, native_pipe_stat64);
+	if (result)
+		goto cleanup;
+	result = darling_readonly_fstat64_dispatch(owned[1], &writer, native_pipe_stat64);
+	if (result)
+		goto cleanup;
+	if (!S_ISFIFO(legacy.st_mode) || !S_ISFIFO(wide.st_mode) ||
+		!S_ISFIFO(writer.st_mode) || !wide.st_ino ||
+		legacy.st_ino != (__typeof__(legacy.st_ino))wide.st_ino ||
+		legacy.st_dev != wide.st_dev || writer.st_dev != wide.st_dev ||
+		writer.st_ino != wide.st_ino || legacy.st_mode != wide.st_mode ||
+		writer.st_mode != wide.st_mode || legacy.st_uid != wide.st_uid ||
+		legacy.st_gid != wide.st_gid) {
+		result = -LINUX_EIO;
+		goto cleanup;
+	}
+
+	/* Native routing requires an explicit callback. A callback-free native
+	 * result or unregistered FIFO must leave the output untouched. */
+	__builtin_memset(&untouched, 0, sizeof(untouched));
+	untouched.st_ino = 123;
+	untouched.st_size = 456;
+	if (darling_readonly_fstat64_dispatch(alias.fd, &untouched, 0) != -LINUX_EOPNOTSUPP ||
+		untouched.st_ino != 123 || untouched.st_size != 456 ||
+		darling_readonly_fstat64_dispatch(alias.fd, 0, native_pipe_stat64) != -LINUX_EFAULT) {
+		result = -LINUX_EIO;
+		goto cleanup;
+	}
+	result = (int)LINUX_SYSCALL(__NR_pipe2, unowned, LINUX_O_CLOEXEC);
+	if (result)
+		goto cleanup;
+	if (darling_readonly_fstat64_dispatch(unowned[0], &untouched, native_pipe_stat64) != -LINUX_EBADF ||
+		untouched.st_ino != 123 || untouched.st_size != 456)
+		result = -LINUX_EIO;
+
+cleanup:
+	darling_readonly_release(&alias);
+	close_test_fd(&owned[0]);
+	close_test_fd(&owned[1]);
+	close_test_fd(&unowned[0]);
+	close_test_fd(&unowned[1]);
+	return result ? errno_linux_to_bsd(result) : 0;
+}
