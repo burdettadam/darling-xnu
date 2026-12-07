@@ -74,6 +74,33 @@ static void refuse_both(struct darling_recorded_regular_stat v, int expected, co
 static struct darling_recorded_regular_stat source_values;
 static unsigned source_calls, copy_calls;
 static int source_error;
+static int capture_error, native_error;
+static unsigned captures, releases, native_calls;
+static uint32_t captured_route;
+static const struct darling_readonly_operand* live_operand;
+
+int darling_readonly_acquire(int fd, struct darling_readonly_operand* operand)
+{
+	++captures;
+	if (fd != 19 || operand->fd != -1 || operand->route != UINT32_MAX || live_operand)
+		abort();
+	if (capture_error)
+		return capture_error;
+	operand->fd = 27;
+	operand->route = captured_route;
+	live_operand = operand;
+	return 0;
+}
+
+void darling_readonly_release(struct darling_readonly_operand* operand)
+{
+	if (live_operand != operand || operand->fd != 27)
+		abort();
+	++releases;
+	live_operand = NULL;
+	operand->fd = -1;
+	operand->route = UINT32_MAX;
+}
 static const struct darling_readonly_operand source_operand = {
 	.fd = 7, .route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED
 };
@@ -82,7 +109,9 @@ int darling_readonly_regular_stat(const struct darling_readonly_operand* operand
 	struct darling_recorded_regular_stat* output)
 {
 	++source_calls;
-	if (operand != &source_operand)
+	if (operand != &source_operand &&
+		(operand != live_operand || operand->fd != 27 ||
+		 operand->route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED))
 		return -EBADF;
 	if (source_error)
 		return source_error;
@@ -158,6 +187,89 @@ static void delivery_controls(void)
 		abort();
 }
 
+/* The native callback is deliberately a fixture, not a native stat
+ * implementation. It must run while the retained descriptor is live. */
+static int native_legacy(int fd, struct stat* output)
+{
+	++native_calls;
+	if (!live_operand || fd != 27 || fd != live_operand->fd ||
+		live_operand->route != DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE || !output)
+		abort();
+	return native_error;
+}
+
+static int native_wide(int fd, struct stat64* output)
+{
+	++native_calls;
+	if (!live_operand || fd != 27 || fd != live_operand->fd ||
+		live_operand->route != DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE || !output)
+		abort();
+	return native_error;
+}
+
+static void dispatch_controls(void)
+{
+	struct stat legacy, expected_legacy;
+	struct stat64 wide, expected_wide;
+	source_values = values();
+	source_calls = copy_calls = 0;
+	if (darling_recorded_regular_stat_project(&source_values, &expected_legacy) ||
+		darling_recorded_regular_stat_project64(&source_values, &expected_wide))
+		abort();
+	captured_route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
+	check(darling_readonly_fstat_dispatch(19, &legacy, native_legacy) == 0 &&
+		memcmp(&legacy, &expected_legacy, sizeof(legacy)) == 0 &&
+		darling_readonly_fstat64_dispatch(19, &wide, native_wide) == 0 &&
+		memcmp(&wide, &expected_wide, sizeof(wide)) == 0 &&
+		captures == 2 && releases == 2 && !live_operand &&
+		source_calls == 2 && copy_calls == 2 && native_calls == 0,
+		"managed dispatch retains one classified alias per ABI and releases it");
+	source_error = -EACCES;
+	check(darling_readonly_fstat64_dispatch(19, &wide, native_wide) == -EACCES &&
+		memcmp(&wide, &expected_wide, sizeof(wide)) == 0 &&
+		captures == 3 && releases == 3 && !live_operand &&
+		source_calls == 3 && copy_calls == 2 && native_calls == 0,
+		"managed refusal releases alias and never dispatches native");
+	source_error = 0;
+	source_values.inode = 0;
+	check(darling_readonly_fstat_dispatch(19, &legacy, native_legacy) == -EINVAL &&
+		memcmp(&legacy, &expected_legacy, sizeof(legacy)) == 0 &&
+		captures == 4 && releases == 4 && !live_operand &&
+		source_calls == 4 && copy_calls == 2 && native_calls == 0,
+		"projection refusal releases alias without native dispatch or copy");
+	source_values = values();
+	check(darling_readonly_fstat64_dispatch(19, NULL, native_wide) == -EFAULT &&
+		captures == 5 && releases == 5 && !live_operand &&
+		source_calls == 5 && native_calls == 0,
+		"guest copyout fault releases alias without fallback");
+	unsigned prior_copies = copy_calls;
+	capture_error = -EBADF;
+	check(darling_readonly_fstat_dispatch(19, &legacy, native_legacy) == -EBADF &&
+		captures == 6 && releases == 5 && !live_operand &&
+		source_calls == 5 && copy_calls == prior_copies && native_calls == 0,
+		"failed acquisition owns no alias and performs no dispatch");
+	capture_error = 0;
+	captured_route = DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE;
+	check(darling_readonly_fstat_dispatch(19, &legacy, native_legacy) == 0 &&
+		captures == 7 && releases == 6 && !live_operand &&
+		source_calls == 5 && copy_calls == prior_copies && native_calls == 1,
+		"explicit native route dispatches only the retained fd");
+	native_error = -EIO;
+	check(darling_readonly_fstat64_dispatch(19, &wide, native_wide) == -EIO &&
+		captures == 8 && releases == 7 && !live_operand &&
+		source_calls == 5 && copy_calls == prior_copies && native_calls == 2,
+		"native callback refusal releases alias without managed dispatch");
+	check(darling_readonly_fstat64_dispatch(19, &wide, NULL) == -EOPNOTSUPP &&
+		captures == 9 && releases == 8 && !live_operand &&
+		source_calls == 5 && copy_calls == prior_copies && native_calls == 2,
+		"unimplemented native route fails closed and releases alias");
+	captured_route = UINT32_MAX;
+	check(darling_readonly_fstat_dispatch(19, &legacy, native_legacy) == -EBADMSG &&
+		captures == 10 && releases == 9 && !live_operand &&
+		source_calls == 5 && copy_calls == prior_copies && native_calls == 2,
+		"invalid classified route defensively refuses both dispatches");
+}
+
 int main(void)
 {
 	struct stat legacy, old;
@@ -214,6 +326,7 @@ int main(void)
 		darling_recorded_regular_stat_project64(&v, NULL) == -EFAULT,
 		"null internal storage refuses");
 	delivery_controls();
+	dispatch_controls();
 	printf("recorded stat projection and delivery: %u checks, %u failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

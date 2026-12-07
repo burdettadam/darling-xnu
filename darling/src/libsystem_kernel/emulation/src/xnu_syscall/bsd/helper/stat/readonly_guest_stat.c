@@ -40,3 +40,37 @@ int darling_readonly_regular_stat64_guest(const struct darling_readonly_operand*
 	result = darling_recorded_regular_stat_project64(&values, &candidate);
 	return result ? result : copy_stat(output, &candidate, sizeof(candidate));
 }
+
+int darling_readonly_fstat_dispatch(int fd, struct stat* output,
+	darling_native_stat_guest_fn native_stat)
+{
+	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+	int result = darling_readonly_acquire(fd, &operand);
+	if (result)
+		return result;
+	if (operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
+		result = darling_readonly_regular_stat_guest(&operand, output);
+	else if (operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE)
+		result = native_stat ? native_stat(operand.fd, output) : -LINUX_EOPNOTSUPP;
+	else
+		result = -LINUX_EBADMSG;
+	darling_readonly_release(&operand);
+	return result;
+}
+
+int darling_readonly_fstat64_dispatch(int fd, darling_stat64_t* output,
+	darling_native_stat64_guest_fn native_stat)
+{
+	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+	int result = darling_readonly_acquire(fd, &operand);
+	if (result)
+		return result;
+	if (operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
+		result = darling_readonly_regular_stat64_guest(&operand, output);
+	else if (operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE)
+		result = native_stat ? native_stat(operand.fd, output) : -LINUX_EOPNOTSUPP;
+	else
+		result = -LINUX_EBADMSG;
+	darling_readonly_release(&operand);
+	return result;
+}
