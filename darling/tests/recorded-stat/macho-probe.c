@@ -95,7 +95,7 @@ static int native_pipe_stat(int fd, struct stat* output)
 	if (sys_fstat(fd, &candidate) || !S_ISFIFO(candidate.st_mode))
 		return -LINUX_EIO;
 	long count = darling_copyout_counted(output, &candidate, sizeof(candidate));
-	return count < 0 ? (int)count : (count == sizeof(candidate) ? 0 : -LINUX_EFAULT);
+	return count < 0 ? (int)count : ((size_t)count == sizeof(candidate) ? 0 : -LINUX_EFAULT);
 }
 
 static int native_pipe_stat64(int fd, darling_stat64_t* output)
@@ -105,7 +105,7 @@ static int native_pipe_stat64(int fd, darling_stat64_t* output)
 	if (sys_fstat64(fd, &candidate) || !S_ISFIFO(candidate.st_mode))
 		return -LINUX_EIO;
 	long count = darling_copyout_counted(output, &candidate, sizeof(candidate));
-	return count < 0 ? (int)count : (count == sizeof(candidate) ? 0 : -LINUX_EFAULT);
+	return count < 0 ? (int)count : ((size_t)count == sizeof(candidate) ? 0 : -LINUX_EFAULT);
 }
 
 static void close_test_fd(int* fd)
