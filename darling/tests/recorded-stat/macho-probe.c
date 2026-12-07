@@ -84,35 +84,6 @@ cleanup:
 
 #undef SAME_TIME
 
-/* Test-only native callbacks for the selected, authenticated ordinary pipe.
- * Reuse the current native stat converters with trusted zeroed storage, then
- * counted guest copyout. The existing sys_fstat helpers return Darwin errno;
- * this test treats any native observation failure as EIO, not a generic
- * Linux-to-Darwin error roundtrip. No public callback or BPF support claimed. */
-static int native_pipe_stat(int fd, const struct bpf_stat_snapshot* snapshot, struct stat* output)
-{
-	if (!snapshot || snapshot->is_bpf)
-		return -LINUX_EOPNOTSUPP;
-	struct stat candidate;
-	__builtin_memset(&candidate, 0, sizeof(candidate));
-	if (sys_fstat(fd, &candidate) || !S_ISFIFO(candidate.st_mode))
-		return -LINUX_EIO;
-	long count = darling_copyout_counted(output, &candidate, sizeof(candidate));
-	return count < 0 ? (int)count : ((size_t)count == sizeof(candidate) ? 0 : -LINUX_EFAULT);
-}
-
-static int native_pipe_stat64(int fd, const struct bpf_stat_snapshot* snapshot, darling_stat64_t* output)
-{
-	if (!snapshot || snapshot->is_bpf)
-		return -LINUX_EOPNOTSUPP;
-	darling_stat64_t candidate;
-	__builtin_memset(&candidate, 0, sizeof(candidate));
-	if (sys_fstat64(fd, &candidate) || !S_ISFIFO(candidate.st_mode))
-		return -LINUX_EIO;
-	long count = darling_copyout_counted(output, &candidate, sizeof(candidate));
-	return count < 0 ? (int)count : ((size_t)count == sizeof(candidate) ? 0 : -LINUX_EFAULT);
-}
-
 static void close_test_fd(int* fd)
 {
 	if (*fd >= 0)
@@ -144,14 +115,14 @@ int __darling_test_native_fstat(void)
 		result = -LINUX_EIO;
 		goto cleanup;
 	}
-	result = darling_readonly_fstat_dispatch(owned[0], &legacy, native_pipe_stat);
+	result = darling_readonly_fstat_dispatch(owned[0], &legacy, darling_native_fstat_guest);
 	if (result)
 		goto cleanup;
 	close_test_fd(&owned[0]);
-	result = darling_readonly_fstat64_dispatch(alias.fd, &wide, native_pipe_stat64);
+	result = darling_readonly_fstat64_dispatch(alias.fd, &wide, darling_native_fstat64_guest);
 	if (result)
 		goto cleanup;
-	result = darling_readonly_fstat64_dispatch(owned[1], &writer, native_pipe_stat64);
+	result = darling_readonly_fstat64_dispatch(owned[1], &writer, darling_native_fstat64_guest);
 	if (result)
 		goto cleanup;
 	if (!S_ISFIFO(legacy.st_mode) || !S_ISFIFO(wide.st_mode) ||
@@ -172,14 +143,14 @@ int __darling_test_native_fstat(void)
 	untouched.st_size = 456;
 	if (darling_readonly_fstat64_dispatch(alias.fd, &untouched, 0) != -LINUX_EOPNOTSUPP ||
 		untouched.st_ino != 123 || untouched.st_size != 456 ||
-		darling_readonly_fstat64_dispatch(alias.fd, 0, native_pipe_stat64) != -LINUX_EFAULT) {
+		darling_readonly_fstat64_dispatch(alias.fd, 0, darling_native_fstat64_guest) != -LINUX_EFAULT) {
 		result = -LINUX_EIO;
 		goto cleanup;
 	}
 	result = (int)LINUX_SYSCALL(__NR_pipe2, unowned, LINUX_O_CLOEXEC);
 	if (result)
 		goto cleanup;
-	if (darling_readonly_fstat64_dispatch(unowned[0], &untouched, native_pipe_stat64) != -LINUX_EBADF ||
+	if (darling_readonly_fstat64_dispatch(unowned[0], &untouched, darling_native_fstat64_guest) != -LINUX_EBADF ||
 		untouched.st_ino != 123 || untouched.st_size != 456)
 		result = -LINUX_EIO;
 
@@ -190,4 +161,59 @@ cleanup:
 	close_test_fd(&unowned[0]);
 	close_test_fd(&unowned[1]);
 	return result ? errno_linux_to_bsd(result) : 0;
+}
+
+/* Called only by the opt-in synthetic cookie capture probe after the
+ * original socket number has been replaced and registry authority retired.
+ * Authenticate the exact privately retained alias with the real Server
+ * classifier, then project the captured metadata, not any current slot.
+ * This uses local sockets, never raw packet capabilities. */
+int darling_test_project_captured_bpf(int* owned_fd, const struct bpf_stat_snapshot* snapshot)
+{
+	if (!owned_fd || !snapshot || snapshot->is_bpf != 1)
+		return -LINUX_EINVAL;
+	int original = *owned_fd;
+	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+	int result = darling_readonly_adopt_retained(owned_fd, &operand);
+	if (result)
+		return result;
+	if (operand.fd != original || *owned_fd != -1 ||
+		operand.route != DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE) {
+		result = -LINUX_EIO;
+		goto cleanup;
+	}
+	struct stat legacy;
+	darling_stat64_t wide, untouched;
+	result = darling_native_fstat_guest(operand.fd, snapshot, &legacy);
+	if (result)
+		goto cleanup;
+	result = darling_native_fstat64_guest(operand.fd, snapshot, &wide);
+	if (result)
+		goto cleanup;
+	if (!S_ISCHR(legacy.st_mode) || !S_ISCHR(wide.st_mode) ||
+		legacy.st_mode != snapshot->mode || wide.st_mode != snapshot->mode ||
+		legacy.st_rdev != snapshot->rdev || wide.st_rdev != snapshot->rdev ||
+		legacy.st_size || wide.st_size || legacy.st_dev != wide.st_dev ||
+		legacy.st_ino != (__typeof__(legacy.st_ino))wide.st_ino ||
+		legacy.st_flags || wide.st_flags || legacy.st_gen || wide.st_gen ||
+		wide.st_birthtimespec.tv_sec || wide.st_birthtimespec.tv_nsec) {
+		result = -LINUX_EIO;
+		goto cleanup;
+	}
+	__builtin_memset(&untouched, 0, sizeof(untouched));
+	untouched.st_ino = 123;
+	untouched.st_size = 456;
+	const struct bpf_stat_snapshot ordinary = {0};
+	const struct bpf_stat_snapshot malformed = { .is_bpf = 2 };
+	if (darling_native_fstat64_guest(operand.fd, &ordinary, &untouched) != -LINUX_EOPNOTSUPP ||
+		darling_native_fstat64_guest(operand.fd, &malformed, &untouched) != -LINUX_EBADMSG ||
+		darling_native_fstat64_guest(operand.fd, 0, &untouched) != -LINUX_EFAULT ||
+		darling_native_fstat64_guest(-1, snapshot, &untouched) != -LINUX_EBADF ||
+		untouched.st_ino != 123 || untouched.st_size != 456 ||
+		darling_native_fstat64_guest(operand.fd, snapshot, 0) != -LINUX_EFAULT)
+		result = -LINUX_EIO;
+
+cleanup:
+	darling_readonly_release(&operand);
+	return result;
 }

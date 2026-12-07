@@ -1667,6 +1667,9 @@ int bpf_device_stat(int fd, unsigned int* mode, int* rdev)
 }
 
 #ifdef DARLING_TEST_BPF_STAT_CAPTURE
+/* Implemented by the signed Mach-O stat probe, which selects the same
+ * legacy and wide ABI as the converter. Consumes an owned alias. */
+extern int darling_test_project_captured_bpf(int* owned_fd, const struct bpf_stat_snapshot* snapshot);
 // The signed unprivileged fixture cannot open a real AF_PACKET socket.
 // Exercise the exact capture/identity path with synthetic registry metadata
 // attached to an ordinary local socket. No CAP_NET_RAW or guest policy change.
@@ -1731,6 +1734,13 @@ int __darling_test_bpf_stat_capture(void)
 	// with no registry authority is deliberately refused.
 	unexpected = capture_stat_for_domain((int)retained, &rejected, 1);
 	if (unexpected != -LINUX_EOPNOTSUPP || rejected.is_bpf != -1)
+		goto cleanup;
+	// Join the same retained socket to actual authenticated classification
+	// and native metadata projection after registry retirement.
+	int owned_alias = (int)retained;
+	int projected = darling_test_project_captured_bpf(&owned_alias, &saved);
+	retained = owned_alias;
+	if (projected || retained != -1)
 		goto cleanup;
 	result = 0;
 
