@@ -55,4 +55,19 @@ int bpf_device_ioctl(int fd, unsigned int cmd, void* arg, int* retval);
 // character device and returns 1.
 int bpf_device_stat(int fd, unsigned int* mode, int* rdev);
 
+// Dormant, private stat capture: an atomic CLOEXEC alias and immutable
+// metadata snapshot. Output is unchanged on failure; the return value is
+// the owned native fd or a negative Linux errno. The caller owns the alias,
+// must close it with the raw native primitive, and must never expose or
+// independently mutate it. A missing packet-socket registry identity fails
+// closed. This does not change public BPF operations or register a new alias.
+struct bpf_stat_snapshot {
+	int is_bpf;
+	unsigned int mode;
+	int rdev;
+};
+#ifndef VARIANT_DYLD
+long bpf_device_capture_stat(int fd, struct bpf_stat_snapshot* out);
+#endif
+
 #endif // DARLING_EMULATION_BPF_DEVICE_H

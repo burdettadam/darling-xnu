@@ -168,6 +168,8 @@ _Static_assert(offsetof(struct bpf_ext_record_header, svc) == 44, "bh_svc offset
 // Linux classic BPF ancillary load: 1 if the frame's VLAN tag was taken out.
 #define LINUX_SKF_AD_VLAN_TAG_PRESENT (0xfffff000u + 48)
 #define LINUX_SO_TIMESTAMP 29
+#define BPF_LINUX_SO_DOMAIN 39 /* Linux UAPI asm-generic/socket.h */
+#define BPF_LINUX_SO_COOKIE 57
 #define LINUX_SCM_TIMESTAMP LINUX_SO_TIMESTAMP
 #define LINUX_SOL_PACKET 263
 #define LINUX_PACKET_ADD_MEMBERSHIP 1
@@ -259,6 +261,8 @@ struct linux_pollfd {
 
 struct bpf_desc {
 	int refs;
+	// Immutable kernel socket identity, recorded before table publication.
+	uint64_t socket_cookie;
 	// Protects everything below. Never held while blocking.
 	libsimple_lock_t lock;
 
@@ -346,6 +350,20 @@ static long l_setsockopt(int fd, int level, int name, const void* val, unsigned 
 static long l_getsockopt(int fd, int level, int name, void* val, unsigned int* len)
 {
 	return SOCKCALL(LINUX_SYS_GETSOCKOPT_CALL, __NR_getsockopt, fd, level, name, (long) val, (long) len);
+}
+
+// SO_COOKIE identifies the socket, not its current descriptor number.
+static int socket_cookie(int fd, uint64_t* out)
+{
+	uint64_t value = 0;
+	unsigned int len = sizeof(value);
+	long result = l_getsockopt(fd, LINUX_SOL_SOCKET, BPF_LINUX_SO_COOKIE, &value, &len);
+	if (result < 0)
+		return (int)result;
+	if (result != 0 || len != sizeof(value) || value == 0)
+		return -LINUX_EBADMSG;
+	*out = value;
+	return 0;
 }
 
 static long l_sendmsg(int fd, const struct linux_msghdr* msg, int flags)
@@ -473,6 +491,67 @@ static struct bpf_desc* desc_unregister(int fd)
 	return d;
 }
 
+// Private capture only. Serialize capture against registry publication and
+// retirement, and match the duplicated socket by kernel cookie, never by a
+// descriptor number that a concurrent dup2 or close may already have reused.
+// If retirement won before capture, reject an unrecognized packet socket;
+// never report its backing socket as ordinary native metadata.
+static long capture_stat_for_domain(int fd, struct bpf_stat_snapshot* out, int bpf_domain)
+{
+	if (!out)
+		return -LINUX_EFAULT;
+
+	struct bpf_stat_snapshot snapshot = {0};
+	long result = 0;
+	libsimple_lock_lock(&bpf_table_lock);
+#ifdef __NR_fcntl64
+	long retained = LINUX_SYSCALL(__NR_fcntl64, fd, LINUX_F_DUPFD_CLOEXEC, 0);
+#else
+	long retained = LINUX_SYSCALL(__NR_fcntl, fd, LINUX_F_DUPFD_CLOEXEC, 0);
+#endif
+	if (retained < 0) {
+		libsimple_lock_unlock(&bpf_table_lock);
+		return retained;
+	}
+	int domain = 0;
+	unsigned int len = sizeof(domain);
+	result = l_getsockopt((int)retained, LINUX_SOL_SOCKET, BPF_LINUX_SO_DOMAIN, &domain, &len);
+	if (result == -LINUX_ENOTSOCK)
+		result = 0;
+	else if (result == 0 && len != sizeof(domain))
+		result = -LINUX_EBADMSG;
+	else if (result == 0 && domain == bpf_domain) {
+		uint64_t cookie = 0;
+		result = socket_cookie((int)retained, &cookie);
+		if (result == 0) {
+			result = -LINUX_EOPNOTSUPP;
+			for (int i = 0; i < BPF_MAX_FDS; i++) {
+				struct bpf_desc* d = bpf_fds[i].desc;
+				if (d && d->socket_cookie == cookie) {
+					snapshot.is_bpf = 1;
+					snapshot.mode = S_IFCHR | S_IRUSR | S_IWUSR;
+					snapshot.rdev = (BPF_DEVICE_MAJOR << 24) | (d->minor & 0xffffff);
+					result = 0;
+					break;
+				}
+			}
+		}
+	}
+	libsimple_lock_unlock(&bpf_table_lock);
+	if (result != 0) {
+		// This private alias has no registry entry. Never close via public hooks.
+		LINUX_SYSCALL(__NR_close, retained);
+		return result < 0 ? result : -LINUX_EBADMSG;
+	}
+	*out = snapshot;
+	return retained;
+}
+
+long bpf_device_capture_stat(int fd, struct bpf_stat_snapshot* out)
+{
+	return capture_stat_for_domain(fd, out, LINUX_AF_PACKET);
+}
+
 void bpf_device_close(int fd)
 {
 	if (__atomic_load_n(&bpf_device_fd_count, __ATOMIC_ACQUIRE) == 0)
@@ -596,6 +675,9 @@ long bpf_device_open(int minor, int bsd_flags)
 	}
 
 	d->minor = minor;
+	// Old kernels retain existing public BPF behavior, but private capture
+	// refuses an unidentifiable packet socket instead of guessing its identity.
+	(void)socket_cookie((int)fd, &d->socket_cookie);
 	d->oflags = bsd_flags;
 	d->blen = BPF_DEFAULT_BUFSIZE;
 	d->seesent = 1;
@@ -1583,6 +1665,93 @@ int bpf_device_stat(int fd, unsigned int* mode, int* rdev)
 	desc_release(d);
 	return 1;
 }
+
+#ifdef DARLING_TEST_BPF_STAT_CAPTURE
+// The signed unprivileged fixture cannot open a real AF_PACKET socket.
+// Exercise the exact capture/identity path with synthetic registry metadata
+// attached to an ordinary local socket. No CAP_NET_RAW or guest policy change.
+__attribute__((visibility("default")))
+int __darling_test_bpf_stat_capture(void)
+{
+	int pair[2] = {-1, -1};
+	long retained = -1, ordinary = -1, unexpected = -1;
+	int registered = 0;
+	int result = -EIO;
+	struct bpf_desc* d = NULL;
+	struct bpf_stat_snapshot saved = {0}, rejected = {-1, 0, 0};
+	uint64_t original_cookie = 0, alias_cookie = 0, other_cookie = 0;
+	long rc = SOCKCALL(LINUX_SYS_SOCKETPAIR, __NR_socketpair, 1, 1 /* Linux SOCK_STREAM */ | LINUX_SOCK_CLOEXEC, 0, (long)pair);
+	if (rc != 0)
+		goto cleanup;
+	if (socket_cookie(pair[0], &original_cookie) || socket_cookie(pair[1], &other_cookie) ||
+		original_cookie == other_cookie)
+		goto cleanup;
+	ordinary = bpf_device_capture_stat(pair[1], &saved);
+	if (ordinary < 0 || saved.is_bpf || saved.mode || saved.rdev)
+		goto cleanup;
+	if (bpf_device_capture_stat(-1, &rejected) != -LINUX_EBADF || rejected.is_bpf != -1)
+		goto cleanup;
+
+	d = desc_alloc();
+	if (!d)
+		goto cleanup;
+	d->minor = 17;
+	d->socket_cookie = original_cookie;
+	if (!desc_register(pair[0], d))
+		goto cleanup;
+	d = NULL; // registry owns the reference
+	registered = 1;
+	retained = capture_stat_for_domain(pair[0], &saved, 1);
+	if (retained < 0 || retained == pair[0] || !saved.is_bpf ||
+		saved.mode != (S_IFCHR | S_IRUSR | S_IWUSR) ||
+		saved.rdev != ((BPF_DEVICE_MAJOR << 24) | 17))
+		goto cleanup;
+
+	// Simulate the exact stale-slot window of a raw dup2 before registry
+	// hooks execute. Cookie mismatch must refuse the replacement.
+#ifdef __NR_dup2
+	rc = LINUX_SYSCALL(__NR_dup2, pair[1], pair[0]);
+#else
+	rc = LINUX_SYSCALL(__NR_dup3, pair[1], pair[0], 0);
+#endif
+	if (rc != pair[0])
+		goto cleanup;
+	unexpected = capture_stat_for_domain(pair[0], &rejected, 1);
+	if (unexpected != -LINUX_EOPNOTSUPP || rejected.is_bpf != -1)
+		goto cleanup;
+	bpf_device_close(pair[0]);
+	registered = 0;
+	LINUX_SYSCALL(__NR_close, pair[0]);
+	pair[0] = -1;
+	if (socket_cookie((int)retained, &alias_cookie) || alias_cookie != original_cookie ||
+		saved.rdev != ((BPF_DEVICE_MAJOR << 24) | 17))
+		goto cleanup;
+
+	// The already captured snapshot survives retirement. A fresh capture
+	// with no registry authority is deliberately refused.
+	unexpected = capture_stat_for_domain((int)retained, &rejected, 1);
+	if (unexpected != -LINUX_EOPNOTSUPP || rejected.is_bpf != -1)
+		goto cleanup;
+	result = 0;
+
+cleanup:
+	if (registered)
+		bpf_device_close(pair[0]);
+	if (d)
+		desc_release(d);
+	if (pair[0] >= 0)
+		LINUX_SYSCALL(__NR_close, pair[0]);
+	if (pair[1] >= 0)
+		LINUX_SYSCALL(__NR_close, pair[1]);
+	if (retained >= 0)
+		LINUX_SYSCALL(__NR_close, retained);
+	if (ordinary >= 0)
+		LINUX_SYSCALL(__NR_close, ordinary);
+	if (unexpected >= 0)
+		LINUX_SYSCALL(__NR_close, unexpected);
+	return result;
+}
+#endif // DARLING_TEST_BPF_STAT_CAPTURE
 
 #else // VARIANT_DYLD
 
