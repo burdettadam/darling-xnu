@@ -62,6 +62,7 @@
 #include <libsimple/lock.h>
 
 #include <darling/emulation/common/base.h>
+#include <darling/emulation/common/async_signal_mask.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/conversion/fcntl/fcntl.h>
@@ -624,7 +625,12 @@ static long capture_stat_for_domain(int fd, struct bpf_stat_snapshot* out, int b
 		return -LINUX_EFAULT;
 
 	struct bpf_stat_snapshot snapshot = {0};
-	long result = 0;
+	linux_sigset_t old_mask;
+	long result = darling_block_async_signals(&old_mask);
+	if (result)
+		return result;
+	/* Only the bounded private capture section is guarded. No mutation
+	 * gate, arbitrary close/dup2, or guest callback under this mask. */
 	libsimple_lock_lock(&bpf_table_lock);
 #ifdef __NR_fcntl64
 	long retained = LINUX_SYSCALL(__NR_fcntl64, fd, LINUX_F_DUPFD_CLOEXEC, 0);
@@ -633,7 +639,8 @@ static long capture_stat_for_domain(int fd, struct bpf_stat_snapshot* out, int b
 #endif
 	if (retained < 0) {
 		libsimple_lock_unlock(&bpf_table_lock);
-		return retained;
+		long restored = darling_restore_signal_mask(&old_mask);
+		return restored ? restored : retained;
 	}
 	int domain = 0;
 	unsigned int len = sizeof(domain);
@@ -660,6 +667,9 @@ static long capture_stat_for_domain(int fd, struct bpf_stat_snapshot* out, int b
 		}
 	}
 	libsimple_lock_unlock(&bpf_table_lock);
+	long restored = darling_restore_signal_mask(&old_mask);
+	if (restored)
+		result = restored;
 	if (result != 0) {
 		// This private alias has no registry entry. Never close via public hooks.
 		LINUX_SYSCALL(__NR_close, retained);
@@ -1981,7 +1991,17 @@ int __darling_test_bpf_alias_lifecycle(void)
 	if (cloexec < 0 || !test_alias_capture(cloexec, cookie, device))
 		goto cleanup;
 	if (sys_dup2(cloexec, pair[1]) != pair[1] ||
-		!test_alias_capture(pair[1], cookie, device))
+		!test_alias_capture(pair[1], cookie, device) ||
+		bpf_device_fork_registry_preflight())
+		goto cleanup;
+	/* A live user holds an extra reference, so the real preflight
+	 * must refuse rather than manufacture a child reference count. */
+	struct bpf_desc* active = desc_lookup(alias);
+	if (!active)
+		goto cleanup;
+	int busy = bpf_device_fork_registry_preflight();
+	desc_release(active);
+	if (busy != -LINUX_EBUSY || bpf_device_fork_registry_preflight())
 		goto cleanup;
 	long closed_pair = sys_close_nocancel(pair[0]);
 	pair[0] = -1;
@@ -2001,7 +2021,8 @@ int __darling_test_bpf_alias_lifecycle(void)
 	/* Replacing a registered BPF target with an unrelated socket must
 	 * retire exactly the target slot, while the other alias remains. */
 	if (sys_dup2(ordinary[0], pair[1]) != pair[1] ||
-		!test_alias_capture(cloexec, cookie, device))
+		!test_alias_capture(cloexec, cookie, device) ||
+		bpf_device_fork_registry_preflight())
 		goto cleanup;
 	long denied = capture_stat_for_domain(pair[1], &rejected, 1);
 	if (denied >= 0) {
@@ -2012,7 +2033,7 @@ int __darling_test_bpf_alias_lifecycle(void)
 		goto cleanup;
 	long closed_cloexec = sys_close_nocancel(cloexec);
 	cloexec = -1;
-	if (closed_cloexec)
+	if (closed_cloexec || bpf_device_fork_registry_preflight())
 		goto cleanup;
 	uint64_t retained_cookie = 0;
 	if (socket_cookie((int)private_fd, &retained_cookie) || retained_cookie != cookie)
@@ -2165,6 +2186,41 @@ int __darling_test_bpf_alias_race(int operation)
 		return 0;
 	}
 	return -EINVAL;
+}
+
+
+__attribute__((visibility("default")))
+int __darling_test_bpf_capture_mask(void)
+{
+	int pair[2] = {-1, -1};
+	long retained = -1;
+	linux_sigset_t before = 0, after = 0;
+	struct bpf_stat_snapshot snapshot = {0};
+	int result = -EIO;
+	if (SOCKCALL(LINUX_SYS_SOCKETPAIR, __NR_socketpair, 1, 1 | LINUX_SOCK_CLOEXEC, 0, (long)pair))
+		goto cleanup;
+	if (LINUX_SYSCALL(__NR_rt_sigprocmask, 2, NULL, &before, sizeof(before)))
+		goto cleanup;
+	retained = bpf_device_capture_stat(pair[0], &snapshot);
+	if (retained < 0 || snapshot.is_bpf ||
+		LINUX_SYSCALL(__NR_rt_sigprocmask, 2, NULL, &after, sizeof(after)) || after != before)
+		goto cleanup;
+	if (bpf_device_capture_stat(-1, &snapshot) != -LINUX_EBADF ||
+		LINUX_SYSCALL(__NR_rt_sigprocmask, 2, NULL, &after, sizeof(after)) || after != before)
+		goto cleanup;
+	/* Selected packet domain fixture without a registry record refuses. */
+	if (capture_stat_for_domain(pair[0], &snapshot, 1) != -LINUX_EOPNOTSUPP ||
+		LINUX_SYSCALL(__NR_rt_sigprocmask, 2, NULL, &after, sizeof(after)) || after != before)
+		goto cleanup;
+	result = 0;
+cleanup:
+	if (retained >= 0)
+		LINUX_SYSCALL(__NR_close, retained);
+	if (pair[0] >= 0)
+		LINUX_SYSCALL(__NR_close, pair[0]);
+	if (pair[1] >= 0)
+		LINUX_SYSCALL(__NR_close, pair[1]);
+	return result;
 }
 
 #endif // DARLING_TEST_BPF_STAT_CAPTURE

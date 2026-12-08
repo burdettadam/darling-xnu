@@ -25,6 +25,7 @@
 #include <pthread/tsd_private.h>
 
 #include <darling/emulation/common/base.h>
+#include <darling/emulation/common/async_signal_mask.h>
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/common/tsd.h>
 #include <darling/emulation/conversion/duct_errno.h>
@@ -311,21 +312,12 @@ void ksyn_run_due_cleanup(void)
 
 void ksyn_block_signals(ksyn_sigset_t* old)
 {
-	// all but the ones the kernel raises for a fault, which are synchronous
-	linux_sigset_t block = ~0ull;
-	block &= ~(1ull << (LINUX_SIGSEGV - 1));
-	block &= ~(1ull << (LINUX_SIGBUS - 1));
-	block &= ~(1ull << (LINUX_SIGILL - 1));
-	block &= ~(1ull << (LINUX_SIGFPE - 1));
-	block &= ~(1ull << (LINUX_SIGTRAP - 1));
-	block &= ~(1ull << (LINUX_SIGSYS - 1));
-
-	LINUX_SYSCALL(__NR_rt_sigprocmask, 0 /* LINUX_SIG_BLOCK */, &block, old, sizeof(linux_sigset_t));
+	(void)darling_block_async_signals(old);
 }
 
 void ksyn_restore_signals(const ksyn_sigset_t* old)
 {
-	LINUX_SYSCALL(__NR_rt_sigprocmask, 2 /* LINUX_SIG_SETMASK */, old, NULL, sizeof(linux_sigset_t));
+	(void)darling_restore_signal_mask(old);
 }
 
 // ---- threads ---------------------------------------------------------------------
