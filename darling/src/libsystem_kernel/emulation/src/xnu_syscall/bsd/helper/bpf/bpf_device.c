@@ -2209,7 +2209,10 @@ int __darling_test_bpf_capture_mask(void)
 		LINUX_SYSCALL(__NR_rt_sigprocmask, 2, NULL, &after, sizeof(after)) || after != before)
 		goto cleanup;
 	/* Selected packet domain fixture without a registry record refuses. */
-	if (capture_stat_for_domain(pair[0], &snapshot, 1) != -LINUX_EOPNOTSUPP ||
+	long denied = capture_stat_for_domain(pair[0], &snapshot, 1);
+	if (denied >= 0)
+		LINUX_SYSCALL(__NR_close, denied);
+	if (denied != -LINUX_EOPNOTSUPP ||
 		LINUX_SYSCALL(__NR_rt_sigprocmask, 2, NULL, &after, sizeof(after)) || after != before)
 		goto cleanup;
 	result = 0;

@@ -5,6 +5,9 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <sys/syscall.h>
+/* The Darwin compatibility header sets this marker itself. Native libc
+ * has already supplied sigset_t; avoid a different macro replacement. */
+#undef __sigset_t_defined
 #include <darling/emulation/common/async_signal_mask.h>
 
 static unsigned checks;
