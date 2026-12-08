@@ -186,3 +186,51 @@ cleanup:
 	close_test_fd(&unowned[1]);
 	return result ? errno_linux_to_bsd(result) : 0;
 }
+
+/* Fixed owned signed fixture; no public route is enabled. Compare path
+ * reporting with the exact descriptor reporting on the selected image. */
+VISIBLE
+int __darling_test_readonly_path_stat(size_t page, void* output)
+{
+	static const char path[] = "/private/config";
+	struct stat legacy;
+	darling_stat64_t by_path, by_fd, untouched;
+	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+	struct darling_readonly_metadata metadata;
+	int result = darling_readonly_stat_path_guest(path, page, &legacy);
+	if (result)
+		goto cleanup;
+	result = darling_readonly_stat64_path_guest(path, page, &by_path);
+	if (result)
+		goto cleanup;
+	result = darling_readonly_open_absolute_policy(path, sizeof(path) - 1,
+		DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW, &operand, &metadata);
+	if (result)
+		goto cleanup;
+	result = darling_readonly_fstat64_dispatch(operand.fd, &by_fd, 0);
+	if (result)
+		goto cleanup;
+	if (legacy.st_dev != by_path.st_dev || legacy.st_ino != by_path.st_ino ||
+		legacy.st_uid != by_path.st_uid || legacy.st_gid != by_path.st_gid ||
+		legacy.st_mode != by_path.st_mode ||
+		by_fd.st_dev != by_path.st_dev || by_fd.st_ino != by_path.st_ino ||
+		by_fd.st_uid != by_path.st_uid || by_fd.st_gid != by_path.st_gid ||
+		by_fd.st_mode != by_path.st_mode || by_fd.st_size != by_path.st_size) {
+		result = -LINUX_EIO;
+		goto cleanup;
+	}
+	untouched = by_path;
+	if (darling_readonly_stat64_path_guest("/private/missing", page, &untouched) != -LINUX_ENOENT ||
+		darling_readonly_stat64_path_guest("private/config", page, &untouched) != -LINUX_EINVAL ||
+		darling_readonly_stat64_path_guest(0, page, &untouched) != -LINUX_EFAULT ||
+		untouched.st_ino != by_path.st_ino || untouched.st_uid != by_path.st_uid ||
+		untouched.st_size != by_path.st_size) {
+		result = -LINUX_EIO;
+		goto cleanup;
+	}
+	darling_readonly_release(&operand);
+	result = darling_readonly_stat64_path_guest(path, page, (darling_stat64_t*)output);
+cleanup:
+	darling_readonly_release(&operand);
+	return result ? errno_linux_to_bsd(result) : 0;
+}

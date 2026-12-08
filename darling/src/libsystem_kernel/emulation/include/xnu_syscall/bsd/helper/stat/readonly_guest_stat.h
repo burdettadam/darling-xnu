@@ -2,6 +2,7 @@
 #ifndef DARLING_READONLY_GUEST_STAT_H
 #define DARLING_READONLY_GUEST_STAT_H
 
+#include <stddef.h>
 #include <darling/emulation/conversion/stat/types.h>
 
 struct darling_readonly_operand;
@@ -15,6 +16,15 @@ struct darling_readonly_operand;
 int darling_readonly_regular_stat_guest(const struct darling_readonly_operand* operand,
 	struct stat* output);
 int darling_readonly_regular_stat64_guest(const struct darling_readonly_operand* operand,
+	darling_stat64_t* output);
+
+/* Selected absolute pathname stat. Capture once, use effective-credential
+ * metadata lookup without opening the file, then project and copy out.
+ * Only regular files are currently supported. Caller must have selected
+ * the managed namespace; failures never authorize a native fallback. */
+int darling_readonly_stat_path_guest(const char* path, size_t native_page_size,
+	struct stat* output);
+int darling_readonly_stat64_path_guest(const char* path, size_t native_page_size,
 	darling_stat64_t* output);
 
 /* Dormant descriptor dispatcher for an explicitly selected caller. Capture and

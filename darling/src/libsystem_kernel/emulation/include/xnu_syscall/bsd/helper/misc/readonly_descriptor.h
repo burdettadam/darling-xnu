@@ -113,6 +113,12 @@ int darling_readonly_describe(const struct darling_readonly_operand* operand,
 /* Only the recorded read access and APPEND status bit are supported. These
  * conversions use BSD O_RDONLY/O_APPEND; they do not inspect the inert pipe's
  * native O_WRONLY status or change per-alias native descriptor flags. */
+/* Capture the guest pathname once, then negotiate and query the selected
+ * regular-file authority. No descriptor allocation, final-object read
+ * grant, or native fallback. Only output is trusted caller storage. */
+int darling_readonly_regular_path_stat_guest(const char* path, size_t native_page_size,
+	struct darling_recorded_regular_stat* output);
+
 int darling_readonly_get_status_flags(const struct darling_readonly_operand* operand,
 	int* flags);
 int darling_readonly_set_status_flags(const struct darling_readonly_operand* operand,

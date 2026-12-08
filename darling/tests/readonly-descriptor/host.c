@@ -263,7 +263,7 @@ int dserver_rpc_readonly_filesystem_describe(int fd, uint32_t* kind, uint32_t* u
     return operation_error;
 }
 
-int dserver_rpc_readonly_filesystem_regular_stat(int fd, uint32_t* present, int32_t* device, uint64_t* inode,
+static int stat_values(uint32_t* present, int32_t* device, uint64_t* inode,
     uint64_t* links, uint64_t* size, uint64_t* blocks512,
     uint64_t* block_size, uint32_t* uid, uint32_t* gid,
     uint32_t* permissions, uint32_t* flags, uint32_t* generation,
@@ -271,9 +271,6 @@ int dserver_rpc_readonly_filesystem_regular_stat(int fd, uint32_t* present, int3
     int32_t* modification_nanoseconds, int64_t* change_seconds, int32_t* change_nanoseconds,
     int64_t* birth_seconds, int32_t* birth_nanoseconds)
 {
-    ++stat_calls;
-    if (!lookup(fd))
-        return -EBADF;
     *present = DARLING_RECORDED_STAT_ALL;
     *device = -301;
     *inode = 77;
@@ -306,6 +303,36 @@ int dserver_rpc_readonly_filesystem_regular_stat(int fd, uint32_t* present, int3
     if (stat_case == 7) *uid = UINT32_MAX;
     if (stat_case == 8) *inode = 0;
     return operation_error;
+}
+
+int dserver_rpc_readonly_filesystem_regular_stat(int fd, uint32_t* present, int32_t* device, uint64_t* inode,
+    uint64_t* links, uint64_t* size, uint64_t* blocks512,
+    uint64_t* block_size, uint32_t* uid, uint32_t* gid,
+    uint32_t* permissions, uint32_t* flags, uint32_t* generation,
+    int64_t* access_seconds, int32_t* access_nanoseconds, int64_t* modification_seconds,
+    int32_t* modification_nanoseconds, int64_t* change_seconds, int32_t* change_nanoseconds,
+    int64_t* birth_seconds, int32_t* birth_nanoseconds)
+{
+    ++stat_calls;
+    if (!lookup(fd))
+        return -EBADF;
+    return stat_values(present, device, inode, links, size, blocks512, block_size, uid, gid, permissions, flags, generation, access_seconds, access_nanoseconds, modification_seconds, modification_nanoseconds, change_seconds, change_nanoseconds, birth_seconds, birth_nanoseconds);
+}
+
+static unsigned path_stat_calls;
+int dserver_rpc_readonly_filesystem_regular_path_stat(uint32_t path_length, const uint8_t* path,
+    uint32_t* present, int32_t* device, uint64_t* inode,
+    uint64_t* links, uint64_t* size, uint64_t* blocks512,
+    uint64_t* block_size, uint32_t* uid, uint32_t* gid,
+    uint32_t* permissions, uint32_t* flags, uint32_t* generation,
+    int64_t* access_seconds, int32_t* access_nanoseconds, int64_t* modification_seconds,
+    int32_t* modification_nanoseconds, int64_t* change_seconds, int32_t* change_nanoseconds,
+    int64_t* birth_seconds, int32_t* birth_nanoseconds)
+{
+    ++path_stat_calls;
+    if (path_length != strlen(expected_path) || memcmp(path, expected_path, path_length))
+        return -EINVAL;
+    return stat_values(present, device, inode, links, size, blocks512, block_size, uid, gid, permissions, flags, generation, access_seconds, access_nanoseconds, modification_seconds, modification_nanoseconds, change_seconds, change_nanoseconds, birth_seconds, birth_nanoseconds);
 }
 
 int dserver_rpc_readonly_filesystem_set_flags(int fd, uint32_t flags)
@@ -1029,6 +1056,44 @@ static void regular_stat_controls(void)
         "retired operand cannot query metadata");
 }
 
+static void regular_path_stat_controls(void)
+{
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    char path[] = "/object";
+    struct darling_recorded_regular_stat result = {0};
+    unsigned before = path_stat_calls, before_open = open_calls, before_policy = open_policy_calls;
+    unsigned before_classify = classify_calls;
+    guest_path_to_mutate = path;
+    check(darling_readonly_regular_path_stat_guest(path, page, &result) == 0 &&
+        path[0] == '!' && result.device == -301 && result.uid == 31 &&
+        result.gid == 47 && result.permissions == 04750 && result.inode == 77,
+        "pathname stat captures text before RPC mutation and publishes recorded identity");
+    guest_path_to_mutate = NULL;
+    path[0] = '/';
+    unsigned char prior[sizeof(result)];
+    memcpy(prior, &result, sizeof(result));
+    operation_error = -EACCES;
+    check(darling_readonly_regular_path_stat_guest(path, page, &result) == -EACCES &&
+        !memcmp(prior, &result, sizeof(result)), "terminal pathname denial preserves output");
+    operation_error = 0;
+    stat_case = 8;
+    check(darling_readonly_regular_path_stat_guest(path, page, &result) == -EBADMSG &&
+        !memcmp(prior, &result, sizeof(result)), "invalid pathname metadata never publishes");
+    stat_case = 0;
+    capabilities &= ~DSERVER_READONLY_FILESYSTEM_CAP_REGULAR_PATH_STAT;
+    check(darling_readonly_regular_path_stat_guest(path, page, &result) == -EOPNOTSUPP &&
+        path_stat_calls == before + 3, "older peer refuses before appended path RPC");
+    capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_REGULAR_PATH_STAT;
+    unsigned before_status = status_calls;
+    check(darling_readonly_regular_path_stat_guest(NULL, page, &result) == -EFAULT &&
+        darling_readonly_regular_path_stat_guest("", page, &result) == -ENOENT &&
+        darling_readonly_regular_path_stat_guest("relative", page, &result) == -EINVAL &&
+        status_calls == before_status && path_stat_calls == before + 3 &&
+        !memcmp(prior, &result, sizeof(result)), "bad guest paths refuse before negotiation");
+    check(open_calls == before_open && open_policy_calls == before_policy &&
+        classify_calls == before_classify, "path stat never acquires or classifies an open lease");
+}
+
 int main(void)
 {
     native_controls();
@@ -1039,6 +1104,7 @@ int main(void)
     guest_open_admission_controls();
     vector_delivery_controls();
     regular_stat_controls();
+    regular_path_stat_controls();
     for (unsigned index = 0; index < lease_count; ++index)
         close(leases[index].reader);
     printf("dormant readonly adapter: %u checks, %u failures\n", checks, failures);

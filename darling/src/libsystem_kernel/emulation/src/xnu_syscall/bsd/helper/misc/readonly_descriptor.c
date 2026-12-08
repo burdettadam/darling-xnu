@@ -408,6 +408,40 @@ int darling_readonly_regular_stat(const struct darling_readonly_operand* operand
 	return 0;
 }
 
+int darling_readonly_regular_path_stat_guest(const char* path, size_t native_page_size,
+	struct darling_recorded_regular_stat* output)
+{
+	if (!output)
+		return -LINUX_EFAULT;
+	char captured[DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY];
+	long length = darling_copyinstr(captured, path, sizeof(captured), native_page_size);
+	if (length < 0)
+		return (int)length;
+	if (!length)
+		return -LINUX_ENOENT;
+	if (captured[0] != '/')
+		return -LINUX_EINVAL;
+	int result = probe_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_REGULAR_PATH_STAT);
+	if (result < 0)
+		return result;
+	struct darling_recorded_regular_stat values = {0};
+	result = dserver_rpc_readonly_filesystem_regular_path_stat((uint32_t)length,
+		(const uint8_t*)captured,
+		&values.present, &values.device, &values.inode,
+		&values.links, &values.size, &values.blocks512,
+		&values.block_size, &values.uid, &values.gid,
+		&values.permissions, &values.flags, &values.generation,
+		&values.access.seconds, &values.access.nanoseconds, &values.modification.seconds,
+		&values.modification.nanoseconds, &values.change.seconds, &values.change.nanoseconds,
+		&values.birth.seconds, &values.birth.nanoseconds);
+	if (result < 0)
+		return result;
+	if (result != 0 || !darling_recorded_regular_stat_valid_transport(&values))
+		return -LINUX_EBADMSG;
+	*output = values;
+	return 0;
+}
+
 int darling_readonly_get_status_flags(const struct darling_readonly_operand* operand,
 	int* flags)
 {

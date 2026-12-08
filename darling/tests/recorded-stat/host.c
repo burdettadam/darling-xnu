@@ -119,6 +119,14 @@ int darling_readonly_regular_stat(const struct darling_readonly_operand* operand
 	return 0;
 }
 
+int darling_readonly_regular_path_stat_guest(const char* path, size_t page,
+	struct darling_recorded_regular_stat* output)
+{
+	if (!path || !page)
+		return -EFAULT;
+	return darling_readonly_regular_stat(&source_operand, output);
+}
+
 long linux_syscall(long a, long b, long c, long d, long e, long f, int number)
 {
 	if (number == SYS_process_vm_writev)
@@ -327,6 +335,19 @@ int main(void)
 		"null internal storage refuses");
 	delivery_controls();
 	dispatch_controls();
+	source_values = values();
+	source_error = 0;
+	check(darling_readonly_stat_path_guest("/object", 4096, &legacy) == 0 &&
+		MATCH_COMMON(legacy, source_values) &&
+		darling_readonly_stat64_path_guest("/object", 4096, &wide) == 0 &&
+		MATCH_COMMON(wide, source_values), "both path stat layouts reuse recorded projection");
+	memcpy(&wide_old, &wide, sizeof(wide));
+	source_error = -EACCES;
+	check(darling_readonly_stat64_path_guest("/object", 4096, &wide) == -EACCES &&
+		!memcmp(&wide_old, &wide, sizeof(wide)), "path source refusal preserves guest output");
+	source_error = 0;
+	check(darling_readonly_stat64_path_guest("/object", 4096, NULL) == -EFAULT,
+		"path stat uses counted fault-aware guest copyout");
 	printf("recorded stat projection and delivery: %u checks, %u failures\n", checks, failures);
 	return failures ? 1 : 0;
 }
