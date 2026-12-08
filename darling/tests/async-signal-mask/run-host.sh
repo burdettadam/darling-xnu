@@ -10,5 +10,5 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 mkdir -p "$tmp/include/darling"
 ln -s "$emulation/include" "$tmp/include/darling/emulation"
-"${1:-cc}" -std=gnu11 -Wall -Wextra -Werror -O2 -I"$tmp/include" "$here/host.c" -o "$tmp/signal-mask"
+"${1:-cc}" -std=c11 -Wall -Wextra -Werror -O2 -I"$tmp/include" "$here/host.c" -o "$tmp/signal-mask"
 "$tmp/signal-mask"
