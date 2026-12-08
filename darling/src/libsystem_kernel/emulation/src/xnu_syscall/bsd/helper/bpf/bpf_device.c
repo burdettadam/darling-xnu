@@ -1768,6 +1768,10 @@ int bpf_device_stat(int fd, unsigned int* mode, int* rdev)
 }
 
 #ifdef DARLING_TEST_BPF_STAT_CAPTURE
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/dup.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/dup2.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/fcntl/fcntl.h>
+
 /* Implemented by the signed Mach-O stat probe, which selects the same
  * legacy and wide ABI as the converter. Consumes an owned alias. */
 extern int darling_test_project_captured_bpf(int* owned_fd, const struct bpf_stat_snapshot* snapshot);
@@ -1862,6 +1866,120 @@ cleanup:
 		LINUX_SYSCALL(__NR_close, unexpected);
 	return result;
 }
+
+/* Exercise the actual cooperating syscall wrappers without packet privileges.
+ * Keep one private capture across retirement of the final registered alias. */
+static int test_alias_capture(int fd, uint64_t cookie, int rdev)
+{
+	struct bpf_stat_snapshot snapshot = {0};
+	long retained = capture_stat_for_domain(fd, &snapshot, 1);
+	if (retained < 0)
+		return 0;
+	uint64_t observed = 0;
+	int ok = !socket_cookie((int)retained, &observed) && observed == cookie &&
+		snapshot.is_bpf == 1 && snapshot.rdev == rdev;
+	LINUX_SYSCALL(__NR_close, retained);
+	return ok;
+}
+
+static void test_close_owned(int* fd)
+{
+	if (*fd >= 0) {
+		sys_close_nocancel(*fd);
+		*fd = -1;
+	}
+}
+
+__attribute__((visibility("default")))
+int __darling_test_bpf_alias_lifecycle(void)
+{
+	int pair[2] = {-1, -1}, ordinary[2] = {-1, -1};
+	int alias = -1, cloexec = -1;
+	long private_fd = -1;
+	uint64_t cookie = 0;
+	struct bpf_desc* d = NULL;
+	int result = -EIO;
+	const int device = (BPF_DEVICE_MAJOR << 24) | 31;
+	struct bpf_stat_snapshot snapshot = {0}, rejected = {-1, 0, 0};
+	if (SOCKCALL(LINUX_SYS_SOCKETPAIR, __NR_socketpair, 1, 1 | LINUX_SOCK_CLOEXEC, 0, (long)pair) ||
+		SOCKCALL(LINUX_SYS_SOCKETPAIR, __NR_socketpair, 1, 1 | LINUX_SOCK_CLOEXEC, 0, (long)ordinary))
+		goto cleanup;
+	if (socket_cookie(pair[0], &cookie))
+		goto cleanup;
+	d = desc_alloc();
+	if (!d)
+		goto cleanup;
+	d->minor = 31;
+	d->socket_cookie = cookie;
+	if (!desc_register(pair[0], d))
+		goto cleanup;
+	d = NULL;
+
+	alias = (int)sys_dup(pair[0]);
+	if (alias < 0 || !test_alias_capture(alias, cookie, device))
+		goto cleanup;
+	cloexec = (int)sys_fcntl_nocancel(alias, F_DUPFD_CLOEXEC, 0);
+	if (cloexec < 0 || !test_alias_capture(cloexec, cookie, device))
+		goto cleanup;
+	if (sys_dup2(cloexec, pair[1]) != pair[1] ||
+		!test_alias_capture(pair[1], cookie, device))
+		goto cleanup;
+	long closed_pair = sys_close_nocancel(pair[0]);
+	pair[0] = -1;
+	if (closed_pair)
+		goto cleanup;
+	if (sys_dup2(-1, pair[1]) != -EBADF ||
+		sys_dup2(pair[1], pair[1]) != pair[1] ||
+		!test_alias_capture(pair[1], cookie, device))
+		goto cleanup;
+	long closed_alias = sys_close_nocancel(alias);
+	alias = -1;
+	if (closed_alias)
+		goto cleanup;
+	private_fd = capture_stat_for_domain(cloexec, &snapshot, 1);
+	if (private_fd < 0 || !snapshot.is_bpf || snapshot.rdev != device)
+		goto cleanup;
+	/* Replacing a registered BPF target with an unrelated socket must
+	 * retire exactly the target slot, while the other alias remains. */
+	if (sys_dup2(ordinary[0], pair[1]) != pair[1] ||
+		!test_alias_capture(cloexec, cookie, device))
+		goto cleanup;
+	long denied = capture_stat_for_domain(pair[1], &rejected, 1);
+	if (denied >= 0) {
+		LINUX_SYSCALL(__NR_close, denied);
+		goto cleanup;
+	}
+	if (denied != -LINUX_EOPNOTSUPP || rejected.is_bpf != -1)
+		goto cleanup;
+	long closed_cloexec = sys_close_nocancel(cloexec);
+	cloexec = -1;
+	if (closed_cloexec)
+		goto cleanup;
+	uint64_t retained_cookie = 0;
+	if (socket_cookie((int)private_fd, &retained_cookie) || retained_cookie != cookie)
+		goto cleanup;
+	denied = capture_stat_for_domain((int)private_fd, &rejected, 1);
+	if (denied >= 0) {
+		LINUX_SYSCALL(__NR_close, denied);
+		goto cleanup;
+	}
+	if (denied != -LINUX_EOPNOTSUPP || rejected.is_bpf != -1)
+		goto cleanup;
+	result = 0;
+cleanup:
+	if (d)
+		desc_release(d);
+	test_close_owned(&pair[0]);
+	test_close_owned(&pair[1]);
+	test_close_owned(&ordinary[0]);
+	test_close_owned(&ordinary[1]);
+	test_close_owned(&alias);
+	test_close_owned(&cloexec);
+	if (private_fd >= 0)
+		LINUX_SYSCALL(__NR_close, private_fd);
+	return result;
+}
+
 #endif // DARLING_TEST_BPF_STAT_CAPTURE
 
 #else // VARIANT_DYLD
