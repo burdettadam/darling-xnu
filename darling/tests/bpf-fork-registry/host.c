@@ -85,8 +85,8 @@ int main(void)
 	RESET(); rows[2].observed_cookie = cookie(rows[2].fd);
 	expect(rows, 3, DARLING_BPF_FORK_UNVERIFIED);
 	/* Restore an independent actual socket before the fork check. */
-	other[0] = dup(other[1]);
-	CHECK(other[0] >= 0);
+	CHECK(close(other[1]) == 0);
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, other) == 0);
 	valid[2] = (struct darling_bpf_fork_slot){other[0], 2, cookie(other[0]), cookie(other[0]), 1};
 	CHECK(valid[2].recorded_cookie && valid[2].recorded_cookie != a);
 	pid_t child = fork();

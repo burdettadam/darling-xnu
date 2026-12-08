@@ -46,6 +46,9 @@ static inline enum darling_bpf_fork_status darling_bpf_fork_plan(
 		if (!slot->recorded_cookie || !slot->observed_cookie ||
 			slot->recorded_cookie != slot->observed_cookie)
 			return DARLING_BPF_FORK_UNVERIFIED;
+	}
+	for (size_t i = 0; i < count; ++i) {
+		const struct darling_bpf_fork_slot* slot = &slots[i];
 		counts[i] = 0;
 		for (size_t j = 0; j < count; ++j) {
 			const struct darling_bpf_fork_slot* other = &slots[j];
