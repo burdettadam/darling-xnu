@@ -49,7 +49,9 @@ void bpf_device_postfork_child(void);
  * BPF table lock until exactly one finish, including on syscall failure.
  * target == -1 denotes a kernel-allocated descriptor. Begin returns a
  * negative Darwin errno before mutation if registry capacity is exhausted.
- * No guest callbacks or blocking operations are permitted inside a pair.
+ * Do not invoke guest callbacks inside a pair. The raw close/dup2 may
+ * itself block on an unrelated backing object: review this scope and
+ * signal reentrancy before promoting this isolated candidate.
  * Finish takes the raw duplicate result (negative on failure) or a
  * negative result after an already closed out-of-limit allocation.
  * DYLD supplies no-op bookkeeping. The public stat dispatcher is unchanged. */

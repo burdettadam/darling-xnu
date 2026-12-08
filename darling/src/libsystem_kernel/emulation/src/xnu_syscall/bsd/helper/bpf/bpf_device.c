@@ -1980,6 +1980,103 @@ cleanup:
 	return result;
 }
 
+
+/* Shared-target stress fixture. The signed caller owns setup/cleanup and
+ * starts two threads. Both source aliases stay alive until join. The
+ * writer replaces one target repeatedly; the reader checks each exact
+ * captured kernel cookie against the immutable device identity. */
+static int race_fds[2][2] = {{-1,-1},{-1,-1}};
+static int race_target = -1;
+static uint64_t race_cookie[2];
+static int race_device[2];
+static int race_ready;
+
+static int race_cleanup(void)
+{
+	int failed = 0;
+	if (race_target >= 0) {
+		failed |= sys_close_nocancel(race_target) != 0;
+		race_target = -1;
+	}
+	for (int i = 0; i < 2; i++)
+		for (int j = 0; j < 2; j++)
+			test_close_owned(&race_fds[i][j]);
+	race_ready = 0;
+	return failed ? -EIO : 0;
+}
+
+__attribute__((visibility("default")))
+int __darling_test_bpf_alias_race(int operation)
+{
+	enum { setup = 0, writer = 1, reader = 2, cleanup = 3 };
+	if (operation == setup) {
+		if (race_ready)
+			return -EBUSY;
+		for (int i = 0; i < 2; i++) {
+			if (SOCKCALL(LINUX_SYS_SOCKETPAIR, __NR_socketpair, 1,
+				1 | LINUX_SOCK_CLOEXEC, 0, (long)race_fds[i]) ||
+				socket_cookie(race_fds[i][0], &race_cookie[i])) {
+				race_cleanup();
+				return -EIO;
+			}
+			struct bpf_desc* d = desc_alloc();
+			if (!d) {
+				race_cleanup();
+				return -ENOMEM;
+			}
+			d->minor = 40 + i;
+			d->socket_cookie = race_cookie[i];
+			race_device[i] = (BPF_DEVICE_MAJOR << 24) | d->minor;
+			if (!desc_register(race_fds[i][0], d)) {
+				desc_release(d);
+				race_cleanup();
+				return -EIO;
+			}
+		}
+		race_target = (int)sys_dup(race_fds[0][0]);
+		if (race_target < 0 || race_cookie[0] == race_cookie[1]) {
+			race_cleanup();
+			return -EIO;
+		}
+		race_ready = 1;
+		return 0;
+	}
+	if (operation == cleanup)
+		return race_cleanup();
+	if (!race_ready)
+		return -EINVAL;
+	if (operation == writer) {
+		for (int i = 0; i < 512; i++) {
+			int source = race_fds[i & 1][0];
+			if (sys_dup2(source, race_target) != race_target)
+				return -EIO;
+			/* Exercise creation and retirement while capture races on the
+			 * shared target, not just replacement of a fixed slot. */
+			int alias = (int)sys_fcntl_nocancel(source, F_DUPFD_CLOEXEC, 0);
+			if (alias < 0 || sys_close_nocancel(alias))
+				return -EIO;
+		}
+		return 0;
+	}
+	if (operation == reader) {
+		for (int i = 0; i < 512; i++) {
+			struct bpf_stat_snapshot snapshot = {0};
+			long retained = capture_stat_for_domain(race_target, &snapshot, 1);
+			if (retained < 0)
+				return -EIO;
+			uint64_t cookie = 0;
+			int ok = !socket_cookie((int)retained, &cookie) && snapshot.is_bpf == 1 &&
+				((cookie == race_cookie[0] && snapshot.rdev == race_device[0]) ||
+				 (cookie == race_cookie[1] && snapshot.rdev == race_device[1]));
+			LINUX_SYSCALL(__NR_close, retained);
+			if (!ok)
+				return -EIO;
+		}
+		return 0;
+	}
+	return -EINVAL;
+}
+
 #endif // DARLING_TEST_BPF_STAT_CAPTURE
 
 #else // VARIANT_DYLD
