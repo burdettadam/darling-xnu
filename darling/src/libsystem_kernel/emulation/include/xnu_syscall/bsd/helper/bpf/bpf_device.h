@@ -46,12 +46,14 @@ void bpf_device_dup(int oldfd, int newfd);
 void bpf_device_postfork_child(void);
 
 /* Selected descriptor mutation transaction. A successful begin holds the
- * BPF table lock until exactly one finish, including on syscall failure.
+ * mutation gate (not the registry table lock) until exactly one finish,
+ * including on syscall failure. Private capture uses the short table lock
+ * and the actual retained socket cookie, even during kernel mutation.
  * target == -1 denotes a kernel-allocated descriptor. Begin returns a
  * negative Darwin errno before mutation if registry capacity is exhausted.
- * Do not invoke guest callbacks inside a pair. The raw close/dup2 may
- * itself block on an unrelated backing object: review this scope and
- * signal reentrancy before promoting this isolated candidate.
+ * Do not invoke guest callbacks inside a pair. Raw close/dup2 can still
+ * block cooperating mutations on the gate, but not private capture on
+ * the registry lock. Signal reentrancy and fork are not qualified.
  * Finish takes the raw duplicate result (negative on failure) or a
  * negative result after an already closed out-of-limit allocation.
  * DYLD supplies no-op bookkeeping. The public stat dispatcher is unchanged. */

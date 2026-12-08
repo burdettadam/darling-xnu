@@ -319,6 +319,11 @@ struct bpf_fd_slot {
 };
 
 static struct bpf_fd_slot bpf_fds[BPF_MAX_FDS];
+/* Lock order: mutation gate -> table. Cookie-based private capture
+ * requires only the table. Never acquire the mutation gate with the
+ * table held, and never hold the table across raw close or dup2.
+ * This is an isolated candidate; the gate still serializes mutations. */
+static libsimple_lock_t bpf_mutation_gate = LIBSIMPLE_LOCK_INITIALIZER;
 static libsimple_lock_t bpf_table_lock = LIBSIMPLE_LOCK_INITIALIZER;
 volatile int bpf_device_fd_count = 0;
 
@@ -438,6 +443,8 @@ static struct bpf_desc* desc_lookup(int fd)
 		return NULL;
 
 	struct bpf_desc* found = NULL;
+	/* Numeric public lookup must not observe a half-published slot. */
+	libsimple_lock_lock(&bpf_mutation_gate);
 	libsimple_lock_lock(&bpf_table_lock);
 	for (int i = 0; i < BPF_MAX_FDS; i++)
 	{
@@ -449,6 +456,7 @@ static struct bpf_desc* desc_lookup(int fd)
 		}
 	}
 	libsimple_lock_unlock(&bpf_table_lock);
+	libsimple_lock_unlock(&bpf_mutation_gate);
 	return found;
 }
 
@@ -498,9 +506,11 @@ static int desc_register_locked(int fd, struct bpf_desc* d)
 
 static int desc_register(int fd, struct bpf_desc* d)
 {
+	libsimple_lock_lock(&bpf_mutation_gate);
 	libsimple_lock_lock(&bpf_table_lock);
 	int ok = desc_register_locked(fd, d);
 	libsimple_lock_unlock(&bpf_table_lock);
+	libsimple_lock_unlock(&bpf_mutation_gate);
 	return ok;
 }
 
@@ -520,22 +530,27 @@ static struct bpf_desc* desc_unregister_locked(int fd)
 
 static struct bpf_desc* desc_unregister(int fd)
 {
+	libsimple_lock_lock(&bpf_mutation_gate);
 	libsimple_lock_lock(&bpf_table_lock);
 	struct bpf_desc* d = desc_unregister_locked(fd);
 	libsimple_lock_unlock(&bpf_table_lock);
+	libsimple_lock_unlock(&bpf_mutation_gate);
 	return d;
 }
 
 int bpf_device_dup_begin(int oldfd, int target)
 {
+	libsimple_lock_lock(&bpf_mutation_gate);
 	libsimple_lock_lock(&bpf_table_lock);
 	/* Refuse before dup2 can destroy an unrelated target. For cooperating
 	 * wrappers, capacity cannot change before the matching finish. */
 	if (target != oldfd && bpf_device_fd_count == BPF_MAX_FDS &&
 		!desc_find_slot_locked(target) && desc_find_identity_locked(oldfd)) {
 		libsimple_lock_unlock(&bpf_table_lock);
+		libsimple_lock_unlock(&bpf_mutation_gate);
 		return -ENFILE;
 	}
+	libsimple_lock_unlock(&bpf_table_lock);
 	return 0;
 }
 
@@ -543,6 +558,7 @@ void bpf_device_dup_finish(int oldfd, long result)
 {
 	struct bpf_desc* retired = NULL;
 	struct bpf_desc* failed = NULL;
+	libsimple_lock_lock(&bpf_table_lock);
 	if (result >= 0 && result != oldfd) {
 		int newfd = (int)result;
 		/* Match the actual kernel result before removing its old slot.
@@ -571,6 +587,7 @@ void bpf_device_dup_finish(int oldfd, long result)
 			failed = source;
 	}
 	libsimple_lock_unlock(&bpf_table_lock);
+	libsimple_lock_unlock(&bpf_mutation_gate);
 	if (retired)
 		desc_release(retired);
 	if (failed)
@@ -579,24 +596,27 @@ void bpf_device_dup_finish(int oldfd, long result)
 
 void bpf_device_close_begin(void)
 {
-	libsimple_lock_lock(&bpf_table_lock);
+	libsimple_lock_lock(&bpf_mutation_gate);
 }
 
 void bpf_device_close_finish(int fd)
 {
 	/* Linux releases a valid fd even when close reports EINTR/EIO. An
 	 * EBADF result also cannot authorize a stale numeric registry slot. */
+	libsimple_lock_lock(&bpf_table_lock);
 	struct bpf_desc* retired = desc_unregister_locked(fd);
 	libsimple_lock_unlock(&bpf_table_lock);
+	libsimple_lock_unlock(&bpf_mutation_gate);
 	if (retired)
 		desc_release(retired);
 }
 
-// Private capture only. Serialize capture against registry publication and
-// retirement, and match the duplicated socket by kernel cookie, never by a
-// descriptor number that a concurrent dup2 or close may already have reused.
-// If retirement won before capture, reject an unrecognized packet socket;
-// never report its backing socket as ordinary native metadata.
+// Private capture only. Serialize against registry publication and
+// retirement, not the potentially blocking kernel mutation. An in-flight
+// duplicate retains both source and prior target records until publication;
+// match whichever socket the kernel actually retained, never a numeric slot.
+// If retirement won before capture, reject an unrecognized packet socket.
+// Never report its backing socket as ordinary native metadata.
 static long capture_stat_for_domain(int fd, struct bpf_stat_snapshot* out, int bpf_domain)
 {
 	if (!out)
@@ -678,6 +698,7 @@ void bpf_device_postfork_child(void)
 {
 	// Other threads of the parent may have held these locks; they do not
 	// exist in the child.
+	libsimple_lock_init(&bpf_mutation_gate);
 	libsimple_lock_init(&bpf_table_lock);
 	for (int i = 0; i < BPF_MAX_FDS; i++)
 	{
@@ -1990,6 +2011,8 @@ static int race_target = -1;
 static uint64_t race_cookie[2];
 static int race_device[2];
 static int race_ready;
+/* The test caller owns begin/finish on the same thread. */
+static int race_pending;
 
 static int race_cleanup(void)
 {
@@ -2008,7 +2031,8 @@ static int race_cleanup(void)
 __attribute__((visibility("default")))
 int __darling_test_bpf_alias_race(int operation)
 {
-	enum { setup = 0, writer = 1, reader = 2, cleanup = 3 };
+	enum { setup = 0, writer = 1, reader = 2, cleanup = 3,
+		hold_replacement = 4, publish_replacement = 5, capture_replacement = 6 };
 	if (operation == setup) {
 		if (race_ready)
 			return -EBUSY;
@@ -2042,9 +2066,37 @@ int __darling_test_bpf_alias_race(int operation)
 		return 0;
 	}
 	if (operation == cleanup)
-		return race_cleanup();
+		return race_pending ? -EBUSY : race_cleanup();
 	if (!race_ready)
 		return -EINVAL;
+	if (operation == hold_replacement) {
+		if (race_pending)
+			return -EBUSY;
+		int source = race_fds[1][0];
+		int result = bpf_device_dup_begin(source, race_target);
+		if (result)
+			return result;
+#ifdef __NR_dup2
+		long replaced = LINUX_SYSCALL(__NR_dup2, source, race_target);
+#else
+		long replaced = LINUX_SYSCALL(__NR_dup3, source, race_target, 0);
+#endif
+		if (replaced != race_target) {
+			bpf_device_dup_finish(source, replaced);
+			return -EIO;
+		}
+		race_pending = 1;
+		return 0;
+	}
+	if (operation == publish_replacement) {
+		if (!race_pending)
+			return -EINVAL;
+		bpf_device_dup_finish(race_fds[1][0], race_target);
+		race_pending = 0;
+		return test_alias_capture(race_target, race_cookie[1], race_device[1]) ? 0 : -EIO;
+	}
+	if (operation == capture_replacement)
+		return test_alias_capture(race_target, race_cookie[1], race_device[1]) ? 0 : -EIO;
 	if (operation == writer) {
 		for (int i = 0; i < 512; i++) {
 			int source = race_fds[i & 1][0];
