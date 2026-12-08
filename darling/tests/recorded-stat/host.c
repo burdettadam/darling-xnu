@@ -127,6 +127,17 @@ int darling_readonly_regular_path_stat_guest(const char* path, size_t page,
 	return darling_readonly_regular_stat(&source_operand, output);
 }
 
+static uint32_t source_kind = DARLING_RECORDED_KIND_DIRECTORY;
+int darling_readonly_path_stat_guest(const char* path, size_t page, uint32_t policy,
+	struct darling_recorded_path_stat* output)
+{
+	(void)policy;
+	int result = darling_readonly_regular_path_stat_guest(path, page, &output->fields);
+	if (!result)
+		output->kind = source_kind;
+	return result;
+}
+
 long linux_syscall(long a, long b, long c, long d, long e, long f, int number)
 {
 	if (number == SYS_process_vm_writev)
@@ -348,6 +359,21 @@ int main(void)
 	source_error = 0;
 	check(darling_readonly_stat64_path_guest("/object", 4096, NULL) == -EFAULT,
 		"path stat uses counted fault-aware guest copyout");
+	source_kind = DARLING_RECORDED_KIND_DIRECTORY;
+	check(darling_readonly_typed_stat_guest("/object", 4096, 0, &legacy) == 0 &&
+		legacy.st_mode == (S_IFDIR | source_values.permissions) && legacy.st_uid == source_values.uid &&
+		darling_readonly_typed_stat64_guest("/object", 4096, 0, &wide) == 0 &&
+		wide.st_mode == legacy.st_mode && wide.st_ino == legacy.st_ino,
+		"both typed layouts project directory mode with shared identity");
+	source_kind = DARLING_RECORDED_KIND_SYMLINK;
+	check(darling_readonly_typed_stat64_guest("/object", 4096, 2, &wide) == 0 &&
+		wide.st_mode == (S_IFLNK | source_values.permissions) &&
+		wide.st_ino == source_values.inode && wide.st_rdev == 0,
+		"typed symlink projects explicit type without special-device fabrication");
+	memcpy(&wide_old, &wide, sizeof(wide));
+	source_kind = 99;
+	check(darling_readonly_typed_stat64_guest("/object", 4096, 0, &wide) == -EINVAL &&
+		!memcmp(&wide_old, &wide, sizeof(wide)), "invalid type never reaches guest copyout");
 	printf("recorded stat projection and delivery: %u checks, %u failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

@@ -234,3 +234,36 @@ cleanup:
 	darling_readonly_release(&operand);
 	return result ? errno_linux_to_bsd(result) : 0;
 }
+
+VISIBLE
+int __darling_test_typed_path_stat(size_t page)
+{
+	struct stat legacy;
+	darling_stat64_t directory, literal, followed, regular;
+	const uint32_t follow = DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW;
+	const uint32_t retain = DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN;
+	int result = darling_readonly_typed_stat64_guest("/private", page, follow, &directory);
+	if (result)
+		return errno_linux_to_bsd(result);
+	result = darling_readonly_typed_stat64_guest("/config-link", page, retain, &literal);
+	if (result)
+		return errno_linux_to_bsd(result);
+	result = darling_readonly_typed_stat64_guest("/config-link", page, follow, &followed);
+	if (result)
+		return errno_linux_to_bsd(result);
+	result = darling_readonly_typed_stat64_guest("/private/config", page, follow, &regular);
+	if (result)
+		return errno_linux_to_bsd(result);
+	result = darling_readonly_typed_stat_guest("/config-link", page, retain, &legacy);
+	if (result)
+		return errno_linux_to_bsd(result);
+	if (!S_ISDIR(directory.st_mode) || directory.st_nlink < 2 ||
+		!S_ISLNK(literal.st_mode) || literal.st_ino == regular.st_ino ||
+		!S_ISREG(followed.st_mode) || followed.st_ino != regular.st_ino ||
+		followed.st_uid != regular.st_uid || followed.st_mode != regular.st_mode ||
+		directory.st_dev != regular.st_dev || literal.st_dev != regular.st_dev ||
+		legacy.st_ino != literal.st_ino || legacy.st_mode != literal.st_mode ||
+		darling_readonly_typed_stat64_guest("/config-link", page, retain, 0) != -LINUX_EFAULT)
+		return errno_linux_to_bsd(-LINUX_EIO);
+	return 0;
+}

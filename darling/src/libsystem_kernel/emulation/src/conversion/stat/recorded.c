@@ -53,10 +53,10 @@ static int validate(const struct darling_recorded_regular_stat* v,
 /* Identity, owner, mode, link count and generation are supplied by guest
  * policy, never native pipe status or calling-process IDs. Regular files
  * have no special-device number; reserved storage is explicitly zeroed. */
-#define PROJECT_COMMON(dst, v) do { \
+#define PROJECT_COMMON(dst, v, type) do { \
 	(dst).st_dev = (v)->device; \
 	(dst).st_ino = (v)->inode; \
-	(dst).st_mode = S_IFREG | (v)->permissions; \
+	(dst).st_mode = (type) | (v)->permissions; \
 	(dst).st_nlink = (v)->links; \
 	(dst).st_uid = (v)->uid; \
 	(dst).st_gid = (v)->gid; \
@@ -70,7 +70,7 @@ static int validate(const struct darling_recorded_regular_stat* v,
 	ASSIGN_TIME((dst).st_ctimespec, (v)->change); \
 } while (0)
 
-int darling_recorded_regular_stat_project64(const struct darling_recorded_regular_stat* v,
+static int project64(const struct darling_recorded_regular_stat* v, unsigned int type,
 	darling_stat64_t* output)
 {
 	if (!output)
@@ -80,17 +80,17 @@ int darling_recorded_regular_stat_project64(const struct darling_recorded_regula
 	if (result)
 		return result;
 	__builtin_memset(&candidate, 0, sizeof(candidate));
-	PROJECT_COMMON(candidate, v);
+	PROJECT_COMMON(candidate, v, type);
 	ASSIGN_TIME(candidate.st_birthtimespec, v->birth);
 	__builtin_memcpy(output, &candidate, sizeof(candidate));
 	return 0;
 }
 
-int darling_recorded_regular_stat_project(const struct darling_recorded_regular_stat* v,
+static int project(const struct darling_recorded_regular_stat* v, unsigned int type,
 	struct stat* output)
 {
 #if defined(__aarch64__) || defined(__arm64__)
-	return darling_recorded_regular_stat_project64(v, output);
+	return project64(v, type, output);
 #else
 	if (!output)
 		return -LINUX_EFAULT;
@@ -99,8 +99,48 @@ int darling_recorded_regular_stat_project(const struct darling_recorded_regular_
 	if (result)
 		return result;
 	__builtin_memset(&candidate, 0, sizeof(candidate));
-	PROJECT_COMMON(candidate, v);
+	PROJECT_COMMON(candidate, v, type);
 	__builtin_memcpy(output, &candidate, sizeof(candidate));
 	return 0;
 #endif
+}
+
+static unsigned int recorded_type(uint32_t kind)
+{
+	switch (kind) {
+	case DARLING_RECORDED_KIND_REGULAR: return S_IFREG;
+	case DARLING_RECORDED_KIND_DIRECTORY: return S_IFDIR;
+	case DARLING_RECORDED_KIND_SYMLINK: return S_IFLNK;
+	default: return 0;
+	}
+}
+
+int darling_recorded_regular_stat_project(const struct darling_recorded_regular_stat* v,
+	struct stat* output)
+{
+	return project(v, S_IFREG, output);
+}
+
+int darling_recorded_regular_stat_project64(const struct darling_recorded_regular_stat* v,
+	darling_stat64_t* output)
+{
+	return project64(v, S_IFREG, output);
+}
+
+int darling_recorded_path_stat_project(const struct darling_recorded_path_stat* v,
+	struct stat* output)
+{
+	if (!v || !output)
+		return -LINUX_EFAULT;
+	unsigned int type = recorded_type(v->kind);
+	return type ? project(&v->fields, type, output) : -LINUX_EINVAL;
+}
+
+int darling_recorded_path_stat_project64(const struct darling_recorded_path_stat* v,
+	darling_stat64_t* output)
+{
+	if (!v || !output)
+		return -LINUX_EFAULT;
+	unsigned int type = recorded_type(v->kind);
+	return type ? project64(&v->fields, type, output) : -LINUX_EINVAL;
 }

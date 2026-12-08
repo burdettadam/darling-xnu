@@ -119,6 +119,11 @@ int darling_readonly_describe(const struct darling_readonly_operand* operand,
 int darling_readonly_regular_path_stat_guest(const char* path, size_t native_page_size,
 	struct darling_recorded_regular_stat* output);
 
+/* Absolute pathname metadata with explicit Follow/Retain policy and type.
+ * No read grant, native descriptor or fallback is created. */
+int darling_readonly_path_stat_guest(const char* path, size_t native_page_size,
+	uint32_t final_symlink, struct darling_recorded_path_stat* output);
+
 int darling_readonly_get_status_flags(const struct darling_readonly_operand* operand,
 	int* flags);
 int darling_readonly_set_status_flags(const struct darling_readonly_operand* operand,

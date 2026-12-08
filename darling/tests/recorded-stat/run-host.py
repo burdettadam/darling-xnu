@@ -56,7 +56,9 @@ substitutions.update(nlink_t="uint16_t", __uint32_t="uint32_t",
                      __int32_t="int32_t", __int64_t="int64_t")
 declarations = re.sub(r"\b(" + "|".join(substitutions) + r")\b",
                       lambda m: substitutions[m.group()], declarations)
-mode = re.search(r"^#define S_IFREG\s+[0-7]+", (xnu / "bsd/sys/_types/_s_ifmt.h").read_text(), re.M).group(0)
+mode_header = (xnu / "bsd/sys/_types/_s_ifmt.h").read_text()
+mode = "\n".join(re.search(r"^#define " + name + r"\s+[0-7]+", mode_header, re.M).group(0)
+                 for name in ("S_IFREG", "S_IFDIR", "S_IFLNK"))
 with tempfile.TemporaryDirectory(prefix="darling-recorded-stat-") as temp:
     work = pathlib.Path(temp)
     (work / "include/darling").mkdir(parents=True)

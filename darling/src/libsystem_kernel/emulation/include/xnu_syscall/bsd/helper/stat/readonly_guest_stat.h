@@ -3,6 +3,7 @@
 #define DARLING_READONLY_GUEST_STAT_H
 
 #include <stddef.h>
+#include <stdint.h>
 #include <darling/emulation/conversion/stat/types.h>
 
 struct darling_readonly_operand;
@@ -26,6 +27,14 @@ int darling_readonly_stat_path_guest(const char* path, size_t native_page_size,
 	struct stat* output);
 int darling_readonly_stat64_path_guest(const char* path, size_t native_page_size,
 	darling_stat64_t* output);
+
+/* Typed selected-path delivery for stat/lstat. The caller chooses the
+ * explicit final-symlink policy; no namespace classification or native
+ * fallback is inferred from a failed managed lookup. */
+int darling_readonly_typed_stat_guest(const char* path, size_t native_page_size,
+	uint32_t final_symlink, struct stat* output);
+int darling_readonly_typed_stat64_guest(const char* path, size_t native_page_size,
+	uint32_t final_symlink, darling_stat64_t* output);
 
 /* Dormant descriptor dispatcher for an explicitly selected caller. Capture and
  * classify the fd once, then retain it for either route. Native callbacks use

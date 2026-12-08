@@ -65,6 +65,30 @@ int darling_readonly_stat64_path_guest(const char* path, size_t native_page_size
 	return result ? result : copy_stat(output, &candidate, sizeof(candidate));
 }
 
+int darling_readonly_typed_stat_guest(const char* path, size_t native_page_size,
+	uint32_t final_symlink, struct stat* output)
+{
+	struct darling_recorded_path_stat values;
+	int result = darling_readonly_path_stat_guest(path, native_page_size, final_symlink, &values);
+	if (result)
+		return result;
+	struct stat candidate;
+	result = darling_recorded_path_stat_project(&values, &candidate);
+	return result ? result : copy_stat(output, &candidate, sizeof(candidate));
+}
+
+int darling_readonly_typed_stat64_guest(const char* path, size_t native_page_size,
+	uint32_t final_symlink, darling_stat64_t* output)
+{
+	struct darling_recorded_path_stat values;
+	int result = darling_readonly_path_stat_guest(path, native_page_size, final_symlink, &values);
+	if (result)
+		return result;
+	darling_stat64_t candidate;
+	result = darling_recorded_path_stat_project64(&values, &candidate);
+	return result ? result : copy_stat(output, &candidate, sizeof(candidate));
+}
+
 int darling_readonly_fstat_dispatch(int fd, struct stat* output,
 	darling_native_stat_guest_fn native_stat)
 {

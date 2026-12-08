@@ -22,4 +22,11 @@ int darling_recorded_regular_stat_project(const struct darling_recorded_regular_
 int darling_recorded_regular_stat_project64(const struct darling_recorded_regular_stat* values,
 	darling_stat64_t* output);
 
+/* Typed path conversion uses the same checked fields. The explicit kind
+ * selects a regular file, directory or symlink; unknown types refuse. */
+int darling_recorded_path_stat_project(const struct darling_recorded_path_stat* values,
+	struct stat* output);
+int darling_recorded_path_stat_project64(const struct darling_recorded_path_stat* values,
+	darling_stat64_t* output);
+
 #endif

@@ -335,6 +335,25 @@ int dserver_rpc_readonly_filesystem_regular_path_stat(uint32_t path_length, cons
     return stat_values(present, device, inode, links, size, blocks512, block_size, uid, gid, permissions, flags, generation, access_seconds, access_nanoseconds, modification_seconds, modification_nanoseconds, change_seconds, change_nanoseconds, birth_seconds, birth_nanoseconds);
 }
 
+static unsigned typed_path_calls;
+static uint32_t typed_kind = DARLING_RECORDED_KIND_DIRECTORY, observed_typed_policy;
+int dserver_rpc_readonly_filesystem_path_stat(uint32_t path_length, const uint8_t* path, uint32_t policy,
+    uint32_t* kind, uint32_t* present, int32_t* device, uint64_t* inode,
+    uint64_t* links, uint64_t* size, uint64_t* blocks512,
+    uint64_t* block_size, uint32_t* uid, uint32_t* gid,
+    uint32_t* permissions, uint32_t* flags, uint32_t* generation,
+    int64_t* access_seconds, int32_t* access_nanoseconds, int64_t* modification_seconds,
+    int32_t* modification_nanoseconds, int64_t* change_seconds, int32_t* change_nanoseconds,
+    int64_t* birth_seconds, int32_t* birth_nanoseconds)
+{
+    ++typed_path_calls;
+    observed_typed_policy = policy;
+    *kind = typed_kind;
+    if (path_length != strlen(expected_path) || memcmp(path, expected_path, path_length))
+        return -EINVAL;
+    return stat_values(present, device, inode, links, size, blocks512, block_size, uid, gid, permissions, flags, generation, access_seconds, access_nanoseconds, modification_seconds, modification_nanoseconds, change_seconds, change_nanoseconds, birth_seconds, birth_nanoseconds);
+}
+
 int dserver_rpc_readonly_filesystem_set_flags(int fd, uint32_t flags)
 {
     ++set_flags_calls;
@@ -1094,6 +1113,35 @@ static void regular_path_stat_controls(void)
         classify_calls == before_classify, "path stat never acquires or classifies an open lease");
 }
 
+static void typed_path_controls(void)
+{
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    struct darling_recorded_path_stat result = {0};
+    unsigned before = typed_path_calls;
+    const uint32_t follow = DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW;
+    const uint32_t retain = DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN;
+    check(darling_readonly_path_stat_guest("/object", page, follow, &result) == 0 &&
+        result.kind == DARLING_RECORDED_KIND_DIRECTORY && observed_typed_policy == follow &&
+        result.fields.uid == 31 && result.fields.inode == 77, "typed directory metadata uses recorded fields");
+    typed_kind = DARLING_RECORDED_KIND_SYMLINK;
+    check(darling_readonly_path_stat_guest("/object", page, retain, &result) == 0 &&
+        result.kind == DARLING_RECORDED_KIND_SYMLINK && observed_typed_policy == retain,
+        "typed stat retains the final symlink");
+    unsigned char prior[sizeof(result)];
+    memcpy(prior, &result, sizeof(result));
+    typed_kind = 99;
+    check(darling_readonly_path_stat_guest("/object", page, retain, &result) == -EBADMSG &&
+        !memcmp(prior, &result, sizeof(result)), "unknown type preserves trusted output");
+    capabilities &= ~DSERVER_READONLY_FILESYSTEM_CAP_TYPED_PATH_STAT;
+    check(darling_readonly_path_stat_guest("/object", page, follow, &result) == -EOPNOTSUPP &&
+        typed_path_calls == before + 3, "older server refuses before typed call");
+    capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_TYPED_PATH_STAT;
+    unsigned status_before = status_calls;
+    check(darling_readonly_path_stat_guest("/object", page, DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT,
+        &result) == -EINVAL && status_calls == status_before && typed_path_calls == before + 3,
+        "open-only rejection policy is not admitted as typed stat");
+}
+
 int main(void)
 {
     native_controls();
@@ -1105,6 +1153,7 @@ int main(void)
     vector_delivery_controls();
     regular_stat_controls();
     regular_path_stat_controls();
+    typed_path_controls();
     for (unsigned index = 0; index < lease_count; ++index)
         close(leases[index].reader);
     printf("dormant readonly adapter: %u checks, %u failures\n", checks, failures);
