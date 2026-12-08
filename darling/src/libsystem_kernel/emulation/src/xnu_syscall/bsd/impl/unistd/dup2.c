@@ -26,6 +26,10 @@ long sys_dup2(int fd_from, int fd_to)
 		__simple_abort();
 	}
 
+	ret = bpf_device_dup_begin(fd_from, fd_to);
+	if (ret < 0)
+		return ret;
+
 	#if defined(__NR_dup2)
 		ret = LINUX_SYSCALL2(__NR_dup2, fd_from, fd_to);
 	#else		
@@ -36,14 +40,13 @@ long sys_dup2(int fd_from, int fd_to)
 		if (ret == LINUX_EINVAL && fd_from == fd_to)
 			ret = fd_to;
 	#endif
+	bpf_device_dup_finish(fd_from, ret);
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
 	else {
 		kqueue_dup(fd_from, fd_to);
 		if (fd_from != fd_to) {
 			// fd_to was closed and now refers to fd_from's file.
-			bpf_device_close(fd_to);
-			bpf_device_dup(fd_from, fd_to);
 			nosigpipe_dup(fd_from, fd_to);
 		}
 	}

@@ -45,6 +45,19 @@ void bpf_device_close(int fd);
 void bpf_device_dup(int oldfd, int newfd);
 void bpf_device_postfork_child(void);
 
+/* Selected descriptor mutation transaction. A successful begin holds the
+ * BPF table lock until exactly one finish, including on syscall failure.
+ * target == -1 denotes a kernel-allocated descriptor. Begin returns a
+ * negative Darwin errno before mutation if registry capacity is exhausted.
+ * No guest callbacks or blocking operations are permitted inside a pair.
+ * Finish takes the raw duplicate result (negative on failure) or a
+ * negative result after an already closed out-of-limit allocation.
+ * DYLD supplies no-op bookkeeping. The public stat dispatcher is unchanged. */
+int bpf_device_dup_begin(int oldfd, int target);
+void bpf_device_dup_finish(int oldfd, long result);
+void bpf_device_close_begin(void);
+void bpf_device_close_finish(int fd);
+
 // read(2), write(2) and ioctl(2) on a BPF descriptor. Each returns 0 and
 // leaves *retval untouched if fd is not a BPF device.
 int bpf_device_read(int fd, void* buf, size_t len, long* retval);

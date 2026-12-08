@@ -452,43 +452,144 @@ static struct bpf_desc* desc_lookup(int fd)
 	return found;
 }
 
-// Takes over one reference to d.
-static int desc_register(int fd, struct bpf_desc* d)
+// All _locked helpers require bpf_table_lock.
+static struct bpf_desc* desc_find_slot_locked(int fd)
 {
-	int ok = 0;
-	libsimple_lock_lock(&bpf_table_lock);
 	for (int i = 0; i < BPF_MAX_FDS; i++)
-	{
-		if (!bpf_fds[i].desc)
-		{
+		if (bpf_fds[i].desc && bpf_fds[i].fd == fd)
+			return bpf_fds[i].desc;
+	return NULL;
+}
+
+/* Cookie identity wins over numeric slots for the selected modern kernel.
+ * A cookie-less legacy device keeps its existing numeric bookkeeping; it
+ * cannot participate in private cookie-based stat capture. */
+static struct bpf_desc* desc_find_identity_locked(int fd)
+{
+	if (fd < 0 || !bpf_device_fd_count)
+		return NULL;
+	struct bpf_desc* slot = desc_find_slot_locked(fd);
+	if (slot && !slot->socket_cookie)
+		return slot;
+	uint64_t cookie = 0;
+	if (socket_cookie(fd, &cookie))
+		return NULL;
+	for (int i = 0; i < BPF_MAX_FDS; i++)
+		if (bpf_fds[i].desc && bpf_fds[i].desc->socket_cookie == cookie)
+			return bpf_fds[i].desc;
+	return NULL;
+}
+
+// Takes over one reference; never install duplicate numeric slots.
+static int desc_register_locked(int fd, struct bpf_desc* d)
+{
+	if (desc_find_slot_locked(fd))
+		return 0;
+	for (int i = 0; i < BPF_MAX_FDS; i++) {
+		if (!bpf_fds[i].desc) {
 			bpf_fds[i].fd = fd;
 			bpf_fds[i].desc = d;
 			__atomic_add_fetch(&bpf_device_fd_count, 1, __ATOMIC_ACQ_REL);
-			ok = 1;
-			break;
+			return 1;
 		}
 	}
+	return 0;
+}
+
+static int desc_register(int fd, struct bpf_desc* d)
+{
+	libsimple_lock_lock(&bpf_table_lock);
+	int ok = desc_register_locked(fd, d);
 	libsimple_lock_unlock(&bpf_table_lock);
 	return ok;
 }
 
 // Returns the reference the table held, or NULL.
-static struct bpf_desc* desc_unregister(int fd)
+static struct bpf_desc* desc_unregister_locked(int fd)
 {
-	struct bpf_desc* d = NULL;
-	libsimple_lock_lock(&bpf_table_lock);
-	for (int i = 0; i < BPF_MAX_FDS; i++)
-	{
-		if (bpf_fds[i].desc && bpf_fds[i].fd == fd)
-		{
-			d = bpf_fds[i].desc;
+	for (int i = 0; i < BPF_MAX_FDS; i++) {
+		if (bpf_fds[i].desc && bpf_fds[i].fd == fd) {
+			struct bpf_desc* d = bpf_fds[i].desc;
 			bpf_fds[i].desc = NULL;
 			__atomic_sub_fetch(&bpf_device_fd_count, 1, __ATOMIC_ACQ_REL);
-			break;
+			return d;
 		}
 	}
+	return NULL;
+}
+
+static struct bpf_desc* desc_unregister(int fd)
+{
+	libsimple_lock_lock(&bpf_table_lock);
+	struct bpf_desc* d = desc_unregister_locked(fd);
 	libsimple_lock_unlock(&bpf_table_lock);
 	return d;
+}
+
+int bpf_device_dup_begin(int oldfd, int target)
+{
+	libsimple_lock_lock(&bpf_table_lock);
+	/* Refuse before dup2 can destroy an unrelated target. For cooperating
+	 * wrappers, capacity cannot change before the matching finish. */
+	if (target != oldfd && bpf_device_fd_count == BPF_MAX_FDS &&
+		!desc_find_slot_locked(target) && desc_find_identity_locked(oldfd)) {
+		libsimple_lock_unlock(&bpf_table_lock);
+		return -ENFILE;
+	}
+	return 0;
+}
+
+void bpf_device_dup_finish(int oldfd, long result)
+{
+	struct bpf_desc* retired = NULL;
+	struct bpf_desc* failed = NULL;
+	if (result >= 0 && result != oldfd) {
+		int newfd = (int)result;
+		/* Match the actual kernel result before removing its old slot.
+		 * Never attach modern metadata solely from the old fd number.
+		 * The zero-cookie fallback is for the existing legacy path only. */
+		struct bpf_desc* source = NULL;
+		struct bpf_desc* old = desc_find_slot_locked(oldfd);
+		if (old && !old->socket_cookie)
+			source = old;
+		else {
+			uint64_t cookie = 0;
+			if (bpf_device_fd_count && socket_cookie(newfd, &cookie) == 0) {
+				for (int i = 0; i < BPF_MAX_FDS; i++) {
+					struct bpf_desc* candidate = bpf_fds[i].desc;
+					if (candidate && candidate->socket_cookie == cookie) {
+						source = candidate;
+						break;
+					}
+				}
+			}
+		}
+		if (source)
+			__atomic_add_fetch(&source->refs, 1, __ATOMIC_ACQ_REL);
+		retired = desc_unregister_locked(newfd);
+		if (source && !desc_register_locked(newfd, source))
+			failed = source;
+	}
+	libsimple_lock_unlock(&bpf_table_lock);
+	if (retired)
+		desc_release(retired);
+	if (failed)
+		desc_release(failed);
+}
+
+void bpf_device_close_begin(void)
+{
+	libsimple_lock_lock(&bpf_table_lock);
+}
+
+void bpf_device_close_finish(int fd)
+{
+	/* Linux releases a valid fd even when close reports EINTR/EIO. An
+	 * EBADF result also cannot authorize a stale numeric registry slot. */
+	struct bpf_desc* retired = desc_unregister_locked(fd);
+	libsimple_lock_unlock(&bpf_table_lock);
+	if (retired)
+		desc_release(retired);
 }
 
 // Private capture only. Serialize capture against registry publication and
@@ -1773,6 +1874,10 @@ long bpf_device_open(int minor, int bsd_flags) { return -ENOENT; }
 void bpf_device_close(int fd) { }
 void bpf_device_dup(int oldfd, int newfd) { }
 void bpf_device_postfork_child(void) { }
+int bpf_device_dup_begin(int oldfd, int target) { return 0; }
+void bpf_device_dup_finish(int oldfd, long result) { }
+void bpf_device_close_begin(void) { }
+void bpf_device_close_finish(int fd) { }
 int bpf_device_read(int fd, void* buf, size_t len, long* retval) { return 0; }
 int bpf_device_write(int fd, const void* buf, int len, long* retval) { return 0; }
 int bpf_device_ioctl(int fd, unsigned int cmd, void* arg, int* retval) { return 0; }

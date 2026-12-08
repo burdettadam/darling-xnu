@@ -364,6 +364,12 @@ static long sys_fcntl_common(int fd, int cmd, long arg, bool cancelable)
 				return -EINVAL;
 	}
 
+	const int duplicates = cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC;
+	if (duplicates) {
+		ret = bpf_device_dup_begin(fd, -1);
+		if (ret < 0)
+			return ret;
+	}
 #ifdef __NR_fcntl64
 	ret = LINUX_SYSCALL_C(cancelable && cmd == F_SETLKW, __NR_fcntl64, fd, linux_cmd, arg);
 #else
@@ -371,8 +377,16 @@ static long sys_fcntl_common(int fd, int cmd, long arg, bool cancelable)
 #endif
 	if (ret < 0)
 	{
+		if (duplicates)
+			bpf_device_dup_finish(fd, ret);
 		ret = errno_linux_to_bsd(ret);
 		return ret;
+	}
+	if (duplicates) {
+		ret = nofile_limit_check_new(ret);
+		bpf_device_dup_finish(fd, ret);
+		if (ret < 0)
+			return ret;
 	}
 
 	switch (cmd)
@@ -393,12 +407,8 @@ static long sys_fcntl_common(int fd, int cmd, long arg, bool cancelable)
 		} break;
 		case F_DUPFD:
 		case F_DUPFD_CLOEXEC:
-			ret = nofile_limit_check_new(ret);
-			if (ret >= 0) {
-				kqueue_dup(fd, ret);
-				bpf_device_dup(fd, ret);
-				nosigpipe_dup(fd, ret);
-			}
+			kqueue_dup(fd, ret);
+			nosigpipe_dup(fd, ret);
 			break;
 	}
 

@@ -39,14 +39,16 @@ long sys_close_nocancel(int fd)
 		}
 	}
 
-	// Forget BPF device state first, so that a descriptor number reused by
-	// another thread right after the close is not taken for the device.
-	bpf_device_close(fd);
 	nosigpipe_close(fd);
 	select_fd_closed(fd);
 	sockopt_extra_closed(fd);
 
+	/* The actual Linux close and registry retirement are serialized with
+	 * duplicate publication and private stat capture. Other hooks are not
+	 * called while holding the BPF table lock. */
+	bpf_device_close_begin();
 	ret = LINUX_SYSCALL1(__NR_close, fd);
+	bpf_device_close_finish(fd);
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
 	else {
