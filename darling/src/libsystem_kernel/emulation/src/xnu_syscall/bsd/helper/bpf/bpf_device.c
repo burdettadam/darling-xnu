@@ -39,6 +39,7 @@
 // as it does on macOS for a user without access to /dev/bpf*.
 
 #include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/bpf/fork_registry.h>
 
 #include <sys/errno.h>
 
@@ -311,7 +312,7 @@ struct bpf_desc {
 	unsigned long bufs_alloc;
 };
 
-#define BPF_MAX_FDS 256
+#define BPF_MAX_FDS DARLING_BPF_REGISTRY_CAPACITY
 
 struct bpf_fd_slot {
 	int fd;
@@ -692,6 +693,43 @@ void bpf_device_dup(int oldfd, int newfd)
 	// The new descriptor shares the open file, as on XNU.
 	if (!desc_register(newfd, d))
 		desc_release(d);
+}
+
+/* A bounded read-only preflight of registered aliases. Holding the
+ * mutation gate and table excludes cooperating publication while sampling;
+ * active users may drop references and cause a conservative refusal.
+ * No per-description lock is acquired in the opposite order. No fork lock
+ * is carried across host libc. This is intentionally not called by sys_fork. */
+int bpf_device_fork_registry_preflight(void)
+{
+	struct darling_bpf_fork_slot slots[BPF_MAX_FDS];
+	unsigned int references[BPF_MAX_FDS];
+	size_t count = 0;
+	libsimple_lock_lock(&bpf_mutation_gate);
+	libsimple_lock_lock(&bpf_table_lock);
+	for (size_t i = 0; i < BPF_MAX_FDS; ++i) {
+		struct bpf_desc* d = bpf_fds[i].desc;
+		if (!d)
+			continue;
+		uint64_t observed = 0;
+		(void)socket_cookie(bpf_fds[i].fd, &observed);
+		slots[count++] = (struct darling_bpf_fork_slot) {
+			.fd = bpf_fds[i].fd,
+			.description = (uintptr_t)d,
+			.recorded_cookie = d->socket_cookie,
+			.observed_cookie = observed,
+			.references = (unsigned int)__atomic_load_n(&d->refs, __ATOMIC_ACQUIRE)
+		};
+	}
+	enum darling_bpf_fork_status result = darling_bpf_fork_plan(slots, count, references);
+	libsimple_lock_unlock(&bpf_table_lock);
+	libsimple_lock_unlock(&bpf_mutation_gate);
+	switch (result) {
+	case DARLING_BPF_FORK_READY: return 0;
+	case DARLING_BPF_FORK_BUSY: return -LINUX_EBUSY;
+	case DARLING_BPF_FORK_UNVERIFIED: return -LINUX_EOPNOTSUPP;
+	default: return -LINUX_EBADMSG;
+	}
 }
 
 void bpf_device_postfork_child(void)

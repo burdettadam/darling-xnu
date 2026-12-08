@@ -85,6 +85,10 @@ struct bpf_stat_snapshot {
 };
 #ifndef VARIANT_DYLD
 long bpf_device_capture_stat(int fd, struct bpf_stat_snapshot* out);
+/* Dormant observation of the current registered alias inventory under
+ * mutation exclusion. Does not authorize or perform fork, change
+ * references, close descriptors or repair mutable state. */
+int bpf_device_fork_registry_preflight(void);
 #endif
 
 #endif // DARLING_EMULATION_BPF_DEVICE_H
