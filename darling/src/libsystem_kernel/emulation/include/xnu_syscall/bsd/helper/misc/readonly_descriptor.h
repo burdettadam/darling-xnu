@@ -59,6 +59,32 @@ int darling_readonly_acquire_dispatch_minimum(int fd, int minimum,
 int darling_readonly_classify_owned_pipe(int fd, uint32_t* route, uint32_t* access);
 int darling_readonly_acquire_owned_pipe(int fd, int minimum,
 	struct darling_readonly_operand* operand);
+/* The appended directory contract retains the older classifiers unchanged.
+ * Managed kind/access identify a regular or directory lease; ordinary owned
+ * pipes keep their explicit route and endpoint direction. */
+int darling_readonly_classify_node(int fd, uint32_t* route, uint32_t* kind, uint32_t* access);
+int darling_readonly_acquire_node(int fd, int minimum, struct darling_readonly_operand* operand,
+	uint32_t* kind);
+/* Direct descriptor arguments are captured by the single SCM_RIGHTS request,
+ * avoiding a preliminary local alias that would consume an open result slot.
+ * Absolute/AT_FDCWD callers use open_node_path and do not inspect a dirfd. */
+int darling_readonly_open_node_path(const char* path, size_t length,
+	uint32_t final_symlink, uint32_t options, struct darling_readonly_operand* operand,
+	struct darling_readonly_metadata* metadata);
+int darling_readonly_open_node_at(int directory, const char* path, size_t length,
+	uint32_t final_symlink, uint32_t options, struct darling_readonly_operand* operand,
+	struct darling_readonly_metadata* metadata);
+int darling_readonly_node_stat(const struct darling_readonly_operand* operand,
+	struct darling_recorded_path_stat* output);
+int darling_readonly_stat_at(int directory, const char* path, size_t length,
+	uint32_t final_symlink, struct darling_recorded_path_stat* output);
+int darling_readonly_descriptor_cwd(int descriptor, uint32_t operation);
+/* Fetch and validate an authority-owned, NUL-terminated directory path before
+ * counted delivery to the guest's MAXPATHLEN buffer. A short copy returns
+ * EFAULT without rolling back the written prefix. No host fd path is used. */
+int darling_readonly_descriptor_path_guest(const struct darling_readonly_operand* operand, char* output);
+int darling_readonly_get_node_status_flags(const struct darling_readonly_operand* operand, int* flags);
+int darling_readonly_set_node_status_flags(const struct darling_readonly_operand* operand, int flags);
 int darling_readonly_open_absolute(const char* path, size_t length,
 	struct darling_readonly_operand* operand, struct darling_readonly_metadata* metadata);
 /* The original open follows the final symlink through its unchanged RPC. This

@@ -433,13 +433,23 @@ static long managed_fcntl_callback(const struct darling_readonly_operand* operan
 	struct fcntl_context* context = opaque;
 	if (context->command == F_GETFL) {
 		int flags = 0;
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY)
+		int error = darling_readonly_get_node_status_flags(operand, &flags);
+#else
 		int error = darling_readonly_get_status_flags(operand, &flags);
+#endif
 		return error ? errno_linux_to_bsd(error) : flags;
 	}
 	if (context->command == F_SETFL)
 		return context->argument < INT_MIN || context->argument > INT_MAX ?
 			errno_linux_to_bsd(-LINUX_EINVAL) :
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY)
+			errno_linux_to_bsd(darling_readonly_set_node_status_flags(operand, (int)context->argument));
+	if (context->command == F_GETPATH)
+		return errno_linux_to_bsd(darling_readonly_descriptor_path_guest(operand, (char*)context->argument));
+#else
 			errno_linux_to_bsd(darling_readonly_set_status_flags(operand, (int)context->argument));
+#endif
 	return errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
 }
 #endif
@@ -456,6 +466,9 @@ static long sys_fcntl_common(int fd, int cmd, long arg, bool cancelable)
 		case F_SETFD: operation = DARLING_OWNED_PIPE_SET_DESCRIPTOR_FLAGS; break;
 		case F_DUPFD: operation = DARLING_OWNED_PIPE_DUP; break;
 		case F_DUPFD_CLOEXEC: operation = DARLING_OWNED_PIPE_DUP_CLOEXEC; break;
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY)
+		case F_GETPATH: operation = DARLING_OWNED_PIPE_MANAGED_ONLY; break;
+#endif
 	}
 	struct fcntl_context context = { fd, cmd, arg, cancelable };
 #if defined(DARLING_TEST_PUBLIC_FILE_READ)

@@ -12,4 +12,11 @@ typedef long (*darling_native_chdir_bsd_fn)(const char* path);
 long darling_readonly_chdir_dispatch_bsd(const char* path, size_t native_page_size,
 	uint32_t operation, darling_native_chdir_bsd_fn native_chdir);
 
+typedef long (*darling_native_fchdir_bsd_fn)(int descriptor);
+/* Selected descriptor changes use the single transport-owned SCM_RIGHTS
+ * input and retained-directory publication. Legacy keeps its original slot
+ * callback; no failed managed change permits native fallback. */
+long darling_readonly_fchdir_dispatch_bsd(int descriptor, uint32_t operation,
+	darling_native_fchdir_bsd_fn native_fchdir);
+
 #endif

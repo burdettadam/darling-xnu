@@ -67,6 +67,10 @@ static size_t guest_expected_count;
 static struct iovec* guest_mutate_vectors;
 static int guest_wire_valid;
 static int guest_allocation_error, guest_live_mappings;
+static int directory_output_control;
+static void* directory_output_start;
+static size_t directory_output_size;
+static long directory_output_limit = -1;
 
 static void check(int condition, const char* label)
 {
@@ -89,6 +93,17 @@ long linux_syscall(long a1, long a2, long a3, long a4, long a5, long a6, int num
         ++memory_calls;
         if (memory_error)
             return -memory_error;
+        if (directory_output_control) {
+            const struct iovec* local = (const void*)a2;
+            const struct iovec* remote = (const void*)a4;
+            if (a3 != 1 || a5 != 1 || remote->iov_base != directory_output_start ||
+                remote->iov_len > directory_output_size || local->iov_len != remote->iov_len) return -EFAULT;
+            size_t count = remote->iov_len;
+            if (directory_output_limit >= 0 && count > (size_t)directory_output_limit)
+                count = (size_t)directory_output_limit;
+            memcpy(remote->iov_base, local->iov_base, count);
+            return (long)count;
+        }
     }
     if (number == SYS_process_vm_readv) {
         ++input_memory_calls;
@@ -1706,8 +1721,16 @@ static void guest_read_controls(void)
     capabilities = DSERVER_READONLY_FILESYSTEM_CAPABILITIES;
 }
 
+#include "directory-controls.inc"
+
 int main(int argc, char** argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--directories")) {
+        directory_controls();
+        for (unsigned index = 0; index < lease_count; ++index) close(leases[index].reader);
+        printf("directory descriptor adapter: %u checks, %u failures\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--owned-pipe")) {
         owned_pipe_controls();
         printf("typed pipe adapter: %u checks, %u failures\n", checks, failures);

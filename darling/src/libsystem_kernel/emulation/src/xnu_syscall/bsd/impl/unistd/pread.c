@@ -59,7 +59,7 @@ static long sys_pread_common(int fd, void* mem, size_t len, long long ofs, bool 
 #if (defined(DARLING_TEST_PUBLIC_FILE_OPEN) || defined(DARLING_TEST_STARTUP_PIPE_STREAMS)) && !defined(VARIANT_DYLD)
 	struct pread_context context = { mem, len, ofs, cancelable };
 #if defined(DARLING_TEST_PUBLIC_FILE_READ)
-	return darling_owned_descriptor_dispatch_bsd(fd, DARLING_OWNED_PIPE_OBJECT,
+	return darling_owned_descriptor_dispatch_bsd(fd, DARLING_OWNED_PIPE_READ,
 		0, native_pread_callback, managed_pread_callback, &context);
 #elif defined(DARLING_TEST_STARTUP_PIPE_STREAMS)
 	return darling_owned_pipe_dispatch_bsd(fd, DARLING_OWNED_PIPE_OBJECT,

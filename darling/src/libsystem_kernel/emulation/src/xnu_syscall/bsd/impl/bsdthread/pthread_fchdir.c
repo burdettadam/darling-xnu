@@ -52,9 +52,14 @@ long sys_pthread_fchdir(int newfd)
 	if (newfd == -1)
 		return darling_readonly_chdir_dispatch_bsd(NULL, 0,
 			DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CLEAR, native_clear);
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY)
+	return darling_readonly_fchdir_dispatch_bsd(newfd,
+		DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CHDIR, native_pthread_fchdir);
+#else
 	int result = darling_readonly_native_path();
 	if (result)
 		return errno_linux_to_bsd(result);
+#endif
 #endif
 	return native_pthread_fchdir(newfd);
 }

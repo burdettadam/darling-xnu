@@ -11,7 +11,8 @@ as `xnu_readonly_open_wrappers` on Linux x86_64.
 
 The runner compiles the actual `open`/`openat`, `fstat`/`fstat64`, `fcntl`,
 `dup`/`dup2`, `close`, `lseek`, and scalar/vector read/write wrapper bodies. It checks
-default, dyld, public-open, startup-owned-pipe, and composed regular-read builds. Native operations use owned host descriptors;
+default, dyld, public-open, startup-owned-pipe, composed regular-read, and
+selected-directory builds. Native operations use owned host descriptors;
 the transport, pathname preparation, and counted memory interfaces are explicit
 fixture seams. Public stat layouts and fcntl constants come from the pinned XNU
 headers, shared with the recorded-stat runner. This is a wrapper contract test,
@@ -128,3 +129,42 @@ The added regular-read controls follow the public
 [readv/preadv](https://man7.org/linux/man-pages/man2/readv.2.html), and
 [open](https://man7.org/linux/man-pages/man2/open.2.html) contracts. They do not
 infer undocumented platform behavior or add application-specific handling.
+
+## Selected directory descriptions
+
+`DARLING_TEST_PUBLIC_DIRECTORY` defaults to `OFF` and requires public-read,
+public-open, startup streams and cwd dispatch together. The new typed adapter
+admits read-only regular and directory descriptions. Ordinary directory
+`O_RDONLY` supports the existing libc `getcwd` fast path; `O_DIRECTORY`,
+`O_CLOEXEC`, `O_NOFOLLOW` and `O_NONBLOCK` compose explicitly. NONBLOCK is retained
+for both admitted kinds and shared across aliases; CLOEXEC remains per slot.
+Existing profiles retain their previous flag, classification and refusal rules.
+
+Relative numeric `openat` and both `fstatat` layouts use the caller descriptor
+as one mandatory SCM_RIGHTS input, without a preliminary duplicate that would
+consume the lowest free result slot. Absolute paths ignore that descriptor;
+AT_FDCWD uses the existing effective cwd. Both `fstat` layouts consume typed
+authoritative metadata. Process/thread `fchdir` use retained directory
+descriptions, while the existing `pthread_fchdir(-1)` clears the thread override.
+Valid nondirectory anchors return ENOTDIR and invalid slots return EBADF.
+
+Directory `F_GETPATH` accepts an authority-owned absolute path of at most
+MAXPATHLEN bytes including NUL. The adapter validates the complete reply before
+counted copyout. Output faults return EFAULT and may leave a copied prefix;
+authority/format refusal leaves output untouched. Regular-file and pipe
+pathname queries remain unsupported. The existing libc implementation owns
+`getcwd` size and ERANGE handling; no replacement libc routine is introduced.
+
+The directory controls include real alias lifetime and slot flags, both stat
+layouts, direct relative anchors and absolute ignored anchors, final-link
+policy, thread/process cwd dispatch, NONBLOCK sharing, and counted pathname
+output. Directory read families return EISDIR; seek remains unsupported because
+this increment defines no enumeration cursor. Read-only writes remain EBADF.
+No directory enumeration, writable filesystem, descriptor import, managed exec,
+general table-exhaustion dup2 parity, or production activation is qualified.
+
+Provenance: public [POSIX open](https://man7.org/linux/man-pages/man3/open.3p.html)
+and [fstatat](https://man7.org/linux/man-pages/man3/fstatat.3p.html), Apple's
+[fchdir](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fchdir.2.html)
+and [fcntl](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fcntl.2.html),
+and pinned XNU ABI declarations. No external implementation was copied.

@@ -197,6 +197,61 @@ int darling_readonly_acquire_owned_pipe(int fd, int minimum,
 	return 0;
 }
 
+int darling_readonly_classify_node(int fd, uint32_t* route, uint32_t* kind, uint32_t* access)
+{
+	if (!route || !kind || !access)
+		return -LINUX_EFAULT;
+	if (fd < 0)
+		return -LINUX_EBADF;
+	int result = probe_required_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_DESCRIPTORS);
+	if (result)
+		return result;
+	uint32_t selected = UINT32_MAX, type = UINT32_MAX, direction = UINT32_MAX;
+	result = dserver_rpc_readonly_filesystem_classify_node(fd, &selected, &type, &direction);
+	if (result)
+		return result < 0 ? result : -LINUX_EBADMSG;
+	if (selected == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED) {
+		if ((type != DSERVER_READONLY_FILESYSTEM_KIND_REGULAR &&
+			type != DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY) ||
+			direction != DSERVER_READONLY_FILESYSTEM_ACCESS_READ)
+			return -LINUX_EBADMSG;
+	} else if (selected == DSERVER_READONLY_FILESYSTEM_ROUTE_OWNED_PIPE) {
+		if (type || (direction != DSERVER_READONLY_FILESYSTEM_ACCESS_READ &&
+			direction != DSERVER_READONLY_FILESYSTEM_ACCESS_WRITE))
+			return -LINUX_EBADMSG;
+	} else if (selected != DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE || type || direction) {
+		return -LINUX_EBADMSG;
+	}
+	*route = selected;
+	*kind = type;
+	*access = direction;
+	return 0;
+}
+
+int darling_readonly_acquire_node(int fd, int minimum, struct darling_readonly_operand* operand,
+	uint32_t* output_kind)
+{
+	int result = empty_operand(operand);
+	if (result)
+		return result;
+	if (minimum < 0)
+		return -LINUX_EINVAL;
+	long retained = native_fcntl(fd, LINUX_F_DUPFD_CLOEXEC, minimum);
+	if (retained < 0)
+		return (int)retained;
+	uint32_t route = UINT32_MAX, kind = UINT32_MAX, access = UINT32_MAX;
+	result = darling_readonly_classify_node((int)retained, &route, &kind, &access);
+	if (result) {
+		native_close((int)retained);
+		return result;
+	}
+	operand->fd = (int)retained;
+	operand->route = route;
+	if (output_kind)
+		*output_kind = kind;
+	return 0;
+}
+
 static int open_arguments(uint32_t final_symlink,
 	struct darling_readonly_operand* operand, struct darling_readonly_metadata* metadata)
 {
@@ -289,6 +344,95 @@ int darling_readonly_open_cwd(const char* path, size_t length, uint32_t final_sy
 	struct darling_readonly_operand* operand, struct darling_readonly_metadata* metadata)
 {
 	return open_path(path, length, final_symlink, 1, 1, operand, metadata);
+}
+
+static int node_path_arguments(const char* path, size_t length)
+{
+	if (!path)
+		return -LINUX_EFAULT;
+	if (!length)
+		return -LINUX_ENOENT;
+	if (length >= DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY)
+		return -LINUX_ENAMETOOLONG;
+	for (size_t index = 0; index < length; ++index)
+		if (!path[index])
+			return -LINUX_EINVAL;
+	return 0;
+}
+
+static int open_node(int directory, int anchored, const char* path, size_t length,
+	uint32_t final_symlink, uint32_t options, struct darling_readonly_operand* operand,
+	struct darling_readonly_metadata* metadata)
+{
+	int result = open_arguments(final_symlink, operand, metadata);
+	if (!result)
+		result = node_path_arguments(path, length);
+	if (result)
+		return result;
+	if (options & ~(DSERVER_READONLY_FILESYSTEM_OPEN_DIRECTORY | DSERVER_READONLY_FILESYSTEM_OPEN_NONBLOCK))
+		return -LINUX_EINVAL;
+	anchored = anchored && path[0] != '/';
+	if (anchored && directory < 0)
+		return -LINUX_EBADF;
+	result = probe_required_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_DESCRIPTORS);
+	if (result)
+		return result;
+	struct darling_readonly_metadata recorded = {0};
+	int writer = -1;
+	if (anchored)
+		result = dserver_rpc_readonly_filesystem_open_at(directory, (uint32_t)length,
+			(const uint8_t*)path, final_symlink, options, &writer, &recorded.kind,
+			&recorded.uid, &recorded.gid, &recorded.mode, &recorded.size,
+			&recorded.links, &recorded.content_revision);
+	else
+		result = dserver_rpc_readonly_filesystem_open_path((uint32_t)length,
+			(const uint8_t*)path, final_symlink, options, &writer, &recorded.kind,
+			&recorded.uid, &recorded.gid, &recorded.mode, &recorded.size,
+			&recorded.links, &recorded.content_revision);
+	if (result) {
+		if (writer >= 0)
+			native_close(writer);
+		return result < 0 ? result : -LINUX_EBADMSG;
+	}
+	if (writer < 0)
+		return -LINUX_EBADMSG;
+	long flags = native_fcntl(writer, LINUX_F_GETFD, 0);
+	if (flags < 0)
+		result = (int)flags;
+	else if (!(flags & FD_CLOEXEC) || (recorded.mode & ~UINT32_C(07777)) ||
+		(recorded.kind != DSERVER_READONLY_FILESYSTEM_KIND_REGULAR &&
+		 recorded.kind != DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY) ||
+		((options & DSERVER_READONLY_FILESYSTEM_OPEN_DIRECTORY) &&
+		 recorded.kind != DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY))
+		result = -LINUX_EBADMSG;
+	uint32_t route = UINT32_MAX, kind = UINT32_MAX, access = UINT32_MAX;
+	if (!result)
+		result = dserver_rpc_readonly_filesystem_classify_node(writer, &route, &kind, &access);
+	if (!result && (route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED || kind != recorded.kind ||
+		access != DSERVER_READONLY_FILESYSTEM_ACCESS_READ))
+		result = -LINUX_EBADMSG;
+	if (result) {
+		native_close(writer);
+		return result < 0 ? result : -LINUX_EBADMSG;
+	}
+	*metadata = recorded;
+	operand->fd = writer;
+	operand->route = route;
+	return 0;
+}
+
+int darling_readonly_open_node_path(const char* path, size_t length,
+	uint32_t final_symlink, uint32_t options, struct darling_readonly_operand* operand,
+	struct darling_readonly_metadata* metadata)
+{
+	return open_node(-1, 0, path, length, final_symlink, options, operand, metadata);
+}
+
+int darling_readonly_open_node_at(int directory, const char* path, size_t length,
+	uint32_t final_symlink, uint32_t options, struct darling_readonly_operand* operand,
+	struct darling_readonly_metadata* metadata)
+{
+	return open_node(directory, 1, path, length, final_symlink, options, operand, metadata);
 }
 
 int darling_readonly_open_absolute_policy_guest(const char* path, size_t native_page_size,
@@ -648,6 +792,139 @@ int darling_readonly_regular_path_stat_guest(const char* path, size_t native_pag
 		return -LINUX_EBADMSG;
 	*output = values;
 	return 0;
+}
+
+static int node_stat(int descriptor, const char* path, size_t length, uint32_t final_symlink,
+	int with_path, struct darling_recorded_path_stat* output)
+{
+	if (!output)
+		return -LINUX_EFAULT;
+	if (descriptor < 0)
+		return -LINUX_EBADF;
+	if (with_path) {
+		int error = node_path_arguments(path, length);
+		if (error)
+			return error;
+		if (final_symlink != DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW &&
+			final_symlink != DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN)
+			return -LINUX_EINVAL;
+	}
+	int result = probe_required_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_DESCRIPTORS);
+	if (result)
+		return result;
+	struct darling_recorded_path_stat selected = {0};
+	struct darling_recorded_regular_stat* v = &selected.fields;
+	if (with_path)
+		result = dserver_rpc_readonly_filesystem_stat_at(descriptor, (uint32_t)length,
+			(const uint8_t*)path, final_symlink, &selected.kind,
+			&v->present, &v->device, &v->inode, &v->links, &v->size, &v->blocks512,
+			&v->block_size, &v->uid, &v->gid, &v->permissions, &v->flags, &v->generation,
+			&v->access.seconds, &v->access.nanoseconds, &v->modification.seconds,
+			&v->modification.nanoseconds, &v->change.seconds, &v->change.nanoseconds,
+			&v->birth.seconds, &v->birth.nanoseconds);
+	else
+		result = dserver_rpc_readonly_filesystem_descriptor_stat(descriptor, &selected.kind,
+			&v->present, &v->device, &v->inode, &v->links, &v->size, &v->blocks512,
+			&v->block_size, &v->uid, &v->gid, &v->permissions, &v->flags, &v->generation,
+			&v->access.seconds, &v->access.nanoseconds, &v->modification.seconds,
+			&v->modification.nanoseconds, &v->change.seconds, &v->change.nanoseconds,
+			&v->birth.seconds, &v->birth.nanoseconds);
+	if (result < 0)
+		return result;
+	if (result || !darling_recorded_path_stat_valid_transport(&selected) ||
+		(!with_path && selected.kind != DSERVER_READONLY_FILESYSTEM_KIND_REGULAR &&
+		 selected.kind != DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY))
+		return -LINUX_EBADMSG;
+	*output = selected;
+	return 0;
+}
+
+int darling_readonly_node_stat(const struct darling_readonly_operand* operand,
+	struct darling_recorded_path_stat* output)
+{
+	int result = managed_operand(operand);
+	return result ? result : node_stat(operand->fd, NULL, 0, 0, 0, output);
+}
+
+int darling_readonly_stat_at(int directory, const char* path, size_t length,
+	uint32_t final_symlink, struct darling_recorded_path_stat* output)
+{
+	return node_stat(directory, path, length, final_symlink, 1, output);
+}
+
+int darling_readonly_descriptor_cwd(int descriptor, uint32_t operation)
+{
+	if (descriptor < 0)
+		return -LINUX_EBADF;
+	if (operation != DSERVER_READONLY_FILESYSTEM_CWD_PROCESS_CHDIR &&
+		operation != DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CHDIR)
+		return -LINUX_EINVAL;
+	int result = probe_required_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_DESCRIPTORS);
+	if (result)
+		return result;
+	result = dserver_rpc_readonly_filesystem_descriptor_cwd(descriptor, operation);
+	return result <= 0 ? result : -LINUX_EBADMSG;
+}
+
+int darling_readonly_descriptor_path_guest(const struct darling_readonly_operand* operand, char* output)
+{
+	int result = managed_operand(operand);
+	if (!result)
+		result = probe_required_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_DESCRIPTORS);
+	if (result)
+		return result;
+	uint8_t path[DSERVER_READONLY_FILESYSTEM_DESCRIPTOR_PATH_CAPACITY] = {0};
+	uint32_t count = UINT32_MAX;
+	result = dserver_rpc_readonly_filesystem_descriptor_path(operand->fd, sizeof(path), &count, path);
+	if (result)
+		return result < 0 ? result : -LINUX_EBADMSG;
+	if (!count || count > sizeof(path) || path[0] != '/' || path[count - 1])
+		return -LINUX_EBADMSG;
+	for (uint32_t index = 0; index + 1 < count; ++index)
+		if (!path[index])
+			return -LINUX_EBADMSG;
+	long copied = darling_copyout_counted(output, path, count);
+	return copied < 0 ? (int)copied : copied == count ? 0 : -LINUX_EFAULT;
+}
+
+static int node_status_flags(const struct darling_readonly_operand* operand, uint32_t operation,
+	uint32_t requested, int* flags)
+{
+	int result = managed_operand(operand);
+	if (!result)
+		result = probe_required_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_DESCRIPTORS);
+	if (result)
+		return result;
+	uint32_t kind = UINT32_MAX, access = UINT32_MAX, selected = UINT32_MAX;
+	result = dserver_rpc_readonly_filesystem_descriptor_flags(operand->fd, operation, requested,
+		&kind, &access, &selected);
+	if (result)
+		return result < 0 ? result : -LINUX_EBADMSG;
+	if ((kind != DSERVER_READONLY_FILESYSTEM_KIND_REGULAR && kind != DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY) ||
+		access != DSERVER_READONLY_FILESYSTEM_ACCESS_READ ||
+		(selected & ~(DSERVER_READONLY_FILESYSTEM_FLAG_APPEND | DSERVER_READONLY_FILESYSTEM_FLAG_NONBLOCK)) ||
+		(operation == DSERVER_READONLY_FILESYSTEM_FLAGS_SET && selected != requested))
+		return -LINUX_EBADMSG;
+	if (flags)
+		*flags = BSD_O_RDONLY | ((selected & DSERVER_READONLY_FILESYSTEM_FLAG_APPEND) ? BSD_O_APPEND : 0) |
+			((selected & DSERVER_READONLY_FILESYSTEM_FLAG_NONBLOCK) ? BSD_O_NONBLOCK : 0);
+	return 0;
+}
+
+int darling_readonly_get_node_status_flags(const struct darling_readonly_operand* operand, int* flags)
+{
+	if (!flags)
+		return -LINUX_EFAULT;
+	return node_status_flags(operand, DSERVER_READONLY_FILESYSTEM_FLAGS_GET, 0, flags);
+}
+
+int darling_readonly_set_node_status_flags(const struct darling_readonly_operand* operand, int flags)
+{
+	if (flags & ~(BSD_O_APPEND | BSD_O_NONBLOCK))
+		return -LINUX_EOPNOTSUPP;
+	uint32_t selected = ((flags & BSD_O_APPEND) ? DSERVER_READONLY_FILESYSTEM_FLAG_APPEND : 0) |
+		((flags & BSD_O_NONBLOCK) ? DSERVER_READONLY_FILESYSTEM_FLAG_NONBLOCK : 0);
+	return node_status_flags(operand, DSERVER_READONLY_FILESYSTEM_FLAGS_SET, selected, NULL);
 }
 
 int darling_readonly_path_stat_guest(const char* path, size_t native_page_size,

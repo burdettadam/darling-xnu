@@ -321,3 +321,39 @@ bound follows Apple's archived
 contract; the upper bound follows `UIO_MAXIOV` in the target's `bsd/sys/uio.h`.
 No external implementation code, undocumented platform quirk or new dependency
 was used.
+
+## Negotiated directory description adapters
+
+The appended directory capability is separate from all previous masks and RPCs.
+New open, relative-open/stat, descriptor-stat/cwd/path, typed-classification and
+status adapters support admitted regular and directory descriptions without
+changing the old regular-only providers. Typed replies are validated before
+trusted outputs are published. Failed open/classification closes any unpublished
+native lease; native CLOEXEC receipt remains mandatory. Relative input anchors
+are captured by the single SCM_RIGHTS transport operation, avoiding a client
+alias allocation before open returns its lowest free descriptor.
+
+The pathname adapter accepts an absolute, exactly terminated reply of at most
+1024 bytes including NUL and uses counted output. Protocol/refusal errors touch
+no guest output; a short memory transfer reports EFAULT with its actual prefix.
+Logical NONBLOCK and APPEND share the description; native descriptor flags stay
+per alias. No directory data cursor or enumeration behavior is fabricated.
+
+```sh
+sh darling/tests/readonly-descriptor/run-host.sh /path/to/darlingserver cc directories
+```
+
+This focused mode compiles the actual adapter with generated declarations and
+the declared peer in `directory-controls.inc`. It checks negotiation, exact
+input selection, received-descriptor ownership, malformed route/kind/access,
+typed metadata, flag replies, cwd errors and bounded pathname copyout. The
+pathname copy provider is explicitly controlled in this mode; older provider
+tests and their actual native memory behavior remain unchanged. It supplies no
+Server authority, guest runtime, permission or production qualification.
+
+Contracts use public POSIX [open](https://man7.org/linux/man-pages/man3/open.3p.html)
+and [fstatat](https://man7.org/linux/man-pages/man3/fstatat.3p.html), Apple's
+[fcntl](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fcntl.2.html)
+and [fchdir](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fchdir.2.html),
+the pinned public XNU bounds, and the new explicit protocol fields. No external
+implementation code was copied.

@@ -30,6 +30,9 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/openat.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/fcntl.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/fstat.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/stat/fstatat.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/fchdir.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/pthread_fchdir.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/read.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/pread.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/readv.h>
@@ -66,9 +69,16 @@ static int recorded_flags;
 static unsigned guest_read_calls, guest_vector_calls;
 static int guest_read_error;
 static long guest_read_limit = -1, guest_read_override = -1;
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
+static uint32_t reader_kinds[64];
+static unsigned node_path_opens, node_at_opens, node_at_stats, node_cwd_calls;
+static int node_anchor = -1, node_cwd_descriptor = -1, node_cwd_error;
+static uint32_t node_options, node_cwd_operation;
+#endif
 #define REGULAR_SIZE 8197U
 _libkernel_functions_t _libkernel_functions;
 volatile int bpf_device_fd_count;
+static int regular_index(int fd);
 
 static void check(int okay, const char* label)
 {
@@ -126,7 +136,6 @@ long sys_sendto_nocancel(int fd, const void* memory, unsigned long length, int f
 { return sys_sendto(fd, memory, length, flags, address, size); }
 long sys_sendmsg(int fd, const struct bsd_msghdr* message, int flags) { return -38; }
 long sys_sendmsg_nocancel(int fd, const struct bsd_msghdr* message, int flags) { return -38; }
-int atfd(int fd) { return fd == BSD_AT_FDCWD ? LINUX_AT_FDCWD : fd; }
 int vchroot_prepare(struct vchroot_expand_args* args, int fd, const char* path, unsigned flags)
 {
     if (!path) return -EFAULT;
@@ -135,6 +144,12 @@ int vchroot_prepare(struct vchroot_expand_args* args, int fd, const char* path, 
     memcpy(args->path, path, length + 1); args->dfd = fd; args->flags = flags; return 0;
 }
 int vchroot_expand(struct vchroot_expand_args* args) { return 0; }
+int vchroot_resolve(struct vchroot_expand_args* args, unsigned flags)
+{
+    long result = syscall(SYS_openat, args->dfd, args->path,
+        O_PATH | O_CLOEXEC | ((flags & VCHROOT_FOLLOW) ? 0 : O_NOFOLLOW), 0);
+    return result < 0 ? -errno : (int)result;
+}
 int nofile_limit_exceeded(int fd) { return descriptor_limit >= 0 && fd >= descriptor_limit; }
 long nofile_limit_check_new(long fd)
 {
@@ -176,11 +191,152 @@ int darling_readonly_open_cwd(const char* path, size_t length, uint32_t policy,
     if (operand->fd != -1 || length >= sizeof(captured_path) || strlen(path) != length || reader_count == 64) abort();
     memcpy(captured_path, path, length + 1); final_policy = policy;
     int pair[2]; if (pipe2(pair, O_CLOEXEC)) abort();
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
+    reader_kinds[reader_count] = DSERVER_READONLY_FILESYSTEM_KIND_REGULAR;
+#endif
     readers[reader_count++] = pair[0]; last_received = pair[1];
     operand->fd = pair[1]; operand->route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
     *metadata = (struct darling_readonly_metadata){ .kind = DSERVER_READONLY_FILESYSTEM_KIND_REGULAR, .mode = 0444 };
     return 0;
 }
+
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
+static int node_directory(int descriptor)
+{
+    if (fcntl(descriptor, F_GETFD) < 0) return -EBADF;
+    int index = regular_index(descriptor);
+    if (index >= 0) return reader_kinds[index] == DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY ? 0 : -ENOTDIR;
+    uint32_t route, access;
+    int result = darling_readonly_classify_owned_pipe(descriptor, &route, &access);
+    return !result && route == DSERVER_READONLY_FILESYSTEM_ROUTE_OWNED_PIPE ? -ENOTDIR : -EBADF;
+}
+
+int darling_readonly_open_node_path(const char* path, size_t length, uint32_t policy, uint32_t options,
+    struct darling_readonly_operand* operand, struct darling_readonly_metadata* metadata)
+{
+    ++node_path_opens; node_options = options;
+    uint32_t kind = !strcmp(path, "/directory") ? DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY :
+        DSERVER_READONLY_FILESYSTEM_KIND_REGULAR;
+    if ((options & DSERVER_READONLY_FILESYSTEM_OPEN_DIRECTORY) && kind != DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY)
+        return -ENOTDIR;
+    int result = darling_readonly_open_cwd(path, length, policy, operand, metadata);
+    if (!result) {
+        int index = regular_index(operand->fd);
+        reader_kinds[index] = kind;
+        reader_flags[index] = (options & DSERVER_READONLY_FILESYSTEM_OPEN_NONBLOCK) ? BSD_O_NONBLOCK : 0;
+        metadata->kind = kind;
+    }
+    return result;
+}
+
+int darling_readonly_open_node_at(int directory, const char* path, size_t length, uint32_t policy, uint32_t options,
+    struct darling_readonly_operand* operand, struct darling_readonly_metadata* metadata)
+{
+    ++node_at_opens; node_anchor = directory;
+    int result = node_directory(directory);
+    if (result) return result;
+    return darling_readonly_open_node_path(path, length, policy, options, operand, metadata);
+}
+
+int darling_readonly_classify_node(int descriptor, uint32_t* route, uint32_t* kind, uint32_t* access)
+{
+    if (acquire_error) return acquire_error;
+    int index = regular_index(descriptor);
+    if (index >= 0) {
+        *route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
+        *kind = reader_kinds[index]; *access = DSERVER_READONLY_FILESYSTEM_ACCESS_READ;
+        return 0;
+    }
+    *kind = 0;
+    return darling_readonly_classify_owned_pipe(descriptor, route, access);
+}
+
+int darling_readonly_acquire_node(int descriptor, int minimum, struct darling_readonly_operand* operand,
+    uint32_t* kind)
+{
+    ++acquisitions;
+    int retained = fcntl(descriptor, F_DUPFD_CLOEXEC, minimum);
+    if (retained < 0) return -errno;
+    last_captured = retained;
+    uint32_t route = UINT32_MAX, selected = UINT32_MAX, access = UINT32_MAX;
+    int result = darling_readonly_classify_node(retained, &route, &selected, &access);
+    if (result) { close(retained); return result; }
+    operand->fd = retained; operand->route = route;
+    if (kind) *kind = selected;
+    return 0;
+}
+
+int darling_readonly_get_node_status_flags(const struct darling_readonly_operand* operand, int* flags)
+{ return darling_readonly_get_status_flags(operand, flags); }
+
+int darling_readonly_set_node_status_flags(const struct darling_readonly_operand* operand, int flags)
+{
+    if (flags & ~(BSD_O_APPEND | BSD_O_NONBLOCK)) return -EOPNOTSUPP;
+    int index = regular_index(operand->fd);
+    if (index < 0) return -EBADF;
+    reader_flags[index] = flags;
+    return 0;
+}
+
+int darling_readonly_node_stat(const struct darling_readonly_operand* operand,
+    struct darling_recorded_path_stat* output)
+{
+    int index = regular_index(operand->fd);
+    if (index < 0) return -EBADF;
+    int result = darling_readonly_regular_stat(operand, &output->fields);
+    output->kind = reader_kinds[index];
+    if (output->kind == DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY) {
+        output->fields.inode = 26; output->fields.size = 0;
+        output->fields.links = 2; output->fields.permissions = 0555;
+    }
+    return result;
+}
+
+int darling_readonly_path_stat_cwd(const char* path, size_t length, uint32_t policy,
+    uint32_t* route, struct darling_recorded_path_stat* output)
+{
+    if (strlen(path) != length || length >= sizeof(captured_path)) abort();
+    memcpy(captured_path, path, length + 1); final_policy = policy;
+    *route = namespace_route;
+    memset(output, 0, sizeof(*output));
+    if (*route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED) {
+        output->kind = DARLING_RECORDED_KIND_REGULAR;
+        darling_readonly_regular_stat(NULL, &output->fields);
+    }
+    return 0;
+}
+
+int darling_readonly_stat_at(int descriptor, const char* path, size_t length, uint32_t policy,
+    struct darling_recorded_path_stat* output)
+{
+    ++node_at_stats; node_anchor = descriptor;
+    int result = node_directory(descriptor);
+    uint32_t route;
+    return result ? result : darling_readonly_path_stat_cwd(path, length, policy, &route, output);
+}
+
+int darling_readonly_descriptor_path_guest(const struct darling_readonly_operand* operand, char* output)
+{
+    int index = regular_index(operand->fd);
+    if (index < 0) return -EBADF;
+    if (reader_kinds[index] != DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY) return -EOPNOTSUPP;
+    static const char path[] = "/directory";
+    long count = darling_copyout_counted(output, path, sizeof(path));
+    return count < 0 ? (int)count : count == sizeof(path) ? 0 : -EFAULT;
+}
+
+int darling_readonly_descriptor_cwd(int descriptor, uint32_t operation)
+{
+    ++node_cwd_calls; node_cwd_descriptor = descriptor; node_cwd_operation = operation;
+    return node_cwd_error ? node_cwd_error : node_directory(descriptor);
+}
+
+int darling_readonly_cwd(uint32_t operation, const char* path, size_t length, uint32_t* route)
+{
+    if (operation != DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CLEAR || path || length) abort();
+    *route = namespace_route; return route_error;
+}
+#endif
 int darling_readonly_acquire_dispatch_minimum(int fd, int minimum, struct darling_readonly_operand* operand)
 {
     ++acquisitions;
@@ -225,6 +381,9 @@ int darling_readonly_classify_owned_pipe(int fd, uint32_t* route, uint32_t* acce
     if ((flags & O_PATH) || !S_ISFIFO(status.st_mode)) return -EOPNOTSUPP;
 #if defined(DARLING_TEST_PUBLIC_FILE_READ) && !defined(VARIANT_DYLD)
     if (regular_index(fd) >= 0) {
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY)
+        if (reader_kinds[regular_index(fd)] == DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY) return -EBADF;
+#endif
         *route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED; *access = 0; return 0;
     }
 #endif
@@ -534,8 +693,13 @@ static void regular_file_controls(int native)
     unsigned before = opens;
     check(sys_open_nocancel("regular", BSD_O_WRONLY, 0) == bsd(-EOPNOTSUPP) &&
         sys_open_nocancel("regular", BSD_O_CREAT, 0600) == bsd(-EOPNOTSUPP) &&
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY)
+        sys_openat_nocancel(native, "regular", 0, 0) == bsd(-EBADF) && opens == before,
+        "unsupported access flags and unregistered relative anchors create no lease");
+#else
         sys_openat_nocancel(native, "regular", 0, 0) == bsd(-EOPNOTSUPP) && opens == before,
         "unsupported access flags and numeric relative directory inputs create no lease");
+#endif
     struct stat narrow;
     darling_stat64_t wide;
     check(sys_fstat(file, &narrow) == 0 && sys_fstat64(file, &wide) == 0 &&
@@ -632,6 +796,118 @@ static void regular_file_controls(int native)
 }
 #endif
 
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
+static void directory_controls(void)
+{
+    namespace_route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
+    int directory = (int)sys_open_nocancel("/directory", BSD_O_RDONLY, 0);
+    int options = (int)sys_open_nocancel("/directory", BSD_O_DIRECTORY | BSD_O_NONBLOCK | BSD_O_CLOEXEC, 0);
+    check(directory >= 0 && options >= 0 && fcntl(directory, F_GETFD) == 0 &&
+        fcntl(options, F_GETFD) == FD_CLOEXEC &&
+        node_options == (DSERVER_READONLY_FILESYSTEM_OPEN_DIRECTORY | DSERVER_READONLY_FILESYSTEM_OPEN_NONBLOCK),
+        "directory open preserves ordinary read-only, directory, nonblocking and per-slot CLOEXEC choices");
+    struct stat narrow;
+    darling_stat64_t wide;
+    check(sys_fstat(directory, &narrow) == 0 && sys_fstat64(directory, &wide) == 0 &&
+        S_ISDIR(narrow.st_mode) && S_ISDIR(wide.st_mode) && narrow.st_dev == 301 &&
+        wide.st_dev == 301 && narrow.st_ino == 26 && wide.st_ino == 26 && wide.st_uid == 701 &&
+        narrow.st_gid == 702 && wide.st_nlink == 2,
+        "both directory fstat layouts project typed metadata rather than inert native pipe metadata");
+    char path[1024]; memset(path, 0x5a, sizeof(path));
+    check(sys_fcntl_nocancel(directory, 50, (long)path) == 0 && !strcmp(path, "/directory") && path[11] == 0x5a,
+        "directory F_GETPATH uses its authority path and only writes the returned terminated bytes");
+    check(sys_fcntl_nocancel(directory, 50, 0) == bsd(-EFAULT), "directory F_GETPATH preserves output fault refusal");
+    copy_limit = 4; memset(path, 0x5a, sizeof(path));
+    check(sys_fcntl_nocancel(directory, 50, (long)path) == bsd(-EFAULT) &&
+        !memcmp(path, "/dir", 4) && path[4] == 0x5a, "short pathname copy reports EFAULT and preserves its actual prefix");
+    check(sys_fstat64(directory, &wide) == bsd(-EFAULT), "directory metadata uses counted output delivery");
+    copy_limit = -1;
+    int alias = (int)sys_dup(directory);
+    int cloexec = (int)sys_fcntl_nocancel(alias, 67, 32);
+    check(alias >= 0 && cloexec >= 32 && fcntl(alias, F_GETFD) == 0 && fcntl(cloexec, F_GETFD) == FD_CLOEXEC,
+        "directory aliases preserve ordinary and CLOEXEC duplication contracts");
+    check(sys_fcntl_nocancel(options, F_GETFL, 0) == BSD_O_NONBLOCK &&
+        sys_fcntl_nocancel(alias, F_SETFL, BSD_O_NONBLOCK | BSD_O_APPEND) == 0 &&
+        sys_fcntl_nocancel(directory, F_GETFL, 0) == (BSD_O_NONBLOCK | BSD_O_APPEND) &&
+        sys_fcntl_nocancel(cloexec, F_SETFL, 0) == 0 && sys_fcntl_nocancel(alias, F_GETFL, 0) == 0,
+        "directory status flags are shared across aliases while independent opens retain separate flags");
+    check(sys_fcntl_nocancel(alias, F_SETFD, FD_CLOEXEC) == 0 && sys_dup2(alias, alias) == alias &&
+        fcntl(alias, F_GETFD) == FD_CLOEXEC && sys_fcntl_nocancel(alias, F_SETFD, 0) == 0 &&
+        fcntl(cloexec, F_GETFD) == FD_CLOEXEC, "directory descriptor flags remain per slot and same-slot dup2 preserves them");
+    unsigned before = acquisitions;
+    int file = (int)sys_openat_nocancel(alias, "child", BSD_O_CLOEXEC | BSD_O_NOFOLLOW, 0);
+    check(file >= 0 && node_anchor == alias && acquisitions == before && !strcmp(captured_path, "child") &&
+        final_policy == DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT,
+        "relative openat submits the captured path and original descriptor to one transport capture without a local alias");
+    check(sys_fstatat(alias, "child", &narrow, 0) == 0 && narrow.st_ino == 25 &&
+        sys_fstatat64(alias, "child", &wide, BSD_AT_SYMLINK_NOFOLLOW) == 0 && wide.st_ino == 25 &&
+        node_anchor == alias && final_policy == DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN &&
+        acquisitions == before, "both fstatat layouts use the relative descriptor and explicit final-link policy");
+    char changing[32] = "child"; mutate_path = changing;
+    check(sys_fstatat64(alias, changing, &wide, 0) == 0 && !strcmp(changing, "changed") &&
+        !strcmp(captured_path, "child"), "fstatat uses its one owned pathname snapshot after caller memory changes");
+    before = node_at_stats;
+    check(sys_fstatat64(BSD_AT_FDCWD, "child", &wide, 0) == 0 && node_at_stats == before &&
+        sys_fstatat64(alias, "child", &wide, BSD_AT_REMOVEDIR) == bsd(-EINVAL) && node_at_stats == before,
+        "AT_FDCWD uses effective cwd and invalid stat flags do not reach descriptor-relative transport");
+    int pipe_ends[2]; if (pipe2(pipe_ends, O_CLOEXEC)) abort();
+    register_pipe(pipe_ends[0]);
+    int closed = dup(alias); if (closed < 0 || close(closed)) abort();
+    check(sys_openat_nocancel(closed, "child", 0, 0) == bsd(-EBADF) &&
+        sys_fstatat64(closed, "child", &wide, 0) == bsd(-EBADF), "closed relative anchors fail before a selected lookup");
+    for (unsigned index = 0; index < 3; ++index) {
+        int anchor = index == 0 ? -1 : index == 1 ? file : pipe_ends[0];
+        long expected = bsd(index == 0 ? -EBADF : -ENOTDIR);
+        check(sys_openat_nocancel(anchor, "child", 0, 0) == expected &&
+            sys_fstatat(anchor, "child", &narrow, 0) == expected &&
+            sys_fstatat64(anchor, "child", &wide, 0) == expected && sys_fchdir(anchor) == expected,
+            "invalid and admitted non-directory anchors retain EBADF and ENOTDIR distinctions");
+        before = node_at_opens;
+        int absolute = (int)sys_openat_nocancel(anchor, "/regular", 0, 0);
+        check(absolute >= 0 && node_at_opens == before &&
+            sys_fstatat(anchor, "/regular", &narrow, 0) == 0 &&
+            sys_fstatat64(anchor, "/regular", &wide, 0) == 0 && wide.st_ino == 25,
+            "absolute openat and both fstatat layouts ignore an irrelevant directory argument");
+        if (absolute >= 0) sys_close_nocancel(absolute);
+    }
+    before = opens;
+    check(sys_open_nocancel("regular", BSD_O_DIRECTORY, 0) == bsd(-ENOTDIR) && opens == before,
+        "O_DIRECTORY cannot publish a regular-file lease");
+    memset(path, 0x5a, sizeof(path));
+    check(sys_fcntl_nocancel(file, 50, (long)path) == bsd(-EOPNOTSUPP) &&
+        sys_fcntl_nocancel(pipe_ends[0], 50, (long)path) == bsd(-EOPNOTSUPP) && path[0] == 0x5a,
+        "regular and pipe pathname queries gain no native-path fallback");
+    before = acquisitions;
+    check(sys_fchdir(alias) == 0 && node_cwd_descriptor == alias &&
+        node_cwd_operation == DSERVER_READONLY_FILESYSTEM_CWD_PROCESS_CHDIR &&
+        sys_pthread_fchdir(alias) == 0 && node_cwd_operation == DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CHDIR &&
+        sys_pthread_fchdir(-1) == 0 && acquisitions == before,
+        "process and thread fchdir use one transport-owned descriptor while thread-clear needs none");
+    node_cwd_error = -EACCES; before = native_calls;
+    check(sys_fchdir(alias) == bsd(-EACCES) && sys_pthread_fchdir(alias) == bsd(-EACCES) &&
+        native_calls == before, "refused managed directory changes never mutate the native cwd");
+    node_cwd_error = 0;
+    char bytes[8]; memset(bytes, 0x5a, sizeof(bytes));
+    struct iovec vector = { bytes, sizeof(bytes) };
+    unsigned reads = guest_read_calls, vectors = guest_vector_calls;
+    check(sys_read_nocancel(alias, bytes, 1) == bsd(-EISDIR) &&
+        sys_pread_nocancel(alias, bytes, 1, 0) == bsd(-EISDIR) &&
+        sys_readv_nocancel(alias, &vector, 1) == bsd(-EISDIR) &&
+        sys_preadv_nocancel(alias, &vector, 1, 0) == bsd(-EISDIR) &&
+        guest_read_calls == reads && guest_vector_calls == vectors && bytes[0] == 0x5a,
+        "all regular read families reject directory kind without a regular data operation");
+    check(sys_lseek(alias, 0, SEEK_SET) == bsd(-EOPNOTSUPP) && sys_write_nocancel(alias, "x", 1) == bsd(-EBADF),
+        "directory leases acquire neither a fabricated enumeration cursor nor write access");
+    check(sys_dup2(alias, file) == file && fcntl(file, F_GETFD) == 0 &&
+        sys_fstat64(file, &wide) == 0 && S_ISDIR(wide.st_mode),
+        "directory dup2 replaces a regular descriptor and clears the destination CLOEXEC flag");
+    check(sys_close_nocancel(directory) == 0 && sys_fcntl_nocancel(alias, 50, (long)path) == 0 &&
+        !strcmp(path, "/directory"), "closing the original directory leaves its aliases usable");
+    sys_close_nocancel(alias); sys_close_nocancel(cloexec); sys_close_nocancel(options); sys_close_nocancel(file);
+    close(pipe_ends[0]); close(pipe_ends[1]);
+}
+#endif
+
 int main(void)
 {
     int native = (int)syscall(SYS_memfd_create, "readonly-open-fixture", 1);
@@ -643,6 +919,9 @@ int main(void)
     startup_pipe_controls(native);
 #if defined(DARLING_TEST_PUBLIC_FILE_READ)
     regular_file_controls(native);
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY)
+    directory_controls();
+#endif
 #endif
 #elif defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
     char path[32] = "relative";
@@ -758,6 +1037,11 @@ int main(void)
 #endif
     namespace_route = DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE;
     native_parity(native);
+    struct stat native_at;
+    darling_stat64_t native_at64;
+    check(sys_fstatat(-1, "/dev/null", &native_at, 0) == 0 && S_ISCHR(native_at.st_mode) &&
+        sys_fstatat64(-1, "/dev/null", &native_at64, 0) == 0 && S_ISCHR(native_at64.st_mode) &&
+        sys_fchdir(-1) == bsd(-EBADF), "Legacy fstatat layouts and fchdir preserve their native callbacks");
     check(sys_fcntl_nocancel(native, F_SETFD, FD_CLOEXEC) == 0 &&
         sys_fcntl_nocancel(native, F_SETFD, FD_CLOEXEC | 8) == bsd(-EINVAL) &&
         fcntl(native, F_GETFD) == FD_CLOEXEC,

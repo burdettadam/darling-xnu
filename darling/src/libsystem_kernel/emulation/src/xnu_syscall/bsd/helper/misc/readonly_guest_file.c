@@ -150,19 +150,36 @@ long darling_readonly_open_dispatch_bsd(int directory, const char* path, size_t 
 			errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
 	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
 		return errno_linux_to_bsd(-LINUX_EBADMSG);
+	int allowed_flags = BSD_O_CLOEXEC | BSD_O_NOFOLLOW;
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
+	allowed_flags |= BSD_O_DIRECTORY | BSD_O_NONBLOCK;
+#endif
 	if (
 #if !defined(DARLING_TEST_PUBLIC_FILE_READ) || defined(VARIANT_DYLD)
 		!(flags & BSD_O_CLOEXEC) ||
 #endif
-		(flags & ~(BSD_O_CLOEXEC | BSD_O_NOFOLLOW)))
+		(flags & ~allowed_flags))
 		return errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+#if !defined(DARLING_TEST_PUBLIC_DIRECTORY) || defined(VARIANT_DYLD)
 	if (captured[0] != '/' && directory != BSD_AT_FDCWD && directory != LINUX_AT_FDCWD)
 		return errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+#endif
 	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
 	struct darling_readonly_metadata metadata;
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
+	uint32_t policy = (flags & BSD_O_NOFOLLOW) ? DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT :
+		DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW;
+	uint32_t options = ((flags & BSD_O_DIRECTORY) ? DSERVER_READONLY_FILESYSTEM_OPEN_DIRECTORY : 0) |
+		((flags & BSD_O_NONBLOCK) ? DSERVER_READONLY_FILESYSTEM_OPEN_NONBLOCK : 0);
+	if (captured[0] == '/' || directory == BSD_AT_FDCWD || directory == LINUX_AT_FDCWD)
+		error = darling_readonly_open_node_path(captured, (size_t)length, policy, options, &operand, &metadata);
+	else
+		error = darling_readonly_open_node_at(directory, captured, (size_t)length, policy, options, &operand, &metadata);
+#else
 	error = darling_readonly_open_cwd(captured, (size_t)length,
 		(flags & BSD_O_NOFOLLOW) ? DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT :
 		DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW, &operand, &metadata);
+#endif
 	if (error)
 		return errno_linux_to_bsd(error);
 	if (nofile_limit_exceeded(operand.fd)) {

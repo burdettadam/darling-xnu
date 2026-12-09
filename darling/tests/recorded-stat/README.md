@@ -37,12 +37,19 @@ authenticated transport or Mach-O guest qualification.
 Run: `python3 darling/tests/recorded-stat/run-host.py cc /path/to/darlingserver`.
 
 The focused `run-cwd-probe-host.py` runner compiles and calls the actual test-only
-cwd/stat probe under the CWD, public-open, startup-stream and composed public-read
-profiles. Explicit syscall-result seams check profile expectations and descriptor
+cwd/stat probe under the CWD, public-open, startup-stream, composed public-read
+and directory profiles. Explicit syscall-result seams check profile expectations and descriptor
 cleanup, including metadata mismatch and unsupported native-only lookups. Older
 profiles retain plain-open refusal; the composed profile requires the opened
 regular descriptor to match the authoritative pathname metadata. These controls
 do not execute a guest or qualify the underlying filesystem implementations.
+
+The directory variant additionally requires authoritative directory fstat/path
+identity, both descriptor-relative stat layouts and process/thread fchdir. It
+preserves the unsupported F_GETPATH assertion for the startup pipe. Metadata,
+pathname or cwd failures retire every opened descriptor and restore cwd state;
+older profile refusals remain intact. Actual exported libc getcwd is exercised
+by the separate guest fixture, not called from this libsystem_kernel probe.
 
 Provenance: public XNU `bsd/sys/stat.h` and `bsd/sys/_types.h`, public
 [Apple stat(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/stat.2.html),

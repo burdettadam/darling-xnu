@@ -31,15 +31,29 @@ static bool admitted_route(uint32_t route, bool regular)
 static int admitted_slot(int fd, bool regular)
 {
 	uint32_t route = UINT32_MAX, access = UINT32_MAX;
-	int error = darling_readonly_classify_owned_pipe(fd, &route, &access);
+	int error;
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
+	uint32_t kind = UINT32_MAX;
+	error = regular ? darling_readonly_classify_node(fd, &route, &kind, &access) :
+		darling_readonly_classify_owned_pipe(fd, &route, &access);
+#else
+	error = darling_readonly_classify_owned_pipe(fd, &route, &access);
+#endif
 	return error ? error : admitted_route(route, regular) ?
 		0 : -LINUX_EOPNOTSUPP;
 }
 
 static int acquire_descriptor(int fd, int minimum, struct darling_readonly_operand* operand,
-	bool regular)
+	bool regular, uint32_t* kind)
 {
-	int error = darling_readonly_acquire_owned_pipe(fd, minimum, operand);
+	int error;
+	*kind = 0;
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
+	error = regular ? darling_readonly_acquire_node(fd, minimum, operand, kind) :
+		darling_readonly_acquire_owned_pipe(fd, minimum, operand);
+#else
+	error = darling_readonly_acquire_owned_pipe(fd, minimum, operand);
+#endif
 	if (!error && !admitted_route(operand->route, regular)) {
 		darling_readonly_release(operand);
 		error = -LINUX_EOPNOTSUPP;
@@ -81,7 +95,8 @@ static long descriptor_dispatch_bsd(int fd, enum darling_owned_pipe_operation op
 	if (duplicate && (argument < 0 || argument > INT_MAX || nofile_limit_exceeded((int)argument)))
 		return errno_linux_to_bsd(-LINUX_EINVAL);
 	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
-	error = acquire_descriptor(fd, duplicate ? (int)argument : 0, &operand, regular);
+	uint32_t kind = 0;
+	error = acquire_descriptor(fd, duplicate ? (int)argument : 0, &operand, regular, &kind);
 	if (error)
 		return errno_linux_to_bsd(error);
 	long result;
@@ -94,8 +109,12 @@ static long descriptor_dispatch_bsd(int fd, enum darling_owned_pipe_operation op
 			return operand.fd;
 		result = errno_linux_to_bsd(error);
 	} else if (operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED) {
-		result = operation == DARLING_OWNED_PIPE_WRITE ? errno_linux_to_bsd(-LINUX_EBADF) :
+		result = operation == DARLING_OWNED_PIPE_READ && kind == DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY ?
+			errno_linux_to_bsd(-LINUX_EISDIR) :
+			operation == DARLING_OWNED_PIPE_WRITE ? errno_linux_to_bsd(-LINUX_EBADF) :
 			managed ? managed(&operand, context) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+	} else if (operation == DARLING_OWNED_PIPE_MANAGED_ONLY) {
+		result = errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
 	} else {
 		result = call_native(operand.fd, callback, context);
 	}
@@ -130,7 +149,8 @@ static long descriptor_dup2_bsd(int source, int destination,
 		return error ? errno_linux_to_bsd(error) : call_native(source, callback, context);
 	}
 	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
-	error = acquire_descriptor(source, 0, &operand, regular);
+	uint32_t kind = 0;
+	error = acquire_descriptor(source, 0, &operand, regular, &kind);
 	if (error)
 		return errno_linux_to_bsd(error);
 	/* When destination was free, capture can already own that exact slot.
@@ -172,11 +192,15 @@ static long long descriptor_seek_bsd(int fd, long long offset, int origin,
 	if (route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE)
 		return callback ? callback(fd, offset, origin) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
 	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
-	error = acquire_descriptor(fd, 0, &operand, regular);
+	uint32_t kind = 0;
+	error = acquire_descriptor(fd, 0, &operand, regular, &kind);
 	if (error)
 		return errno_linux_to_bsd(error);
 	long long result;
-	if (operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED) {
+	if (kind == DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY) {
+		/* Directory enumeration and its shared cursor are a separate contract. */
+		result = errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+	} else if (operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED) {
 		uint64_t position = 0;
 		error = darling_readonly_seek(&operand, offset, origin, &position);
 		result = error ? errno_linux_to_bsd(error) : position > LLONG_MAX ?

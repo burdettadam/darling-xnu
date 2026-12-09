@@ -12,6 +12,11 @@
 #include <darling/emulation/other/mach/lkm.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
+#include <darling/emulation/xnu_syscall/bsd/helper/stat/readonly_guest_stat.h>
+#include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
+#define LINUX_SC_PAGESIZE 30
+#endif
 
 // Both stat ABIs use one held object for native metadata and BSD flags. A
 // pathname produced during compatibility expansion is never reopened after
@@ -59,7 +64,7 @@ static int resolved_stat(int fd, const char* path, int flag,
 	return 0;
 }
 
-long sys_fstatat(int fd, const char* path, struct stat* stat, int flag)
+static long native_fstatat(int fd, const char* path, struct stat* stat, int flag)
 {
 	struct linux_stat lstat;
 	unsigned int bsd_flags;
@@ -71,7 +76,7 @@ long sys_fstatat(int fd, const char* path, struct stat* stat, int flag)
 	return 0;
 }
 
-long sys_fstatat64(int fd, const char* path, darling_stat64_t* stat, int flag)
+static long native_fstatat64(int fd, const char* path, darling_stat64_t* stat, int flag)
 {
 	struct linux_stat lstat;
 	unsigned int bsd_flags;
@@ -81,4 +86,24 @@ long sys_fstatat64(int fd, const char* path, darling_stat64_t* stat, int flag)
 	stat_linux_to_bsd64(&lstat, stat);
 	stat_set_flags64(stat, bsd_flags);
 	return 0;
+}
+
+long sys_fstatat(int fd, const char* path, struct stat* stat, int flag)
+{
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
+	return darling_readonly_stat_at_dispatch_bsd(fd, path, (size_t)native_sysconf(LINUX_SC_PAGESIZE),
+		stat, flag, native_fstatat);
+#else
+	return native_fstatat(fd, path, stat, flag);
+#endif
+}
+
+long sys_fstatat64(int fd, const char* path, darling_stat64_t* stat, int flag)
+{
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
+	return darling_readonly_stat64_at_dispatch_bsd(fd, path, (size_t)native_sysconf(LINUX_SC_PAGESIZE),
+		stat, flag, native_fstatat64);
+#else
+	return native_fstatat64(fd, path, stat, flag);
+#endif
 }

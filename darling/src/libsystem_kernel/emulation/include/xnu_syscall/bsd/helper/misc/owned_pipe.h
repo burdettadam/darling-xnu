@@ -12,6 +12,8 @@ enum darling_owned_pipe_operation {
 	DARLING_OWNED_PIPE_SET_DESCRIPTOR_FLAGS,
 	DARLING_OWNED_PIPE_UNSUPPORTED,
 	DARLING_OWNED_PIPE_WRITE,
+	DARLING_OWNED_PIPE_MANAGED_ONLY,
+	DARLING_OWNED_PIPE_READ,
 };
 
 /* Legacy invokes the original callback before allocating an alias. Selected
@@ -26,7 +28,8 @@ long long darling_owned_pipe_seek_bsd(int descriptor, long long offset, int orig
 	darling_native_seek_bsd_fn native_seek);
 
 /* The composed profile uses the same capture, alias and slot operations, but
- * additionally admits the classifier's regular-file lease route. Object
+ * additionally admits the classifier's regular-file lease route, and typed
+ * directory leases only in the directory profile. Object
  * callbacks for that route receive the retained lease, never its inert native
  * pipe. A missing managed callback refuses an object operation; the common
  * alias/flag operations require no logical-file callback. */

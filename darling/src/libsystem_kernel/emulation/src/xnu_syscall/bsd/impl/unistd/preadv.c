@@ -59,7 +59,7 @@ static long sys_preadv_common(int fd, struct iovec* iovp, unsigned int len, long
 #if (defined(DARLING_TEST_PUBLIC_FILE_OPEN) || defined(DARLING_TEST_STARTUP_PIPE_STREAMS)) && !defined(VARIANT_DYLD)
 	struct preadv_context context = { iovp, len, ofs, cancelable };
 #if defined(DARLING_TEST_PUBLIC_FILE_READ)
-	return darling_owned_descriptor_dispatch_bsd(fd, DARLING_OWNED_PIPE_OBJECT,
+	return darling_owned_descriptor_dispatch_bsd(fd, DARLING_OWNED_PIPE_READ,
 		0, native_preadv_callback, managed_preadv_callback, &context);
 #elif defined(DARLING_TEST_STARTUP_PIPE_STREAMS)
 	return darling_owned_pipe_dispatch_bsd(fd, DARLING_OWNED_PIPE_OBJECT,

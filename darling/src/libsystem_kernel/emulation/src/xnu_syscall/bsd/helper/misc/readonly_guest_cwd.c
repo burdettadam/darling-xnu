@@ -30,3 +30,22 @@ long darling_readonly_chdir_dispatch_bsd(const char* path, size_t native_page_si
 		return native_chdir ? native_chdir(selected) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
 	return route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED ? 0 : errno_linux_to_bsd(-LINUX_EBADMSG);
 }
+
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
+long darling_readonly_fchdir_dispatch_bsd(int descriptor, uint32_t operation,
+	darling_native_fchdir_bsd_fn native_fchdir)
+{
+	if (operation != DSERVER_READONLY_FILESYSTEM_CWD_PROCESS_CHDIR &&
+		operation != DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CHDIR)
+		return errno_linux_to_bsd(-LINUX_EINVAL);
+	uint32_t route = UINT32_MAX;
+	int result = darling_readonly_file_route(&route);
+	if (result)
+		return errno_linux_to_bsd(result);
+	if (route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE)
+		return native_fchdir ? native_fchdir(descriptor) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
+		return errno_linux_to_bsd(-LINUX_EBADMSG);
+	return errno_linux_to_bsd(darling_readonly_descriptor_cwd(descriptor, operation));
+}
+#endif

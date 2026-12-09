@@ -49,6 +49,18 @@ long darling_readonly_stat_path_dispatch_bsd(const char* path, size_t native_pag
 long darling_readonly_stat64_path_dispatch_bsd(const char* path, size_t native_page_size,
 	uint32_t final_symlink, darling_stat64_t* output, darling_native_path_stat64_bsd_fn native_stat);
 
+typedef long (*darling_native_at_stat_bsd_fn)(int directory, const char* captured_path,
+	struct stat* output, int flags);
+typedef long (*darling_native_at_stat64_bsd_fn)(int directory, const char* captured_path,
+	darling_stat64_t* output, int flags);
+/* The directory profile adds descriptor-relative lookup. Absolute paths and
+ * AT_FDCWD use the existing authenticated effective cwd/path operation and
+ * never inspect an irrelevant numeric dirfd. */
+long darling_readonly_stat_at_dispatch_bsd(int directory, const char* path, size_t native_page_size,
+	struct stat* output, int flags, darling_native_at_stat_bsd_fn native_stat);
+long darling_readonly_stat64_at_dispatch_bsd(int directory, const char* path, size_t native_page_size,
+	darling_stat64_t* output, int flags, darling_native_at_stat64_bsd_fn native_stat);
+
 /* Dormant descriptor dispatcher for an explicitly selected caller. Capture and
  * classify the fd once, then retain it for either route. Native callbacks use
  * only the retained fd and return negative Linux errno; they are responsible

@@ -44,7 +44,9 @@ with tempfile.TemporaryDirectory(prefix="darling-cwd-probe-") as temporary:
                 ("startup-streams", ["-DDARLING_TEST_STARTUP_PIPE_STREAMS=1"]),
                 ("public-file-read", ["-DDARLING_TEST_PUBLIC_FILE_OPEN=1",
                                       "-DDARLING_TEST_STARTUP_PIPE_STREAMS=1",
-                                      "-DDARLING_TEST_PUBLIC_FILE_READ=1"]))
+                                      "-DDARLING_TEST_PUBLIC_FILE_READ=1"]),
+                ("directories", ["-DDARLING_TEST_PUBLIC_FILE_OPEN=1", "-DDARLING_TEST_STARTUP_PIPE_STREAMS=1",
+                                  "-DDARLING_TEST_PUBLIC_FILE_READ=1", "-DDARLING_TEST_PUBLIC_DIRECTORY=1"]))
     failed = False
     for name, profile in profiles:
         binary = work / name

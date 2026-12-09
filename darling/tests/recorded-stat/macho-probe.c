@@ -337,6 +337,10 @@ int __darling_test_cwd_path_stat(size_t page)
 		return errno_linux_to_bsd(-LINUX_EIO);
 	int result = errno_linux_to_bsd(-LINUX_EIO);
 	long opened = -1;
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY)
+	long directory = -1;
+	darling_stat64_t directory_status;
+#endif
 	if (sys_pthread_fchdir(-1) || sys_chdir("/") ||
 		sys_stat64("/private/config", &absolute) || sys_chdir("/private") ||
 		sys_stat64("config", &relative) || sys_stat("config", &legacy) ||
@@ -349,8 +353,13 @@ int __darling_test_cwd_path_stat(size_t page)
 		sys_chdir("missing-directory") != errno_linux_to_bsd(-LINUX_ENOENT) ||
 		sys_chdir("") != errno_linux_to_bsd(-LINUX_ENOENT) ||
 		sys_chdir(NULL) != errno_linux_to_bsd(-LINUX_EFAULT) ||
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY)
+		sys_fchdir(-1) != errno_linux_to_bsd(-LINUX_EBADF) ||
+		sys_pthread_fchdir(0) != errno_linux_to_bsd(-LINUX_ENOTDIR) ||
+#else
 		sys_fchdir(-1) != errno_linux_to_bsd(-LINUX_EOPNOTSUPP) ||
 		sys_pthread_fchdir(0) != errno_linux_to_bsd(-LINUX_EOPNOTSUPP) ||
+#endif
 		sys_stat64("config", &relative) || relative.st_ino != absolute.st_ino)
 		goto cleanup;
 	opened = sys_open_nocancel("config", BSD_O_RDONLY, 0);
@@ -366,10 +375,32 @@ int __darling_test_cwd_path_stat(size_t page)
 	if (opened != errno_linux_to_bsd(-LINUX_EOPNOTSUPP))
 		goto cleanup;
 #endif
-	/* Remaining native-only lookups must still refuse instead of observing
-	 * the unrelated Linux cwd. F_GETPATH is Darwin command 50. */
-	if (sys_fstatat(BSD_AT_FDCWD, "config", &legacy, 0) != errno_linux_to_bsd(-LINUX_EOPNOTSUPP) ||
-		sys_fcntl_nocancel(0, 50, (long)native_after) != errno_linux_to_bsd(-LINUX_EOPNOTSUPP))
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY)
+	if (sys_fstatat(BSD_AT_FDCWD, "config", &legacy, 0) ||
+		legacy.st_dev != absolute.st_dev || legacy.st_ino != absolute.st_ino ||
+		sys_fchdir((int)opened) != errno_linux_to_bsd(-LINUX_ENOTDIR))
+		goto cleanup;
+	directory = sys_open_nocancel("/private", BSD_O_RDONLY | BSD_O_DIRECTORY, 0);
+	if (directory < 0 || sys_stat64("/private", &directory_status) ||
+		sys_fstat64((int)directory, &relative) || !S_ISDIR(relative.st_mode) ||
+		relative.st_dev != directory_status.st_dev || relative.st_ino != directory_status.st_ino ||
+		sys_fcntl_nocancel((int)directory, 50, (long)native_after) ||
+		__builtin_strcmp(native_after, "/private") ||
+		sys_fstatat((int)directory, "config", &legacy, 0) || legacy.st_ino != absolute.st_ino ||
+		sys_fstatat64((int)directory, "config", &relative, 0) || relative.st_ino != absolute.st_ino ||
+		sys_chdir("/") || sys_fchdir((int)directory) ||
+		sys_stat64("config", &relative) || relative.st_ino != absolute.st_ino ||
+		sys_pthread_fchdir((int)directory) || sys_chdir("/") ||
+		sys_stat64("config", &relative) || relative.st_ino != absolute.st_ino ||
+		sys_pthread_fchdir(-1) || sys_chdir("/private"))
+		goto cleanup;
+#else
+	if (sys_fstatat(BSD_AT_FDCWD, "config", &legacy, 0) != errno_linux_to_bsd(-LINUX_EOPNOTSUPP))
+		goto cleanup;
+#endif
+	/* F_GETPATH is Darwin command 50. Descriptor 0 is an owned pipe, never a
+	 * managed directory or permission to report an unrelated native path. */
+	if (sys_fcntl_nocancel(0, 50, (long)native_after) != errno_linux_to_bsd(-LINUX_EOPNOTSUPP))
 		goto cleanup;
 	if (sys_chdir("..") || sys_stat64("private/config", &relative) ||
 		relative.st_ino != absolute.st_ino || sys_pthread_chdir("/private") ||
@@ -387,6 +418,10 @@ int __darling_test_cwd_path_stat(size_t page)
 cleanup:
 	if (opened >= 0 && sys_close_nocancel((int)opened))
 		result = errno_linux_to_bsd(-LINUX_EIO);
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY)
+	if (directory >= 0 && sys_close_nocancel((int)directory))
+		result = errno_linux_to_bsd(-LINUX_EIO);
+#endif
 	if (sys_pthread_fchdir(-1) || sys_chdir("/"))
 		return errno_linux_to_bsd(-LINUX_EIO);
 	return result;
