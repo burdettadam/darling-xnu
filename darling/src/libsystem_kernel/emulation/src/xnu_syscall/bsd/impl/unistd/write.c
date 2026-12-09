@@ -10,6 +10,9 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/nosigpipe.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/network/sendto.h>
+#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/owned_pipe.h>
+#endif
 
 static long sys_write_common(int fd, const void* mem, int len, bool cancelable);
 
@@ -31,7 +34,7 @@ long sys_write_nocancel(int fd, const void* mem, int len)
 	return sys_write_common(fd, mem, len, false);
 }
 
-static long sys_write_common(int fd, const void* mem, int len, bool cancelable)
+static long native_write_common(int fd, const void* mem, int len, bool cancelable)
 {
 	int ret;
 	long bpf_ret;
@@ -56,4 +59,24 @@ static long sys_write_common(int fd, const void* mem, int len, bool cancelable)
 		return errno_linux_to_bsd(ret);
 
 	return ret;
+}
+
+#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
+struct write_context { const void* memory; int length; bool cancelable; };
+static long native_write_callback(int fd, void* opaque)
+{
+	struct write_context* context = opaque;
+	return native_write_common(fd, context->memory, context->length, context->cancelable);
+}
+#endif
+
+static long sys_write_common(int fd, const void* mem, int len, bool cancelable)
+{
+#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
+	struct write_context context = { mem, len, cancelable };
+	return darling_owned_pipe_dispatch_bsd(fd, DARLING_OWNED_PIPE_OBJECT, 0,
+		native_write_callback, &context);
+#else
+	return native_write_common(fd, mem, len, cancelable);
+#endif
 }

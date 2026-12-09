@@ -77,4 +77,11 @@ long darling_readonly_fstat_open_dispatch_bsd(int fd, struct stat* output,
 long darling_readonly_fstat64_open_dispatch_bsd(int fd, darling_stat64_t* output,
 	darling_native_stat64_bsd_fn native_stat);
 
+/* The pipe profile shares ABI projection and counted output, but admits only
+ * typed ordinary endpoints after a Managed namespace selection. */
+long darling_owned_pipe_fstat_bsd(int fd, struct stat* output,
+	darling_native_stat_bsd_fn native_stat);
+long darling_owned_pipe_fstat64_bsd(int fd, darling_stat64_t* output,
+	darling_native_stat64_bsd_fn native_stat);
+
 #endif

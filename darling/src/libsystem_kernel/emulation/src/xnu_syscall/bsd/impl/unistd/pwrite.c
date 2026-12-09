@@ -4,6 +4,9 @@
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/owned_pipe.h>
+#endif
 
 static long sys_pwrite_common(int fd, const void* mem, int len, long long ofs, bool cancelable);
 
@@ -18,7 +21,7 @@ long sys_pwrite_nocancel(int fd, const void* mem, int len, long long ofs)
 	return sys_pwrite_common(fd, mem, len, ofs, false);
 }
 
-static long sys_pwrite_common(int fd, const void* mem, int len, long long ofs, bool cancelable)
+static long native_pwrite_common(int fd, const void* mem, int len, long long ofs, bool cancelable)
 {
 	int ret;
 
@@ -27,4 +30,24 @@ static long sys_pwrite_common(int fd, const void* mem, int len, long long ofs, b
 		return errno_linux_to_bsd(ret);
 
 	return ret;
+}
+
+#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
+struct pwrite_context { const void* memory; int length; long long offset; bool cancelable; };
+static long native_pwrite_callback(int fd, void* opaque)
+{
+	struct pwrite_context* c = opaque;
+	return native_pwrite_common(fd, c->memory, c->length, c->offset, c->cancelable);
+}
+#endif
+
+static long sys_pwrite_common(int fd, const void* mem, int len, long long ofs, bool cancelable)
+{
+#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
+	struct pwrite_context context = { mem, len, ofs, cancelable };
+	return darling_owned_pipe_dispatch_bsd(fd, DARLING_OWNED_PIPE_OBJECT, 0,
+		native_pwrite_callback, &context);
+#else
+	return native_pwrite_common(fd, mem, len, ofs, cancelable);
+#endif
 }

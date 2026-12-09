@@ -13,12 +13,14 @@
 #include <sys/resource.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <signal.h>
 #include <unistd.h>
 #include <_libkernel_init.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/conversion/fcntl/open.h>
 #include <darling/emulation/conversion/fcntl/fcntl.h>
+#include <darling/emulation/conversion/stat/common.h>
 #include <darling/emulation/common/guarded/table.h>
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
@@ -35,6 +37,12 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/dup2.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/lseek.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/write.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/writev.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/pwrite.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/pwritev.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/network/sendmsg.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/network/sendto.h>
 
 static unsigned checks, failures, captures, routes, opens, acquisitions, releases, native_calls;
 static uint32_t namespace_route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
@@ -77,6 +85,7 @@ int bpf_device_read(int fd, void* memory, size_t length, long* result)
     if (bpf_expected < 0) return 0;
     bpf_observed = fd; *result = fd == bpf_expected ? 3 : -EBADF; return 1;
 }
+int bpf_device_write(int fd, const void* memory, size_t length, long* result) { return 0; }
 int bpf_device_stat(int fd, unsigned* mode, int* device) { return 0; }
 int bpf_device_minor(const char* path) { return -1; }
 long bpf_device_open(int minor, int flags) { abort(); }
@@ -100,8 +109,12 @@ long darling_fstore_passthrough(int fd, unsigned long command, void* data) { ret
 long fdpath(int fd, void* output, unsigned long maximum) { return -EOPNOTSUPP; }
 long sys_getuid(void) { return 1000; }
 long sys_getgid(void) { return 1000; }
-long sys_write_nocancel(int fd, const void* memory, int length)
-{ return linux_syscall(fd, (long)memory, length, 0, 0, 0, SYS_write); }
+long sys_sendto(int fd, const void* memory, unsigned long length, int flags, const void* address, int size)
+{ return -38; /* Darwin ENOTSOCK */ }
+long sys_sendto_nocancel(int fd, const void* memory, unsigned long length, int flags, const void* address, int size)
+{ return sys_sendto(fd, memory, length, flags, address, size); }
+long sys_sendmsg(int fd, const struct bsd_msghdr* message, int flags) { return -38; }
+long sys_sendmsg_nocancel(int fd, const struct bsd_msghdr* message, int flags) { return -38; }
 int atfd(int fd) { return fd == BSD_AT_FDCWD ? LINUX_AT_FDCWD : fd; }
 int vchroot_prepare(struct vchroot_expand_args* args, int fd, const char* path, unsigned flags)
 {
@@ -170,6 +183,47 @@ int darling_readonly_acquire_dispatch(int fd, struct darling_readonly_operand* o
 { return darling_readonly_acquire_dispatch_minimum(fd, 0, operand); }
 int darling_readonly_acquire(int fd, struct darling_readonly_operand* operand)
 { return darling_readonly_acquire_dispatch(fd, operand); }
+
+static struct { uint64_t device, inode; } owned_pipes[4];
+static unsigned owned_pipe_count;
+#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
+static void register_pipe(int fd)
+{
+    struct linux_stat status;
+    if (syscall(SYS_fstat, fd, &status) || owned_pipe_count == 4) abort();
+    owned_pipes[owned_pipe_count].device = status.st_dev;
+    owned_pipes[owned_pipe_count++].inode = status.st_ino;
+}
+#endif
+int darling_readonly_classify_owned_pipe(int fd, uint32_t* route, uint32_t* access)
+{
+    if (acquire_error) return acquire_error;
+    struct linux_stat status;
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || syscall(SYS_fstat, fd, &status)) return -errno;
+    if ((flags & O_PATH) || !S_ISFIFO(status.st_mode)) return -EOPNOTSUPP;
+    for (unsigned i = 0; i < owned_pipe_count; ++i) {
+        if (owned_pipes[i].device == status.st_dev && owned_pipes[i].inode == status.st_ino) {
+            *route = DSERVER_READONLY_FILESYSTEM_ROUTE_OWNED_PIPE;
+            *access = (flags & O_ACCMODE) == O_RDONLY ? DSERVER_READONLY_FILESYSTEM_ACCESS_READ :
+                DSERVER_READONLY_FILESYSTEM_ACCESS_WRITE;
+            return 0;
+        }
+    }
+    return -EBADF;
+}
+int darling_readonly_acquire_owned_pipe(int fd, int minimum, struct darling_readonly_operand* operand)
+{
+    ++acquisitions;
+    if (operand->fd != -1) abort();
+    int owned = fcntl(fd, F_DUPFD_CLOEXEC, minimum);
+    if (owned < 0) return -errno;
+    last_captured = owned;
+    uint32_t route = UINT32_MAX, access = UINT32_MAX;
+    int error = darling_readonly_classify_owned_pipe(owned, &route, &access);
+    if (error) { close(owned); return error; }
+    operand->fd = owned; operand->route = route; return 0;
+}
 int darling_readonly_regular_stat(const struct darling_readonly_operand* operand,
     struct darling_recorded_regular_stat* output)
 {
@@ -273,13 +327,114 @@ static void native_parity(int fd)
     bpf_device_fd_count = 0; bpf_expected = -1;
 }
 
+#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
+/* POSIX descriptor/pipe contracts, executed through the real wrappers and
+ * native endpoints. The controlled admission peer is not a Server witness. */
+static void startup_pipe_controls(int regular)
+{
+    int ends[2], unrelated[2];
+    if (pipe2(ends, O_CLOEXEC) || pipe2(unrelated, O_CLOEXEC)) abort();
+    register_pipe(ends[0]);
+    namespace_route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
+    char bytes[16] = {0};
+    check(sys_write_nocancel(ends[1], "owned", 5) == 5 &&
+        sys_read_nocancel(ends[0], bytes, sizeof(bytes)) == 5 && !memcmp(bytes, "owned", 5),
+        "admitted pipe scalar I/O uses the actual endpoint bytes");
+    check(sys_read_nocancel(ends[1], bytes, 1) == bsd(-EBADF) &&
+        sys_write_nocancel(ends[0], "x", 1) == bsd(-EBADF),
+        "native endpoint direction remains enforced");
+    struct stat narrow;
+    darling_stat64_t wide;
+    check(sys_fstat(ends[0], &narrow) == 0 && sys_fstat64(ends[1], &wide) == 0 &&
+        S_ISFIFO(narrow.st_mode) && S_ISFIFO(wide.st_mode) && narrow.st_ino == wide.st_ino &&
+        narrow.st_dev == wide.st_dev, "both exported stat layouts identify the same native pipe");
+    copy_limit = 16;
+    check(sys_fstat64(ends[0], &wide) == bsd(-EFAULT), "pipe metadata keeps counted guest output delivery");
+    copy_limit = -1;
+    check(sys_fcntl_nocancel(ends[0], F_GETFL, 0) == BSD_O_RDONLY &&
+        sys_fcntl_nocancel(ends[1], F_GETFL, 0) == BSD_O_WRONLY,
+        "pipe status preserves native read and write modes");
+    int expected = dup(ends[1]);
+    if (expected < 0 || close(expected)) abort();
+    int alias = (int)sys_dup(ends[1]);
+    check(alias == expected && fcntl(alias, F_GETFD) == 0,
+        "pipe dup returns the lowest available slot without CLOEXEC");
+    int cloexec = (int)sys_fcntl_nocancel(alias, 67 /* F_DUPFD_CLOEXEC */, 32);
+    check(cloexec >= 32 && fcntl(cloexec, F_GETFD) == FD_CLOEXEC,
+        "pipe F_DUPFD_CLOEXEC preserves the requested minimum and atomic flag");
+    check(one_free_slot(alias, -1) && one_free_slot(alias, F_DUPFD) && one_free_slot(alias, 67),
+        "pipe duplication consumes only the one available alias slot");
+    check(sys_fcntl_nocancel(alias, F_SETFL, BSD_O_NONBLOCK) == 0 &&
+        (sys_fcntl_nocancel(ends[1], F_GETFL, 0) & BSD_O_NONBLOCK) &&
+        sys_fcntl_nocancel(cloexec, F_SETFL, 0) == 0 &&
+        !(sys_fcntl_nocancel(alias, F_GETFL, 0) & BSD_O_NONBLOCK),
+        "pipe status flags remain shared across aliases");
+    check(sys_fcntl_nocancel(alias, F_SETFD, FD_CLOEXEC) == 0 &&
+        sys_fcntl_nocancel(alias, F_GETFD, 0) == FD_CLOEXEC &&
+        sys_dup2(alias, alias) == alias && fcntl(alias, F_GETFD) == FD_CLOEXEC &&
+        sys_fcntl_nocancel(alias, F_SETFD, 0) == 0 && fcntl(cloexec, F_GETFD) == FD_CLOEXEC,
+        "same-slot dup2 preserves flags and per-alias CLOEXEC can change independently");
+    int destination = dup(unrelated[1]);
+    if (destination < 0) abort();
+    check(sys_dup2(alias, destination) == destination && fcntl(destination, F_GETFD) == 0 &&
+        sys_write_nocancel(destination, "d", 1) == 1 && sys_read_nocancel(ends[0], bytes, 1) == 1 && bytes[0] == 'd',
+        "dup2 replaces an occupied slot with the admitted pipe and clears CLOEXEC");
+    int free_slot = dup(alias);
+    if (free_slot < 0 || close(free_slot)) abort();
+    check(sys_dup2(alias, free_slot) == free_slot && fcntl(free_slot, F_GETFD) == 0 &&
+        sys_write_nocancel(free_slot, "c", 1) == 1 && sys_read_nocancel(ends[0], bytes, 1) == 1 && bytes[0] == 'c',
+        "a capture occupying the requested dup2 destination remains owned after return");
+    struct iovec vectors[2] = { { (void*)"a", 1 }, { (void*)"b", 1 } };
+    struct iovec output = { bytes, 2 };
+    check(sys_writev_nocancel(alias, vectors, 2) == 2 && sys_readv_nocancel(ends[0], &output, 1) == 2 &&
+        !memcmp(bytes, "ab", 2), "vector pipe I/O reuses native endpoints");
+    check(sys_lseek(ends[0], 0, SEEK_SET) == bsd(-ESPIPE) &&
+        sys_pread_nocancel(ends[0], bytes, 1, 0) == bsd(-ESPIPE) &&
+        sys_preadv_nocancel(ends[0], &output, 1, 0) == bsd(-ESPIPE) &&
+        sys_pwrite_nocancel(alias, "x", 1, 0) == bsd(-ESPIPE) &&
+        sys_pwritev_nocancel(alias, vectors, 1, 0) == bsd(-ESPIPE),
+        "owned pipes retain native nonseekable positional I/O semantics");
+    check(sys_read_nocancel(unrelated[0], bytes, 0) == bsd(-EBADF) &&
+        sys_write_nocancel(unrelated[1], "", 0) == bsd(-EBADF) &&
+        sys_read_nocancel(regular, bytes, 0) == bsd(-EOPNOTSUPP),
+        "unrelated pipe and non-pipe classes gain no data route even for zero length");
+    acquire_error = -ESTALE;
+    check(sys_read_nocancel(ends[0], bytes, 0) == bsd(-ESTALE) &&
+        fcntl(last_captured, F_GETFD) == -1 && errno == EBADF,
+        "failed typed admission releases the capture without native data dispatch");
+    acquire_error = 0;
+    check(sys_close_nocancel(ends[1]) == 0 && sys_write_nocancel(alias, "s", 1) == 1 &&
+        sys_read_nocancel(ends[0], bytes, 1) == 1 && bytes[0] == 's',
+        "closing the original writer preserves its live aliases");
+    sys_close_nocancel(alias); sys_close_nocancel(cloexec);
+    sys_close_nocancel(destination); sys_close_nocancel(free_slot);
+    check(sys_read_nocancel(ends[0], bytes, 1) == 0,
+        "the final writer close exposes EOF with no retained endpoint left by a wrapper");
+    int old = ends[0];
+    if (sys_close_nocancel(old) || dup2(unrelated[0], old) != old) abort();
+    check(sys_read_nocancel(old, bytes, 0) == bsd(-EBADF),
+        "reusing an admitted descriptor number does not admit a different pipe");
+    close(old); close(unrelated[0]); close(unrelated[1]);
+    if (pipe2(ends, O_CLOEXEC)) abort();
+    register_pipe(ends[0]);
+    void (*prior)(int) = signal(SIGPIPE, SIG_IGN);
+    close(ends[0]);
+    check(sys_write_nocancel(ends[1], "x", 1) == bsd(-EPIPE),
+        "final reader close exposes native EPIPE without a retained read endpoint");
+    signal(SIGPIPE, prior); close(ends[1]);
+}
+#endif
+
 int main(void)
 {
     int native = (int)syscall(SYS_memfd_create, "readonly-open-fixture", 1);
     if (native < 0 || write(native, "original", 8) != 8 || lseek(native, 0, SEEK_SET)) return 2;
     char bytes[16] = {0};
     struct iovec vector = { bytes, 8 };
-#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
+    (void)vector;
+    startup_pipe_controls(native);
+#elif defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
     char path[32] = "relative";
     mutate_path = path;
     int file = (int)sys_open_nocancel(path, BSD_O_CLOEXEC | BSD_O_NOFOLLOW, 0);

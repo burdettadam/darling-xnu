@@ -20,6 +20,11 @@
 static unsigned checks, failures, status_calls, classify_calls, open_calls;
 static unsigned open_policy_calls;
 static unsigned open_cwd_calls, classify_dispatch_calls;
+static unsigned owned_pipe_calls;
+static dev_t owned_pipe_device;
+static ino_t owned_pipe_inode;
+static int owned_pipe_error, owned_pipe_bad_access;
+static uint32_t owned_pipe_route = DSERVER_READONLY_FILESYSTEM_ROUTE_OWNED_PIPE;
 static uint32_t observed_policy = UINT32_MAX;
 static unsigned read_calls, seek_calls, describe_calls, set_flags_calls, close_calls;
 static unsigned stat_calls;
@@ -145,6 +150,22 @@ int dserver_rpc_readonly_filesystem_classify_dispatch(int fd, uint32_t* route)
 {
     ++classify_dispatch_calls;
     return dserver_rpc_readonly_filesystem_classify(fd, route);
+}
+
+int dserver_rpc_readonly_filesystem_classify_owned_pipe(int fd, uint32_t* route, uint32_t* access)
+{
+    ++owned_pipe_calls;
+    if (owned_pipe_error) return owned_pipe_error;
+    struct stat status;
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fstat(fd, &status)) return -errno;
+    if (status.st_dev != owned_pipe_device || status.st_ino != owned_pipe_inode ||
+        !S_ISFIFO(status.st_mode) || (flags & O_PATH)) return -EBADF;
+    *route = owned_pipe_route;
+    *access = owned_pipe_bad_access ? 3 : owned_pipe_route == DSERVER_READONLY_FILESYSTEM_ROUTE_OWNED_PIPE ?
+        (flags & O_ACCMODE) == O_RDONLY ? DSERVER_READONLY_FILESYSTEM_ACCESS_READ :
+        DSERVER_READONLY_FILESYSTEM_ACCESS_WRITE : 0;
+    return 0;
 }
 
 static void metadata(uint32_t* kind, uint32_t* uid, uint32_t* gid, uint32_t* mode,
@@ -1380,8 +1401,83 @@ static void open_dispatch_controls(void)
     cwd_route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
 }
 
-int main(void)
+static void owned_pipe_controls(void)
 {
+    int ends[2], unrelated[2];
+    if (pipe2(ends, O_CLOEXEC) || pipe2(unrelated, O_CLOEXEC)) abort();
+    struct stat original;
+    if (fstat(ends[0], &original)) abort();
+    owned_pipe_device = original.st_dev; owned_pipe_inode = original.st_ino;
+    capabilities = DSERVER_READONLY_FILESYSTEM_CAP_OWNED_PIPE_DISPATCH;
+    uint32_t route = UINT32_MAX, access = UINT32_MAX;
+    check(darling_readonly_classify_owned_pipe(ends[0], &route, &access) == 0 &&
+        route == DSERVER_READONLY_FILESYSTEM_ROUTE_OWNED_PIPE && access == DSERVER_READONLY_FILESYSTEM_ACCESS_READ &&
+        darling_readonly_classify_owned_pipe(ends[1], &route, &access) == 0 &&
+        access == DSERVER_READONLY_FILESYSTEM_ACCESS_WRITE,
+        "typed pipe classification preserves the admitted endpoint direction");
+    struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+    check(darling_readonly_acquire_owned_pipe(ends[0], 16, &operand) == 0 && operand.fd >= 16 &&
+        operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_OWNED_PIPE &&
+        fcntl(operand.fd, F_GETFD) == FD_CLOEXEC,
+        "typed pipe acquisition retains one close-on-exec native endpoint");
+    darling_readonly_release(&operand);
+    unsigned before = owned_pipe_calls, closed = close_calls;
+    capabilities = DSERVER_READONLY_FILESYSTEM_CAP_OPEN_DISPATCH;
+    check(darling_readonly_acquire_owned_pipe(ends[0], 0, &operand) == -EOPNOTSUPP &&
+        owned_pipe_calls == before && close_calls == closed + 1 && operand.fd == -1,
+        "older peers refuse before the appended typed call and release capture");
+    capabilities = DSERVER_READONLY_FILESYSTEM_CAP_OWNED_PIPE_DISPATCH;
+    owned_pipe_bad_access = 1; closed = close_calls;
+    check(darling_readonly_acquire_owned_pipe(ends[0], 0, &operand) == -EBADMSG &&
+        operand.fd == -1 && close_calls == closed + 1,
+        "a malformed endpoint direction never publishes the captured alias");
+    owned_pipe_bad_access = 0; owned_pipe_route = UINT32_MAX;
+    route = UINT32_MAX; access = UINT32_MAX;
+    check(darling_readonly_classify_owned_pipe(ends[0], &route, &access) == -EBADMSG &&
+        route == UINT32_MAX && access == UINT32_MAX, "unknown typed routes preserve output storage");
+    owned_pipe_route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
+    check(darling_readonly_classify_owned_pipe(ends[0], &route, &access) == 0 &&
+        route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED && access == 0,
+        "typed Managed lease results remain distinct from ordinary pipe results");
+    owned_pipe_route = DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE;
+    check(darling_readonly_classify_owned_pipe(ends[0], &route, &access) == 0 &&
+        route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE && access == 0,
+        "explicit typed Legacy results carry no owned pipe access");
+    owned_pipe_bad_access = 1;
+    check(darling_readonly_classify_owned_pipe(ends[0], &route, &access) == -EBADMSG,
+        "non-pipe routes cannot carry an endpoint access value");
+    owned_pipe_bad_access = 0; owned_pipe_route = DSERVER_READONLY_FILESYSTEM_ROUTE_OWNED_PIPE;
+    owned_pipe_error = -ESTALE;
+    check(darling_readonly_acquire_owned_pipe(ends[0], 0, &operand) == -ESTALE && operand.fd == -1,
+        "typed transport failure remains terminal");
+    owned_pipe_error = 1;
+    check(darling_readonly_acquire_owned_pipe(ends[0], 0, &operand) == -EBADMSG && operand.fd == -1,
+        "unexpected positive typed transport status is malformed");
+    owned_pipe_error = 0;
+    check(darling_readonly_acquire_owned_pipe(unrelated[0], 0, &operand) == -EBADF && operand.fd == -1,
+        "unrelated native pipe does not acquire the registered endpoint type");
+    before = owned_pipe_calls;
+    check(darling_readonly_acquire_owned_pipe(ends[0], -1, &operand) == -EINVAL &&
+        darling_readonly_classify_owned_pipe(ends[0], NULL, &access) == -EFAULT && owned_pipe_calls == before,
+        "invalid local acquisition arguments precede the typed transport");
+    replace_fd = ends[0]; replacement_fd = unrelated[0];
+    check(darling_readonly_acquire_owned_pipe(ends[0], 0, &operand) == 0 &&
+        operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_OWNED_PIPE &&
+        write(ends[1], "p", 1) == 1, "typed acquisition classifies the retained object despite original-slot replacement");
+    char byte = 0;
+    check(read(operand.fd, &byte, 1) == 1 && byte == 'p', "captured pipe delivery uses the original endpoint");
+    darling_readonly_release(&operand);
+    close(ends[0]); close(ends[1]); close(unrelated[0]); close(unrelated[1]);
+    capabilities = DSERVER_READONLY_FILESYSTEM_CAPABILITIES;
+}
+
+int main(int argc, char** argv)
+{
+    if (argc == 2 && !strcmp(argv[1], "--owned-pipe")) {
+        owned_pipe_controls();
+        printf("typed pipe adapter: %u checks, %u failures\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     native_controls();
     open_controls();
     operation_controls();
@@ -1395,6 +1491,7 @@ int main(void)
     path_dispatch_controls();
     cwd_controls();
     open_dispatch_controls();
+    owned_pipe_controls();
     for (unsigned index = 0; index < lease_count; ++index)
         close(leases[index].reader);
     printf("dormant readonly adapter: %u checks, %u failures\n", checks, failures);

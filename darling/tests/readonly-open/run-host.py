@@ -78,16 +78,19 @@ with tempfile.TemporaryDirectory(prefix="darling-readonly-open-") as temporary:
         "-D__DARWIN_UNIX03=1", "-Wno-override-init", "-Wno-sign-compare", "-c",
         str(emulation / "src/conversion/errno.c"), "-o", str(errno_object)], check=True)
     sources = [emulation / ("src/xnu_syscall/bsd/" + name) for name in (
-        "helper/misc/readonly_guest_file.c", "impl/fcntl/open.c", "impl/fcntl/openat.c",
+        "helper/misc/readonly_guest_file.c", "helper/misc/owned_pipe.c", "impl/fcntl/open.c", "impl/fcntl/openat.c",
         "helper/stat/readonly_guest_stat.c", "impl/stat/fstat.c", "impl/fcntl/fcntl.c",
         "impl/unistd/read.c", "impl/unistd/pread.c", "impl/unistd/readv.c", "impl/unistd/preadv.c",
+        "impl/unistd/write.c", "impl/unistd/pwrite.c", "impl/unistd/writev.c", "impl/unistd/pwritev.c",
         "impl/unistd/dup.c", "impl/unistd/dup2.c", "impl/unistd/close.c", "impl/unistd/lseek.c")]
     sources.append(emulation / "src/conversion/fcntl/open.c")
     sources += [emulation / ("src/conversion/stat/" + name) for name in ("common.c", "recorded.c")]
     candidate = ["-DDARLING_TEST_PUBLIC_FILE_OPEN=1", "-DDARLING_TEST_CWD_DISPATCH=1",
                  "-DDARLING_TEST_PATH_STAT_DISPATCH=1"]
+    pipes = ["-DDARLING_TEST_STARTUP_PIPE_STREAMS=1", "-DDARLING_TEST_CWD_DISPATCH=1",
+             "-DDARLING_TEST_PATH_STAT_DISPATCH=1"]
     for name, defines in (("default", []),
-            ("dyld", ["-DVARIANT_DYLD=1"] + candidate), ("candidate", candidate)):
+            ("dyld", ["-DVARIANT_DYLD=1"] + candidate + pipes), ("candidate", candidate), ("owned-pipes", pipes)):
         binary = work / name
         print("public open wrapper variant: " + name, flush=True)
         subprocess.run([compiler] + flags + defines + [str(source) for source in sources] +

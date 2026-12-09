@@ -6,6 +6,9 @@
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/owned_pipe.h>
+#endif
 #include <darling/emulation/xnu_syscall/bsd/helper/network/nosigpipe.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/network/sendmsg.h>
 
@@ -22,7 +25,7 @@ long sys_writev_nocancel(int fd, struct iovec* iovp, unsigned int len)
 	return sys_writev_common(fd, iovp, len, false);
 }
 
-static long sys_writev_common(int fd, struct iovec* iovp, unsigned int len, bool cancelable)
+static long native_writev_common(int fd, struct iovec* iovp, unsigned int len, bool cancelable)
 {
 	int ret;
 
@@ -42,4 +45,24 @@ static long sys_writev_common(int fd, struct iovec* iovp, unsigned int len, bool
 		return errno_linux_to_bsd(ret);
 
 	return ret;
+}
+
+#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
+struct writev_context { struct iovec* vectors; unsigned int count; bool cancelable; };
+static long native_writev_callback(int fd, void* opaque)
+{
+	struct writev_context* c = opaque;
+	return native_writev_common(fd, c->vectors, c->count, c->cancelable);
+}
+#endif
+
+static long sys_writev_common(int fd, struct iovec* iovp, unsigned int len, bool cancelable)
+{
+#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
+	struct writev_context context = { iovp, len, cancelable };
+	return darling_owned_pipe_dispatch_bsd(fd, DARLING_OWNED_PIPE_OBJECT, 0,
+		native_writev_callback, &context);
+#else
+	return native_writev_common(fd, iovp, len, cancelable);
+#endif
 }

@@ -10,8 +10,8 @@ An optional second argument selects the host C compiler. CMake registers this
 as `xnu_readonly_open_wrappers` on Linux x86_64.
 
 The runner compiles the actual `open`/`openat`, `fstat`/`fstat64`, `fcntl`,
-`dup`/`dup2`, `close`, `lseek`, and scalar/vector read wrapper bodies. It checks
-default, dyld, and candidate builds. Native operations use owned host descriptors;
+`dup`/`dup2`, `close`, `lseek`, and scalar/vector read/write wrapper bodies. It checks
+default, dyld, public-open, and startup-owned-pipe builds. Native operations use owned host descriptors;
 the transport, pathname preparation, and counted memory interfaces are explicit
 fixture seams. Public stat layouts and fcntl constants come from the pinned XNU
 headers, shared with the recorded-stat runner. This is a wrapper contract test,
@@ -53,3 +53,35 @@ The Native controls include real lowest-slot and one-free-slot duplication,
 record-lock observations from owned child processes, and an original-slot
 subsystem callback seam. The Managed duplication controls cover the minimum,
 one-free-slot success and ownership on refusal.
+
+## Separate startup pipe profile
+
+`DARLING_TEST_STARTUP_PIPE_STREAMS` also defaults to `OFF`. It requires the
+isolated cwd profile and cannot be enabled together with public-open. Its
+appended typed classification distinguishes ordinary owned pipe endpoints from
+regular-file leases and unrelated native descriptors. Explicit Legacy selection
+retains the original native callback; selected pipe operations retain their
+actual endpoint through the native operation. Both stat layouts reuse the
+existing projection and counted-copyout path.
+
+The pipe variant covers scalar/vector reads and writes, native nonseekable
+positional-operation errors, metadata, access/status flags, per-alias CLOEXEC,
+`dup`, `F_DUPFD`, `F_DUPFD_CLOEXEC`, and same-slot/replacement `dup2`. Duplication
+transfers its single captured alias; a capture that already occupies the
+requested `dup2` destination remains owned by the caller. Ordinary close keeps
+its native slot semantics. The fixture checks final-close EOF/EPIPE, alias
+survival, lowest-slot allocation, one-free-slot duplication, and unrelated
+object refusal after a slot is reused. Endpoint direction and all data behavior
+are supplied by native pipes, with no new stream implementation.
+
+This host fixture does not establish startup handoff, real Server admission,
+later fork/exec inheritance, terminals, or public regular-file reads. Those
+remain separately scoped runtime requirements. Replacement `dup2` retains an
+extra endpoint during typed admission; descriptor-table exhaustion parity is
+not established by this initial profile.
+
+Provenance: independently implemented from the existing native wrappers and
+the public [pipe](https://man7.org/linux/man-pages/man7/pipe.7.html),
+[dup](https://man7.org/linux/man-pages/man2/dup.2.html), and
+[fcntl](https://man7.org/linux/man-pages/man2/fcntl.2.html) contracts. No external
+implementation code or restricted material was used.

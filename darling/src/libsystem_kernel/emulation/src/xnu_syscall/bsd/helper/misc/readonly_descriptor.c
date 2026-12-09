@@ -149,6 +149,52 @@ int darling_readonly_acquire_dispatch_minimum(int fd, int minimum,
 	return acquire(fd, operand, 1, minimum);
 }
 
+int darling_readonly_classify_owned_pipe(int fd, uint32_t* route, uint32_t* access)
+{
+	if (!route || !access)
+		return -LINUX_EFAULT;
+	int result = probe_required_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_OWNED_PIPE_DISPATCH);
+	if (result)
+		return result;
+	uint32_t selected = UINT32_MAX, direction = UINT32_MAX;
+	result = dserver_rpc_readonly_filesystem_classify_owned_pipe(fd, &selected, &direction);
+	if (result)
+		return result < 0 ? result : -LINUX_EBADMSG;
+	if (selected == DSERVER_READONLY_FILESYSTEM_ROUTE_OWNED_PIPE) {
+		if (direction != DSERVER_READONLY_FILESYSTEM_ACCESS_READ &&
+			direction != DSERVER_READONLY_FILESYSTEM_ACCESS_WRITE)
+			return -LINUX_EBADMSG;
+	} else if ((selected != DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE &&
+		selected != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED) || direction != 0) {
+		return -LINUX_EBADMSG;
+	}
+	*route = selected;
+	*access = direction;
+	return 0;
+}
+
+int darling_readonly_acquire_owned_pipe(int fd, int minimum,
+	struct darling_readonly_operand* operand)
+{
+	int result = empty_operand(operand);
+	if (result)
+		return result;
+	if (minimum < 0)
+		return -LINUX_EINVAL;
+	long retained = native_fcntl(fd, LINUX_F_DUPFD_CLOEXEC, minimum);
+	if (retained < 0)
+		return (int)retained;
+	uint32_t route = UINT32_MAX, access = UINT32_MAX;
+	result = darling_readonly_classify_owned_pipe((int)retained, &route, &access);
+	if (result) {
+		native_close((int)retained);
+		return result;
+	}
+	operand->fd = (int)retained;
+	operand->route = route;
+	return 0;
+}
+
 static int open_arguments(uint32_t final_symlink,
 	struct darling_readonly_operand* operand, struct darling_readonly_metadata* metadata)
 {

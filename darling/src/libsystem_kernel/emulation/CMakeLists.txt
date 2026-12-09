@@ -139,6 +139,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/helper/misc/readonly_guest_open.c
 	src/xnu_syscall/bsd/helper/misc/readonly_guest_cwd.c
 	src/xnu_syscall/bsd/helper/misc/readonly_guest_file.c
+	src/xnu_syscall/bsd/helper/misc/owned_pipe.c
 	src/xnu_syscall/bsd/helper/misc/posix_ipc_name.c
 	src/xnu_syscall/bsd/helper/misc/host_platform.c
 	src/xnu_syscall/bsd/helper/misc/platform_identity.c
@@ -454,6 +455,10 @@ option(DARLING_TEST_READONLY_STAT_PROBE "Build fixed-path private stat investiga
 option(DARLING_TEST_PATH_STAT_DISPATCH "Exercise public stat/lstat with authenticated namespace dispatch" OFF)
 option(DARLING_TEST_CWD_DISPATCH "Exercise authenticated cwd and relative stat in the isolated guest profile" OFF)
 option(DARLING_TEST_PUBLIC_FILE_OPEN "Compile the dormant public open and descriptor metadata candidate" OFF)
+option(DARLING_TEST_STARTUP_PIPE_STREAMS "Exercise admitted initial pipe streams in the isolated guest profile" OFF)
+if(DARLING_TEST_STARTUP_PIPE_STREAMS AND (NOT DARLING_TEST_CWD_DISPATCH OR DARLING_TEST_PUBLIC_FILE_OPEN))
+	message(FATAL_ERROR "Startup pipe streams require the isolated cwd profile with public open disabled")
+endif()
 if(DARLING_TEST_PUBLIC_FILE_OPEN AND NOT DARLING_TEST_CWD_DISPATCH)
 	message(FATAL_ERROR "Public open candidate requires the isolated authenticated cwd profile")
 endif()
@@ -477,6 +482,9 @@ if(DARLING_TEST_CWD_DISPATCH)
 endif()
 if(DARLING_TEST_PUBLIC_FILE_OPEN)
 	target_compile_definitions(emulation PRIVATE DARLING_TEST_PUBLIC_FILE_OPEN=1)
+endif()
+if(DARLING_TEST_STARTUP_PIPE_STREAMS)
+	target_compile_definitions(emulation PRIVATE DARLING_TEST_STARTUP_PIPE_STREAMS=1)
 endif()
 set_target_properties(emulation_dyld PROPERTIES COMPILE_FLAGS "-ffunction-sections -DVARIANT_DYLD")
 add_dependencies(emulation rtsig_h generate_dserver_rpc_wrappers)

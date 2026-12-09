@@ -8,8 +8,9 @@
 #include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/conversion/ioctl/termios.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
-#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+#if (defined(DARLING_TEST_PUBLIC_FILE_OPEN) || defined(DARLING_TEST_STARTUP_PIPE_STREAMS)) && !defined(VARIANT_DYLD)
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_guest_file.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/owned_pipe.h>
 #endif
 
 #define LINUX_TCGETA 0x5405
@@ -65,7 +66,7 @@ static long native_read_common(int fd, void* mem, size_t len, bool cancelable)
 	return ret;
 }
 
-#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+#if (defined(DARLING_TEST_PUBLIC_FILE_OPEN) || defined(DARLING_TEST_STARTUP_PIPE_STREAMS)) && !defined(VARIANT_DYLD)
 struct read_context { void* memory; size_t length; bool cancelable; };
 static long native_read_callback(int descriptor, void* opaque)
 {
@@ -76,10 +77,15 @@ static long native_read_callback(int descriptor, void* opaque)
 
 static long sys_read_common(int fd, void* mem, size_t len, bool cancelable)
 {
-#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+#if (defined(DARLING_TEST_PUBLIC_FILE_OPEN) || defined(DARLING_TEST_STARTUP_PIPE_STREAMS)) && !defined(VARIANT_DYLD)
 	struct read_context context = { mem, len, cancelable };
+#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS)
+	return darling_owned_pipe_dispatch_bsd(fd, DARLING_OWNED_PIPE_OBJECT,
+		0, native_read_callback, &context);
+#else
 	return darling_readonly_descriptor_dispatch_bsd(fd, DARLING_READONLY_FD_NATIVE_ONLY,
 		0, native_read_callback, &context);
+#endif
 #else
 	return native_read_common(fd, mem, len, cancelable);
 #endif

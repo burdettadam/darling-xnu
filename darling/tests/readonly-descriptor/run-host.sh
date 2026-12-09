@@ -8,6 +8,8 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 emulation="$here/../../src/libsystem_kernel/emulation"
 server=${1:?matching darlingserver source directory is required}
 compiler=${2:-cc}
+profile=${3:-all}
+case "$profile" in all|owned-pipe) ;; *) echo 'unknown descriptor test profile' >&2; exit 2 ;; esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/darling-readonly-adapter.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 mkdir -p "$work/include/darling" "$work/generated/darlingserver"
@@ -25,4 +27,8 @@ fi
     "$emulation/src/xnu_syscall/bsd/helper/misc/readonly_descriptor.c" \
     "$emulation/src/xnu_syscall/bsd/helper/misc/readonly_guest_open.c" \
     "$here/host.c" -o "$work/test"
-"$work/test"
+if [ "$profile" = owned-pipe ]; then
+    "$work/test" --owned-pipe
+else
+    "$work/test"
+fi

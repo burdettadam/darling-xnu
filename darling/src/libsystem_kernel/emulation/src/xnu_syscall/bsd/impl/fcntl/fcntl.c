@@ -30,8 +30,9 @@
 #if defined(DARLING_TEST_CWD_DISPATCH) && !defined(VARIANT_DYLD)
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
 #endif
-#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+#if (defined(DARLING_TEST_PUBLIC_FILE_OPEN) || defined(DARLING_TEST_STARTUP_PIPE_STREAMS)) && !defined(VARIANT_DYLD)
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_guest_file.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/owned_pipe.h>
 #endif
 
 #ifndef O_NOFOLLOW
@@ -417,7 +418,7 @@ static long native_fcntl_common(int fd, int state_fd, int cmd, long arg, bool ca
 	return ret;
 }
 
-#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+#if (defined(DARLING_TEST_PUBLIC_FILE_OPEN) || defined(DARLING_TEST_STARTUP_PIPE_STREAMS)) && !defined(VARIANT_DYLD)
 struct fcntl_context { int state_fd, command; long argument; bool cancelable; };
 static long native_fcntl_callback(int descriptor, void* opaque)
 {
@@ -429,7 +430,19 @@ static long native_fcntl_callback(int descriptor, void* opaque)
 
 static long sys_fcntl_common(int fd, int cmd, long arg, bool cancelable)
 {
-#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
+	enum darling_owned_pipe_operation operation = DARLING_OWNED_PIPE_UNSUPPORTED;
+	switch (cmd) {
+		case F_GETFL:
+		case F_SETFL: operation = DARLING_OWNED_PIPE_OBJECT; break;
+		case F_GETFD: operation = DARLING_OWNED_PIPE_GET_DESCRIPTOR_FLAGS; break;
+		case F_SETFD: operation = DARLING_OWNED_PIPE_SET_DESCRIPTOR_FLAGS; break;
+		case F_DUPFD: operation = DARLING_OWNED_PIPE_DUP; break;
+		case F_DUPFD_CLOEXEC: operation = DARLING_OWNED_PIPE_DUP_CLOEXEC; break;
+	}
+	struct fcntl_context context = { fd, cmd, arg, cancelable };
+	return darling_owned_pipe_dispatch_bsd(fd, operation, arg, native_fcntl_callback, &context);
+#elif defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
 	enum darling_readonly_fd_operation operation = DARLING_READONLY_FD_NATIVE_ONLY;
 	switch (cmd) {
 		case F_GETFL: operation = DARLING_READONLY_FD_GET_STATUS; break;

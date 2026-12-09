@@ -101,6 +101,13 @@ int darling_readonly_acquire_dispatch(int fd, struct darling_readonly_operand* o
 	return darling_readonly_acquire(fd, operand);
 }
 
+int darling_readonly_acquire_owned_pipe(int fd, int minimum, struct darling_readonly_operand* operand)
+{
+	/* Ordinary pipe transport is covered by the separate wrapper fixture. */
+	(void)fd; (void)minimum; (void)operand;
+	return -EOPNOTSUPP;
+}
+
 int darling_readonly_file_route(uint32_t* route)
 {
 	*route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;

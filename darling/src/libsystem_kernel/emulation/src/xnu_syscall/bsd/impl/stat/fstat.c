@@ -6,7 +6,7 @@
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
-#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+#if (defined(DARLING_TEST_PUBLIC_FILE_OPEN) || defined(DARLING_TEST_STARTUP_PIPE_STREAMS)) && !defined(VARIANT_DYLD)
 #include <darling/emulation/xnu_syscall/bsd/helper/stat/readonly_guest_stat.h>
 #endif
 
@@ -68,9 +68,12 @@ static long native_fstat64(int fd, int state_fd, darling_stat64_t* stat)
 	return 0;
 }
 
+
 long sys_fstat(int fd, struct stat* stat)
 {
-#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
+	return darling_owned_pipe_fstat_bsd(fd, stat, native_fstat);
+#elif defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
 	return darling_readonly_fstat_open_dispatch_bsd(fd, stat, native_fstat);
 #else
 	return native_fstat(fd, fd, stat);
@@ -79,7 +82,9 @@ long sys_fstat(int fd, struct stat* stat)
 
 long sys_fstat64(int fd, darling_stat64_t* stat)
 {
-#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
+	return darling_owned_pipe_fstat64_bsd(fd, stat, native_fstat64);
+#elif defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
 	return darling_readonly_fstat64_open_dispatch_bsd(fd, stat, native_fstat64);
 #else
 	return native_fstat64(fd, fd, stat);

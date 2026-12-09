@@ -10,8 +10,9 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/nofile_limit.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/nosigpipe.h>
-#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+#if (defined(DARLING_TEST_PUBLIC_FILE_OPEN) || defined(DARLING_TEST_STARTUP_PIPE_STREAMS)) && !defined(VARIANT_DYLD)
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_guest_file.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/owned_pipe.h>
 #endif
 
 extern void kqueue_dup(int oldfd, int newfd);
@@ -54,7 +55,7 @@ static long native_dup2(int fd_from, int fd_to)
 	return ret;
 }
 
-#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+#if (defined(DARLING_TEST_PUBLIC_FILE_OPEN) || defined(DARLING_TEST_STARTUP_PIPE_STREAMS)) && !defined(VARIANT_DYLD)
 static long native_dup2_callback(int descriptor, void* context)
 {
 	return native_dup2(descriptor, *(int*)context);
@@ -63,10 +64,14 @@ static long native_dup2_callback(int descriptor, void* context)
 
 long sys_dup2(int fd_from, int fd_to)
 {
-#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+#if (defined(DARLING_TEST_PUBLIC_FILE_OPEN) || defined(DARLING_TEST_STARTUP_PIPE_STREAMS)) && !defined(VARIANT_DYLD)
 	if (nofile_limit_exceeded(fd_to))
 		return -EBADF;
+#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS)
+	return darling_owned_pipe_dup2_bsd(fd_from, fd_to, native_dup2_callback, &fd_to);
+#else
 	return darling_readonly_dup2_dispatch_bsd(fd_from, fd_to, native_dup2_callback, &fd_to);
+#endif
 #else
 	return native_dup2(fd_from, fd_to);
 #endif

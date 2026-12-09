@@ -3,8 +3,9 @@
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
-#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+#if (defined(DARLING_TEST_PUBLIC_FILE_OPEN) || defined(DARLING_TEST_STARTUP_PIPE_STREAMS)) && !defined(VARIANT_DYLD)
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_guest_file.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/owned_pipe.h>
 #endif
 
 static long long native_lseek(int fd, long long offset, int whence)
@@ -31,8 +32,12 @@ static long long native_lseek(int fd, long long offset, int whence)
 
 long long sys_lseek(int fd, long long offset, int whence)
 {
-#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+#if (defined(DARLING_TEST_PUBLIC_FILE_OPEN) || defined(DARLING_TEST_STARTUP_PIPE_STREAMS)) && !defined(VARIANT_DYLD)
+#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS)
+	return darling_owned_pipe_seek_bsd(fd, offset, whence, native_lseek);
+#else
 	return darling_readonly_seek_dispatch_bsd(fd, offset, whence, native_lseek);
+#endif
 #else
 	return native_lseek(fd, offset, whence);
 #endif

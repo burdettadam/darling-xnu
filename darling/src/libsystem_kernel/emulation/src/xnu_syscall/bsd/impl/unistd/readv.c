@@ -4,8 +4,9 @@
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
-#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+#if (defined(DARLING_TEST_PUBLIC_FILE_OPEN) || defined(DARLING_TEST_STARTUP_PIPE_STREAMS)) && !defined(VARIANT_DYLD)
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_guest_file.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/owned_pipe.h>
 #endif
 
 static long sys_readv_common(int fd, struct iovec* iovp, unsigned int len, bool cancelable);
@@ -32,7 +33,7 @@ static long native_readv_common(int fd, struct iovec* iovp, unsigned int len, bo
 	return ret;
 }
 
-#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+#if (defined(DARLING_TEST_PUBLIC_FILE_OPEN) || defined(DARLING_TEST_STARTUP_PIPE_STREAMS)) && !defined(VARIANT_DYLD)
 struct readv_context { struct iovec* vectors; unsigned int count; bool cancelable; };
 static long native_readv_callback(int descriptor, void* opaque)
 {
@@ -43,10 +44,15 @@ static long native_readv_callback(int descriptor, void* opaque)
 
 static long sys_readv_common(int fd, struct iovec* iovp, unsigned int len, bool cancelable)
 {
-#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+#if (defined(DARLING_TEST_PUBLIC_FILE_OPEN) || defined(DARLING_TEST_STARTUP_PIPE_STREAMS)) && !defined(VARIANT_DYLD)
 	struct readv_context context = { iovp, len, cancelable };
+#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS)
+	return darling_owned_pipe_dispatch_bsd(fd, DARLING_OWNED_PIPE_OBJECT,
+		0, native_readv_callback, &context);
+#else
 	return darling_readonly_descriptor_dispatch_bsd(fd, DARLING_READONLY_FD_NATIVE_ONLY,
 		0, native_readv_callback, &context);
+#endif
 #else
 	return native_readv_common(fd, iovp, len, cancelable);
 #endif

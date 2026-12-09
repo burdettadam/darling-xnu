@@ -52,6 +52,13 @@ int darling_readonly_acquire_dispatch(int fd, struct darling_readonly_operand* o
  * The caller may transfer this owned alias directly after classification. */
 int darling_readonly_acquire_dispatch_minimum(int fd, int minimum,
 	struct darling_readonly_operand* operand);
+/* Appended typed classification for ordinary owned pipe endpoints. The
+ * descriptor sent by the transport is captured by SCM_RIGHTS. Object
+ * operations use acquire_owned_pipe, retaining their own local alias through
+ * the operation; descriptor-flag operations still address the original slot. */
+int darling_readonly_classify_owned_pipe(int fd, uint32_t* route, uint32_t* access);
+int darling_readonly_acquire_owned_pipe(int fd, int minimum,
+	struct darling_readonly_operand* operand);
 int darling_readonly_open_absolute(const char* path, size_t length,
 	struct darling_readonly_operand* operand, struct darling_readonly_metadata* metadata);
 /* The original open follows the final symlink through its unchanged RPC. This

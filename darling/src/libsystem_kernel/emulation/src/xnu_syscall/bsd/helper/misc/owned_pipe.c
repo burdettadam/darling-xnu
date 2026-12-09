@@ -1,0 +1,145 @@
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/owned_pipe.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/nofile_limit.h>
+#include <darling/emulation/conversion/errno.h>
+#include <darling/emulation/conversion/duct_errno.h>
+#include <darling/emulation/conversion/fcntl/fcntl.h>
+#include <darling/emulation/common/base.h>
+#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <limits.h>
+
+static long call_native(int fd, darling_native_descriptor_bsd_fn callback, void* context)
+{
+	return callback ? callback(fd, context) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+}
+
+static int select_namespace(uint32_t* route)
+{
+	int error = darling_readonly_file_route(route);
+	if (error)
+		return error;
+	return *route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE ||
+		*route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED ? 0 : -LINUX_EBADMSG;
+}
+
+static int admitted_slot(int fd)
+{
+	uint32_t route = UINT32_MAX, access = UINT32_MAX;
+	int error = darling_readonly_classify_owned_pipe(fd, &route, &access);
+	return error ? error : route == DSERVER_READONLY_FILESYSTEM_ROUTE_OWNED_PIPE ?
+		0 : -LINUX_EOPNOTSUPP;
+}
+
+static int acquire_pipe(int fd, int minimum, struct darling_readonly_operand* operand)
+{
+	int error = darling_readonly_acquire_owned_pipe(fd, minimum, operand);
+	if (!error && operand->route != DSERVER_READONLY_FILESYSTEM_ROUTE_OWNED_PIPE) {
+		darling_readonly_release(operand);
+		error = -LINUX_EOPNOTSUPP;
+	}
+	return error;
+}
+
+static int clear_cloexec(int fd)
+{
+#ifdef __NR_fcntl64
+	return (int)LINUX_SYSCALL(__NR_fcntl64, fd, LINUX_F_SETFD, 0);
+#else
+	return (int)LINUX_SYSCALL(__NR_fcntl, fd, LINUX_F_SETFD, 0);
+#endif
+}
+
+long darling_owned_pipe_dispatch_bsd(int fd, enum darling_owned_pipe_operation operation,
+	long argument, darling_native_descriptor_bsd_fn callback, void* context)
+{
+	uint32_t route = UINT32_MAX;
+	int error = select_namespace(&route);
+	if (error)
+		return errno_linux_to_bsd(error);
+	if (route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE)
+		return call_native(fd, callback, context);
+	if (operation == DARLING_OWNED_PIPE_UNSUPPORTED)
+		return errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+	if (operation == DARLING_OWNED_PIPE_GET_DESCRIPTOR_FLAGS ||
+		operation == DARLING_OWNED_PIPE_SET_DESCRIPTOR_FLAGS) {
+		if (operation == DARLING_OWNED_PIPE_SET_DESCRIPTOR_FLAGS && (argument & ~FD_CLOEXEC))
+			return errno_linux_to_bsd(-LINUX_EINVAL);
+		/* Flags belong to the caller's slot. Do not query or change the
+		 * temporary descriptor used by an object operation. */
+		error = admitted_slot(fd);
+		return error ? errno_linux_to_bsd(error) : call_native(fd, callback, context);
+	}
+	bool duplicate = operation == DARLING_OWNED_PIPE_DUP || operation == DARLING_OWNED_PIPE_DUP_CLOEXEC;
+	if (duplicate && (argument < 0 || argument > INT_MAX || nofile_limit_exceeded((int)argument)))
+		return errno_linux_to_bsd(-LINUX_EINVAL);
+	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+	error = acquire_pipe(fd, duplicate ? (int)argument : 0, &operand);
+	if (error)
+		return errno_linux_to_bsd(error);
+	long result;
+	if (duplicate) {
+		/* The capture itself is the lowest available alias. A second dup
+		 * would change allocation order and need another free descriptor. */
+		error = nofile_limit_exceeded(operand.fd) ? -LINUX_EMFILE :
+			operation == DARLING_OWNED_PIPE_DUP ? clear_cloexec(operand.fd) : 0;
+		if (!error)
+			return operand.fd;
+		result = errno_linux_to_bsd(error);
+	} else {
+		result = call_native(operand.fd, callback, context);
+	}
+	darling_readonly_release(&operand);
+	return result;
+}
+
+long darling_owned_pipe_dup2_bsd(int source, int destination,
+	darling_native_descriptor_bsd_fn callback, void* context)
+{
+	uint32_t route = UINT32_MAX;
+	int error = select_namespace(&route);
+	if (error)
+		return errno_linux_to_bsd(error);
+	if (route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE)
+		return call_native(source, callback, context);
+	if (source == destination) {
+		error = admitted_slot(source);
+		return error ? errno_linux_to_bsd(error) : call_native(source, callback, context);
+	}
+	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+	error = acquire_pipe(source, 0, &operand);
+	if (error)
+		return errno_linux_to_bsd(error);
+	/* When destination was free, capture can already own that exact slot.
+	 * Preserve the published alias and clear CLOEXEC as a real replacement
+	 * does, rather than releasing the returned descriptor. */
+	if (operand.fd == destination) {
+		error = clear_cloexec(operand.fd);
+		if (error) {
+			darling_readonly_release(&operand);
+			return errno_linux_to_bsd(error);
+		}
+	}
+	long result = call_native(operand.fd, callback, context);
+	if (result == destination && operand.fd == destination)
+		return result;
+	darling_readonly_release(&operand);
+	return result;
+}
+
+long long darling_owned_pipe_seek_bsd(int fd, long long offset, int origin,
+	darling_native_seek_bsd_fn callback)
+{
+	uint32_t route = UINT32_MAX;
+	int error = select_namespace(&route);
+	if (error)
+		return errno_linux_to_bsd(error);
+	if (route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE)
+		return callback ? callback(fd, offset, origin) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+	error = acquire_pipe(fd, 0, &operand);
+	if (error)
+		return errno_linux_to_bsd(error);
+	long long result = callback ? callback(operand.fd, offset, origin) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+	darling_readonly_release(&operand);
+	return result;
+}
