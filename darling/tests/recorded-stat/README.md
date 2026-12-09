@@ -36,6 +36,14 @@ authenticated transport or Mach-O guest qualification.
 
 Run: `python3 darling/tests/recorded-stat/run-host.py cc /path/to/darlingserver`.
 
+The focused `run-cwd-probe-host.py` runner compiles and calls the actual test-only
+cwd/stat probe under the CWD, public-open, startup-stream and composed public-read
+profiles. Explicit syscall-result seams check profile expectations and descriptor
+cleanup, including metadata mismatch and unsupported native-only lookups. Older
+profiles retain plain-open refusal; the composed profile requires the opened
+regular descriptor to match the authoritative pathname metadata. These controls
+do not execute a guest or qualify the underlying filesystem implementations.
+
 Provenance: public XNU `bsd/sys/stat.h` and `bsd/sys/_types.h`, public
 [Apple stat(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/stat.2.html),
 and Darling's existing conversion/stat/types.h and layout selection. No

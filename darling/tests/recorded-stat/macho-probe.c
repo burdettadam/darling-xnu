@@ -21,6 +21,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/stat/readonly_guest_stat.h>
 #if defined(DARLING_TEST_CWD_DISPATCH) && !defined(VARIANT_DYLD)
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/chdir.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/fchdir.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/pthread_chdir.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/pthread_fchdir.h>
@@ -335,6 +336,7 @@ int __darling_test_cwd_path_stat(size_t page)
 	if (before_size <= 0)
 		return errno_linux_to_bsd(-LINUX_EIO);
 	int result = errno_linux_to_bsd(-LINUX_EIO);
+	long opened = -1;
 	if (sys_pthread_fchdir(-1) || sys_chdir("/") ||
 		sys_stat64("/private/config", &absolute) || sys_chdir("/private") ||
 		sys_stat64("config", &relative) || sys_stat("config", &legacy) ||
@@ -351,10 +353,22 @@ int __darling_test_cwd_path_stat(size_t page)
 		sys_pthread_fchdir(0) != errno_linux_to_bsd(-LINUX_EOPNOTSUPP) ||
 		sys_stat64("config", &relative) || relative.st_ino != absolute.st_ino)
 		goto cleanup;
-	/* Both remaining textual and retained native lookups refuse instead of
-	 * observing the unrelated Linux cwd. F_GETPATH is Darwin command 50. */
-	if (sys_open_nocancel("config", BSD_O_RDONLY, 0) != errno_linux_to_bsd(-LINUX_EOPNOTSUPP) ||
-		sys_fstatat(BSD_AT_FDCWD, "config", &legacy, 0) != errno_linux_to_bsd(-LINUX_EOPNOTSUPP) ||
+	opened = sys_open_nocancel("config", BSD_O_RDONLY, 0);
+#if defined(DARLING_TEST_PUBLIC_FILE_READ)
+	/* The composed regular-file profile admits this cwd-relative open. Its
+	 * retained descriptor must report the same selected object as the path. */
+	if (opened < 0 || sys_fstat64((int)opened, &relative) ||
+		relative.st_dev != absolute.st_dev || relative.st_ino != absolute.st_ino ||
+		relative.st_mode != absolute.st_mode || relative.st_uid != absolute.st_uid ||
+		relative.st_gid != absolute.st_gid || relative.st_size != absolute.st_size)
+		goto cleanup;
+#else
+	if (opened != errno_linux_to_bsd(-LINUX_EOPNOTSUPP))
+		goto cleanup;
+#endif
+	/* Remaining native-only lookups must still refuse instead of observing
+	 * the unrelated Linux cwd. F_GETPATH is Darwin command 50. */
+	if (sys_fstatat(BSD_AT_FDCWD, "config", &legacy, 0) != errno_linux_to_bsd(-LINUX_EOPNOTSUPP) ||
 		sys_fcntl_nocancel(0, 50, (long)native_after) != errno_linux_to_bsd(-LINUX_EOPNOTSUPP))
 		goto cleanup;
 	if (sys_chdir("..") || sys_stat64("private/config", &relative) ||
@@ -371,6 +385,8 @@ int __darling_test_cwd_path_stat(size_t page)
 		goto cleanup;
 	result = 0;
 cleanup:
+	if (opened >= 0 && sys_close_nocancel((int)opened))
+		result = errno_linux_to_bsd(-LINUX_EIO);
 	if (sys_pthread_fchdir(-1) || sys_chdir("/"))
 		return errno_linux_to_bsd(-LINUX_EIO);
 	return result;
