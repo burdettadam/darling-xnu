@@ -30,6 +30,9 @@
 #if defined(DARLING_TEST_CWD_DISPATCH) && !defined(VARIANT_DYLD)
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
 #endif
+#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_guest_file.h>
+#endif
 
 #ifndef O_NOFOLLOW
 #   define O_NOFOLLOW 0x0100
@@ -275,7 +278,7 @@ long sys_fcntl_nocancel(int fd, int cmd, long arg)
 	return sys_fcntl_common(fd, cmd, arg, false);
 }
 
-static long sys_fcntl_common(int fd, int cmd, long arg, bool cancelable)
+static long native_fcntl_common(int fd, int state_fd, int cmd, long arg, bool cancelable)
 {
 	int ret, linux_cmd = cmd_bsd_to_linux(cmd);
 	long original_arg = arg;
@@ -365,8 +368,8 @@ static long sys_fcntl_common(int fd, int cmd, long arg, bool cancelable)
 			if (ret < 0)
 				return errno_linux_to_bsd(ret);
 			if (cmd == F_GETNOSIGPIPE)
-				return nosigpipe_get(fd);
-			return nosigpipe_set(fd, arg != 0);
+				return nosigpipe_get(state_fd);
+			return nosigpipe_set(state_fd, arg != 0);
 		// TODO: implement remaining commands
 		default:
 			if (linux_cmd == -1)
@@ -404,12 +407,40 @@ static long sys_fcntl_common(int fd, int cmd, long arg, bool cancelable)
 		case F_DUPFD_CLOEXEC:
 			ret = nofile_limit_check_new(ret);
 			if (ret >= 0) {
-				kqueue_dup(fd, ret);
-				bpf_device_dup(fd, ret);
-				nosigpipe_dup(fd, ret);
+				kqueue_dup(state_fd, ret);
+				bpf_device_dup(state_fd, ret);
+				nosigpipe_dup(state_fd, ret);
 			}
 			break;
 	}
 
 	return ret;
+}
+
+#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+struct fcntl_context { int state_fd, command; long argument; bool cancelable; };
+static long native_fcntl_callback(int descriptor, void* opaque)
+{
+	struct fcntl_context* context = opaque;
+	return native_fcntl_common(descriptor, context->state_fd, context->command,
+		context->argument, context->cancelable);
+}
+#endif
+
+static long sys_fcntl_common(int fd, int cmd, long arg, bool cancelable)
+{
+#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+	enum darling_readonly_fd_operation operation = DARLING_READONLY_FD_NATIVE_ONLY;
+	switch (cmd) {
+		case F_GETFL: operation = DARLING_READONLY_FD_GET_STATUS; break;
+		case F_SETFL: operation = DARLING_READONLY_FD_SET_STATUS; break;
+		case F_GETFD: operation = DARLING_READONLY_FD_GET_DESCRIPTOR_FLAGS; break;
+		case F_SETFD: operation = DARLING_READONLY_FD_SET_DESCRIPTOR_FLAGS; break;
+		case F_DUPFD_CLOEXEC: operation = DARLING_READONLY_FD_DUP_CLOEXEC; break;
+	}
+	struct fcntl_context context = { fd, cmd, arg, cancelable };
+	return darling_readonly_descriptor_dispatch_bsd(fd, operation, arg, native_fcntl_callback, &context);
+#else
+	return native_fcntl_common(fd, fd, cmd, arg, cancelable);
+#endif
 }

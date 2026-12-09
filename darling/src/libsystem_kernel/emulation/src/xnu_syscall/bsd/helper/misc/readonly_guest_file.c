@@ -1,0 +1,169 @@
+#include <darling/emulation/conversion/common_at.h>
+#include <darling/emulation/conversion/fcntl/open.h>
+#include <darling/emulation/common/user_memory.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/nofile_limit.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_guest_file.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
+#include <darling/emulation/conversion/errno.h>
+#include <darling/emulation/conversion/duct_errno.h>
+#include <darling/emulation/conversion/fcntl/fcntl.h>
+#include <limits.h>
+
+static long call_native(int descriptor, darling_native_descriptor_bsd_fn native_call, void* context)
+{
+	return native_call ? native_call(descriptor, context) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+}
+
+long darling_readonly_descriptor_dispatch_bsd(int descriptor,
+	enum darling_readonly_fd_operation operation, long argument,
+	darling_native_descriptor_bsd_fn native_call, void* context)
+{
+	/* Descriptor flags describe the native alias itself. F_GETFD and setting
+	 * CLOEXEC need no logical-file operation. Clearing it requires a slot
+	 * mutation contract before the selected Managed profile can admit it. */
+	if (operation == DARLING_READONLY_FD_GET_DESCRIPTOR_FLAGS ||
+		(operation == DARLING_READONLY_FD_SET_DESCRIPTOR_FLAGS && argument == FD_CLOEXEC))
+		return call_native(descriptor, native_call, context);
+	/* An explicit Legacy selection keeps the original native slot operation.
+	 * A temporary alias can change allocation order and native lock lifetime. */
+	uint32_t route = UINT32_MAX;
+	int error = darling_readonly_file_route(&route);
+	if (error)
+		return errno_linux_to_bsd(error);
+	if (route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE)
+		return call_native(descriptor, native_call, context);
+	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
+		return errno_linux_to_bsd(-LINUX_EBADMSG);
+	if (operation == DARLING_READONLY_FD_SET_DESCRIPTOR_FLAGS)
+		return errno_linux_to_bsd((argument & ~FD_CLOEXEC) ? -LINUX_EINVAL : -LINUX_EOPNOTSUPP);
+	if (operation == DARLING_READONLY_FD_DUP_CLOEXEC &&
+		(argument < 0 || argument > INT_MAX || nofile_limit_exceeded((int)argument)))
+		return errno_linux_to_bsd(-LINUX_EINVAL);
+
+	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+	error = operation == DARLING_READONLY_FD_DUP_CLOEXEC ?
+		darling_readonly_acquire_dispatch_minimum(descriptor, (int)argument, &operand) :
+		darling_readonly_acquire_dispatch(descriptor, &operand);
+	if (error)
+		return errno_linux_to_bsd(error);
+	long result;
+	if (operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE) {
+		result = call_native(operand.fd, native_call, context);
+	} else if (operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED) {
+		int flags = 0;
+		switch (operation) {
+			case DARLING_READONLY_FD_GET_STATUS:
+				error = darling_readonly_get_status_flags(&operand, &flags);
+				result = error ? errno_linux_to_bsd(error) : flags;
+				break;
+			case DARLING_READONLY_FD_SET_STATUS:
+				result = argument < INT_MIN || argument > INT_MAX ? errno_linux_to_bsd(-LINUX_EINVAL) :
+					errno_linux_to_bsd(darling_readonly_set_status_flags(&operand, (int)argument));
+				break;
+			case DARLING_READONLY_FD_DUP_CLOEXEC:
+				if (nofile_limit_exceeded(operand.fd)) {
+					result = errno_linux_to_bsd(-LINUX_EMFILE);
+					break;
+				}
+				/* This minimum-aware capture is already the new CLOEXEC
+				 * alias. Transfer it without allocating a second slot. */
+				return operand.fd;
+			default:
+				result = errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+				break;
+		}
+	} else {
+		result = errno_linux_to_bsd(-LINUX_EBADMSG);
+	}
+	darling_readonly_release(&operand);
+	return result;
+}
+
+long darling_readonly_dup2_dispatch_bsd(int source, int destination,
+	darling_native_descriptor_bsd_fn native_call, void* context)
+{
+	uint32_t route = UINT32_MAX;
+	int error = darling_readonly_file_route(&route);
+	if (error)
+		return errno_linux_to_bsd(error);
+	if (route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE)
+		return call_native(source, native_call, context);
+	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
+		return errno_linux_to_bsd(-LINUX_EBADMSG);
+	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+	error = darling_readonly_acquire_dispatch(source, &operand);
+	if (error)
+		return errno_linux_to_bsd(error);
+	darling_readonly_release(&operand);
+	/* A same-slot dup2 preserves flags and requires only a valid source.
+	 * Replacing another slot is not admitted by this candidate. */
+	return source == destination ? source : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+}
+
+long long darling_readonly_seek_dispatch_bsd(int descriptor, long long offset, int origin,
+	darling_native_seek_bsd_fn native_seek)
+{
+	uint32_t route = UINT32_MAX;
+	int error = darling_readonly_file_route(&route);
+	if (error)
+		return errno_linux_to_bsd(error);
+	if (route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE)
+		return native_seek ? native_seek(descriptor, offset, origin) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
+		return errno_linux_to_bsd(-LINUX_EBADMSG);
+	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+	error = darling_readonly_acquire_dispatch(descriptor, &operand);
+	if (error)
+		return errno_linux_to_bsd(error);
+	long long result;
+	if (operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE) {
+		result = native_seek ? native_seek(operand.fd, offset, origin) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+	} else if (operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED) {
+		uint64_t position;
+		error = darling_readonly_seek(&operand, offset, origin, &position);
+		result = error ? errno_linux_to_bsd(error) : position > LLONG_MAX ?
+			errno_linux_to_bsd(-LINUX_EOVERFLOW) : (long long)position;
+	} else {
+		result = errno_linux_to_bsd(-LINUX_EBADMSG);
+	}
+	darling_readonly_release(&operand);
+	return result;
+}
+
+long darling_readonly_open_dispatch_bsd(int directory, const char* path, size_t page_size,
+	int flags, unsigned int mode, bool cancelable, darling_native_open_bsd_fn native_open)
+{
+	char captured[DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY];
+	long length = darling_copyinstr(captured, path, sizeof(captured), page_size);
+	if (length < 0)
+		return errno_linux_to_bsd(length);
+	if (!length)
+		return errno_linux_to_bsd(-LINUX_ENOENT);
+	uint32_t route = UINT32_MAX;
+	int error = darling_readonly_file_route(&route);
+	if (error)
+		return errno_linux_to_bsd(error);
+	if (route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE)
+		return native_open ? native_open(directory, captured, flags, mode, cancelable) :
+			errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
+		return errno_linux_to_bsd(-LINUX_EBADMSG);
+	if (!(flags & BSD_O_CLOEXEC) || (flags & ~(BSD_O_CLOEXEC | BSD_O_NOFOLLOW)))
+		return errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+	if (captured[0] != '/' && directory != BSD_AT_FDCWD && directory != LINUX_AT_FDCWD)
+		return errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+	struct darling_readonly_metadata metadata;
+	error = darling_readonly_open_cwd(captured, (size_t)length,
+		(flags & BSD_O_NOFOLLOW) ? DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT :
+		DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW, &operand, &metadata);
+	if (error)
+		return errno_linux_to_bsd(error);
+	if (nofile_limit_exceeded(operand.fd)) {
+		darling_readonly_release(&operand);
+		return errno_linux_to_bsd(-LINUX_EMFILE);
+	}
+	/* Ownership of this actual native alias passes to the public caller.
+	 * Ordinary close remains the existing native close path. */
+	return operand.fd;
+}

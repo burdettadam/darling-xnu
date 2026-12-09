@@ -8,6 +8,9 @@
 #include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/conversion/ioctl/termios.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
+#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_guest_file.h>
+#endif
 
 #define LINUX_TCGETA 0x5405
 
@@ -43,7 +46,7 @@ long sys_read_nocancel(int fd, void* mem, size_t len)
 	return sys_read_common(fd, mem, len, false);
 }
 
-static long sys_read_common(int fd, void* mem, size_t len, bool cancelable)
+static long native_read_common(int fd, void* mem, size_t len, bool cancelable)
 {
 	long ret;
 	long bpf_ret;
@@ -60,4 +63,24 @@ static long sys_read_common(int fd, void* mem, size_t len, bool cancelable)
 	}
 
 	return ret;
+}
+
+#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+struct read_context { void* memory; size_t length; bool cancelable; };
+static long native_read_callback(int descriptor, void* opaque)
+{
+	struct read_context* context = opaque;
+	return native_read_common(descriptor, context->memory, context->length, context->cancelable);
+}
+#endif
+
+static long sys_read_common(int fd, void* mem, size_t len, bool cancelable)
+{
+#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+	struct read_context context = { mem, len, cancelable };
+	return darling_readonly_descriptor_dispatch_bsd(fd, DARLING_READONLY_FD_NATIVE_ONLY,
+		0, native_read_callback, &context);
+#else
+	return native_read_common(fd, mem, len, cancelable);
+#endif
 }

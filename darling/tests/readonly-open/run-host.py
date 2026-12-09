@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Compile the opt-in wrappers with explicit transport and pathname seams."""
+import pathlib
+import importlib.util
+import platform
+import re
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+if platform.system() != "Linux" or platform.machine() != "x86_64":
+    sys.exit("BLOCKED: public open wrapper fixture requires Linux x86_64")
+here = pathlib.Path(__file__).resolve().parent
+xnu = here.parents[2]
+emulation = xnu / "darling/src/libsystem_kernel/emulation"
+server = pathlib.Path(sys.argv[1]).resolve()
+compiler = sys.argv[2] if len(sys.argv) > 2 else "cc"
+with tempfile.TemporaryDirectory(prefix="darling-readonly-open-") as temporary:
+    work = pathlib.Path(temporary)
+    (work / "include/darling").mkdir(parents=True)
+    (work / "include/darling/emulation").symlink_to(emulation / "include")
+    (work / "include/fcntl.h").write_text(
+        "#define stat fixture_host_stat\n#define stat64 fixture_host_stat64\n"
+        "#include_next <fcntl.h>\n#undef stat\n#undef stat64\n")
+    spec = importlib.util.spec_from_file_location("readonly_open_stat_layout", here.parent / "recorded-stat/layout.py")
+    layout = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(layout)
+    declarations, mode = layout.fixture_stat_declarations(xnu)
+    (work / "include/sys").mkdir()
+    (work / "include/sys/stat.h").write_text(
+        "#ifndef FIXTURE_PUBLIC_STAT_H\n#define FIXTURE_PUBLIC_STAT_H\n"
+        "#include <stdint.h>\n#include <time.h>\n#define _DARWIN_C_SOURCE 1\n" +
+        "".join("#undef " + name + "\n" for name in re.findall(r"^#define (S_[A-Z]+)", mode, re.M)) +
+        mode + "\n" + declarations + "\n#endif\n")
+    fcntl_header = (xnu / "bsd/sys/fcntl.h").read_text()
+    fcntl_values = re.findall(r"^#define\s+(F_[A-Z0-9_]+)\s+(0x[0-9a-fA-F]+|[0-9]+)\b", fcntl_header, re.M)
+    (work / "include/sys/fcntl.h").write_text(
+        "#ifndef FIXTURE_FCNTL_H\n#define FIXTURE_FCNTL_H\n#include <fcntl.h>\n" +
+        "".join("#undef " + name + "\n#define " + name + " " + value + "\n" for name, value in fcntl_values) +
+        "#ifndef EBADEXEC\n#define EBADEXEC 85\n#endif\n"
+        "typedef struct { long long fs_file_start; void* fs_blob_start; unsigned long fs_blob_size; } fsignatures_t;\n"
+        "typedef struct { long long lv_file_start; unsigned long lv_error_message_size; void* lv_error_message; } fchecklv_t;\n"
+        "#endif\n")
+    (work / "include/_libkernel_init.h").write_text(
+        "typedef struct { int (*kqueue_close)(int); void (*kqueue_closed_fd)(int); } "
+        "*_libkernel_functions_t;\n")
+    override = work / "override/darling/emulation/linux_premigration"
+    override.mkdir(parents=True)
+    (override / "elfcalls_wrapper.h").write_text("long native_sysconf(int name);\n")
+    csops = work / "override/darling/emulation/xnu_syscall/bsd/impl/misc"
+    csops.mkdir(parents=True)
+    (csops / "csops.h").write_text("#include <stdint.h>\n#include <darlingserver/rpc-supplement.h>\nuint32_t cs_own_policy(void);\n")
+    (work / "darwin-errno/sys").mkdir(parents=True)
+    (work / "darwin-errno/sys/errno.h").write_text((xnu / "bsd/sys/errno.h").read_text())
+    (work / "generated/darlingserver").mkdir(parents=True)
+    subprocess.run([sys.executable, str(server / "scripts/generate-rpc-wrappers.py"),
+        str(work / "generated/darlingserver/rpc.h"), str(work / "rpc-internal.h"),
+        str(work / "rpc.c"), "darlingserver/rpc.h"], check=True)
+    flags = ["-D_GNU_SOURCE", "-Ulinux", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+             # Existing native fcntl pointer conversions predate this candidate.
+             "-Wno-error=int-conversion",
+             "-Wno-attributes", "-ffunction-sections", "-fdata-sections", "-O1", "-g", "-I" + str(work / "override"),
+             "-I" + str(work / "include"), "-isystem", str(work / "generated"),
+             "-isystem", str(server / "include"),
+             "-I" + str(here.parent / "ownership-inputs/include")]
+    errno_object = work / "errno.o"
+    subprocess.run([compiler] + flags + ["-isystem", str(work / "darwin-errno"),
+        "-D__DARWIN_UNIX03=1", "-Wno-override-init", "-Wno-sign-compare", "-c",
+        str(emulation / "src/conversion/errno.c"), "-o", str(errno_object)], check=True)
+    sources = [emulation / ("src/xnu_syscall/bsd/" + name) for name in (
+        "helper/misc/readonly_guest_file.c", "impl/fcntl/open.c", "impl/fcntl/openat.c",
+        "helper/stat/readonly_guest_stat.c", "impl/stat/fstat.c", "impl/fcntl/fcntl.c",
+        "impl/unistd/read.c", "impl/unistd/pread.c", "impl/unistd/readv.c", "impl/unistd/preadv.c",
+        "impl/unistd/dup.c", "impl/unistd/dup2.c", "impl/unistd/close.c", "impl/unistd/lseek.c")]
+    sources.append(emulation / "src/conversion/fcntl/open.c")
+    sources += [emulation / ("src/conversion/stat/" + name) for name in ("common.c", "recorded.c")]
+    candidate = ["-DDARLING_TEST_PUBLIC_FILE_OPEN=1", "-DDARLING_TEST_CWD_DISPATCH=1",
+                 "-DDARLING_TEST_PATH_STAT_DISPATCH=1"]
+    for name, defines in (("default", []),
+            ("dyld", ["-DVARIANT_DYLD=1"] + candidate), ("candidate", candidate)):
+        binary = work / name
+        print("public open wrapper variant: " + name, flush=True)
+        subprocess.run([compiler] + flags + defines + [str(source) for source in sources] +
+            [str(here / "host.c"), str(errno_object), "-Wl,--gc-sections", "-o", str(binary)], check=True)
+        subprocess.run([str(binary)], check=True)

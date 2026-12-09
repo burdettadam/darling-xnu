@@ -96,6 +96,17 @@ int darling_readonly_acquire(int fd, struct darling_readonly_operand* operand)
 	return 0;
 }
 
+int darling_readonly_acquire_dispatch(int fd, struct darling_readonly_operand* operand)
+{
+	return darling_readonly_acquire(fd, operand);
+}
+
+int darling_readonly_file_route(uint32_t* route)
+{
+	*route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
+	return 0;
+}
+
 void darling_readonly_release(struct darling_readonly_operand* operand)
 {
 	if (live_operand != operand || operand->fd != 27)

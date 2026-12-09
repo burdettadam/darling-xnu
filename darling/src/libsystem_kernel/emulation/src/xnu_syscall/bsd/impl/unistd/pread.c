@@ -4,6 +4,9 @@
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_guest_file.h>
+#endif
 
 static long sys_pread_common(int fd, void* mem, size_t len, long long ofs, bool cancelable);
 
@@ -18,7 +21,7 @@ long sys_pread_nocancel(int fd, void* mem, size_t len, long long ofs)
 	return sys_pread_common(fd, mem, len, ofs, false);
 }
 
-static long sys_pread_common(int fd, void* mem, size_t len, long long ofs, bool cancelable)
+static long native_pread_common(int fd, void* mem, size_t len, long long ofs, bool cancelable)
 {
 	long ret;
 
@@ -27,4 +30,24 @@ static long sys_pread_common(int fd, void* mem, size_t len, long long ofs, bool 
 		return errno_linux_to_bsd(ret);
 
 	return ret;
+}
+
+#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+struct pread_context { void* memory; size_t length; long long offset; bool cancelable; };
+static long native_pread_callback(int descriptor, void* opaque)
+{
+	struct pread_context* context = opaque;
+	return native_pread_common(descriptor, context->memory, context->length, context->offset, context->cancelable);
+}
+#endif
+
+static long sys_pread_common(int fd, void* mem, size_t len, long long ofs, bool cancelable)
+{
+#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+	struct pread_context context = { mem, len, ofs, cancelable };
+	return darling_readonly_descriptor_dispatch_bsd(fd, DARLING_READONLY_FD_NATIVE_ONLY,
+		0, native_pread_callback, &context);
+#else
+	return native_pread_common(fd, mem, len, ofs, cancelable);
+#endif
 }

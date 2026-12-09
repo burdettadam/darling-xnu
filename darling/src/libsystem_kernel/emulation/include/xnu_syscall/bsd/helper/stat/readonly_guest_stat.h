@@ -64,4 +64,17 @@ int darling_readonly_fstat_dispatch(int fd, struct stat* output,
 int darling_readonly_fstat64_dispatch(int fd, darling_stat64_t* output,
 	darling_native_stat64_guest_fn native_stat);
 
+/* New public candidate: explicit Legacy selection preserves the native
+ * callback contract with the original descriptor and caller output. After
+ * Managed selection, capture/classification precedes projection or a native
+ * callback using the retained object, original subsystem state key and trusted
+ * temporary storage; those paths use counted copyout. Results use BSD errno,
+ * without an error-domain round trip for native callbacks. */
+typedef long (*darling_native_stat_bsd_fn)(int retained_fd, int state_fd, struct stat* output);
+typedef long (*darling_native_stat64_bsd_fn)(int retained_fd, int state_fd, darling_stat64_t* output);
+long darling_readonly_fstat_open_dispatch_bsd(int fd, struct stat* output,
+	darling_native_stat_bsd_fn native_stat);
+long darling_readonly_fstat64_open_dispatch_bsd(int fd, darling_stat64_t* output,
+	darling_native_stat64_bsd_fn native_stat);
+
 #endif

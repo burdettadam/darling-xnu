@@ -44,6 +44,14 @@ struct darling_readonly_description {
  */
 int darling_readonly_probe(void);
 int darling_readonly_acquire(int fd, struct darling_readonly_operand* operand);
+/* Separately negotiated descriptor routing for the opt-in public-open
+ * candidate. Legacy selection is an explicit Server result. The original
+ * managed-only adapter above keeps its existing capability contract. */
+int darling_readonly_acquire_dispatch(int fd, struct darling_readonly_operand* operand);
+/* Capture once at the requested minimum for an admitted CLOEXEC duplication.
+ * The caller may transfer this owned alias directly after classification. */
+int darling_readonly_acquire_dispatch_minimum(int fd, int minimum,
+	struct darling_readonly_operand* operand);
 int darling_readonly_open_absolute(const char* path, size_t length,
 	struct darling_readonly_operand* operand, struct darling_readonly_metadata* metadata);
 /* The original open follows the final symlink through its unchanged RPC. This
@@ -51,6 +59,10 @@ int darling_readonly_open_absolute(const char* path, size_t length,
  * FINAL_SYMLINK_REJECT. Reject applies only to the final component; it does not
  * prevent prefix-symlink traversal. No public open flags are accepted here. */
 int darling_readonly_open_absolute_policy(const char* path, size_t length, uint32_t final_symlink,
+	struct darling_readonly_operand* operand, struct darling_readonly_metadata* metadata);
+/* Already selected Managed open, with absolute or authenticated cwd-relative
+ * captured bytes. Successful output always owns a CLOEXEC native lease. */
+int darling_readonly_open_cwd(const char* path, size_t length, uint32_t final_symlink,
 	struct darling_readonly_operand* operand, struct darling_readonly_metadata* metadata);
 /* Acquire a NUL-terminated guest pathname before any RPC, using the caller's
  * actual native page size. Only path is untrusted; operand/metadata remain
@@ -145,6 +157,9 @@ int darling_readonly_cwd(uint32_t operation, const char* path, size_t length,
 /* Select Native for a remaining native-only operation. A Managed selection,
  * refused selection or unavailable peer is terminal, in Linux errno space. */
 int darling_readonly_native_path(void);
+/* Select a namespace without changing cwd. Requires OPEN_DISPATCH, including
+ * for an authenticated Legacy route; refusal never implies Native. */
+int darling_readonly_file_route(uint32_t* route);
 
 int darling_readonly_get_status_flags(const struct darling_readonly_operand* operand,
 	int* flags);

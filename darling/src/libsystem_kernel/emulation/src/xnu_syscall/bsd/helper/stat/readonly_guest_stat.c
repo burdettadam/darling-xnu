@@ -179,3 +179,65 @@ int darling_readonly_fstat64_dispatch(int fd, darling_stat64_t* output,
 	darling_readonly_release(&operand);
 	return result;
 }
+
+long darling_readonly_fstat_open_dispatch_bsd(int fd, struct stat* output,
+	darling_native_stat_bsd_fn native_stat)
+{
+	uint32_t route = UINT32_MAX;
+	int error = darling_readonly_file_route(&route);
+	if (error)
+		return errno_linux_to_bsd(error);
+	if (route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE)
+		return native_stat ? native_stat(fd, fd, output) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
+		return errno_linux_to_bsd(-LINUX_EBADMSG);
+	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+	error = darling_readonly_acquire_dispatch(fd, &operand);
+	if (error)
+		return errno_linux_to_bsd(error);
+	long result;
+	if (operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED) {
+		result = errno_linux_to_bsd(darling_readonly_regular_stat_guest(&operand, output));
+	} else if (operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE) {
+		struct stat candidate;
+		__builtin_memset(&candidate, 0, sizeof(candidate));
+		result = native_stat ? native_stat(operand.fd, fd, &candidate) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+		if (!result)
+			result = errno_linux_to_bsd(copy_stat(output, &candidate, sizeof(candidate)));
+	} else {
+		result = errno_linux_to_bsd(-LINUX_EBADMSG);
+	}
+	darling_readonly_release(&operand);
+	return result;
+}
+
+long darling_readonly_fstat64_open_dispatch_bsd(int fd, darling_stat64_t* output,
+	darling_native_stat64_bsd_fn native_stat)
+{
+	uint32_t route = UINT32_MAX;
+	int error = darling_readonly_file_route(&route);
+	if (error)
+		return errno_linux_to_bsd(error);
+	if (route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE)
+		return native_stat ? native_stat(fd, fd, output) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
+		return errno_linux_to_bsd(-LINUX_EBADMSG);
+	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+	error = darling_readonly_acquire_dispatch(fd, &operand);
+	if (error)
+		return errno_linux_to_bsd(error);
+	long result;
+	if (operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED) {
+		result = errno_linux_to_bsd(darling_readonly_regular_stat64_guest(&operand, output));
+	} else if (operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE) {
+		darling_stat64_t candidate;
+		__builtin_memset(&candidate, 0, sizeof(candidate));
+		result = native_stat ? native_stat(operand.fd, fd, &candidate) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+		if (!result)
+			result = errno_linux_to_bsd(copy_stat(output, &candidate, sizeof(candidate)));
+	} else {
+		result = errno_linux_to_bsd(-LINUX_EBADMSG);
+	}
+	darling_readonly_release(&operand);
+	return result;
+}

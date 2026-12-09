@@ -19,6 +19,7 @@
 
 static unsigned checks, failures, status_calls, classify_calls, open_calls;
 static unsigned open_policy_calls;
+static unsigned open_cwd_calls, classify_dispatch_calls;
 static uint32_t observed_policy = UINT32_MAX;
 static unsigned read_calls, seek_calls, describe_calls, set_flags_calls, close_calls;
 static unsigned stat_calls;
@@ -140,6 +141,12 @@ int dserver_rpc_readonly_filesystem_classify(int fd, uint32_t* route)
     return 0;
 }
 
+int dserver_rpc_readonly_filesystem_classify_dispatch(int fd, uint32_t* route)
+{
+    ++classify_dispatch_calls;
+    return dserver_rpc_readonly_filesystem_classify(fd, route);
+}
+
 static void metadata(uint32_t* kind, uint32_t* uid, uint32_t* gid, uint32_t* mode,
     uint64_t* size, uint64_t* links, uint64_t* revision)
 {
@@ -184,6 +191,15 @@ int dserver_rpc_readonly_filesystem_open_policy(uint32_t length, const uint8_t* 
     uint32_t* mode, uint64_t* size, uint64_t* links, uint64_t* revision)
 {
     ++open_policy_calls;
+    observed_policy = final_symlink;
+    return open_reply(length, path, writer, kind, uid, gid, mode, size, links, revision);
+}
+
+int dserver_rpc_readonly_filesystem_open_cwd(uint32_t length, const uint8_t* path,
+    uint32_t final_symlink, int* writer, uint32_t* kind, uint32_t* uid, uint32_t* gid,
+    uint32_t* mode, uint64_t* size, uint64_t* links, uint64_t* revision)
+{
+    ++open_cwd_calls;
     observed_policy = final_symlink;
     return open_reply(length, path, writer, kind, uid, gid, mode, size, links, revision);
 }
@@ -1302,6 +1318,68 @@ static void cwd_controls(void)
     expected_path = "/object";
 }
 
+static void open_dispatch_controls(void)
+{
+    struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+    struct darling_readonly_metadata recorded;
+    uint32_t route = UINT32_MAX;
+    capabilities = DSERVER_READONLY_FILESYSTEM_CAP_OPEN_DISPATCH;
+    cwd_route = DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE;
+    check(darling_readonly_file_route(&route) == 0 &&
+        cwd_operation == DSERVER_READONLY_FILESYSTEM_CWD_ROUTE_QUERY &&
+        route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE && darling_readonly_probe() == -EOPNOTSUPP,
+        "explicit Legacy open route needs no managed adapter capabilities");
+    unsigned before = cwd_calls;
+    capabilities = DSERVER_READONLY_FILESYSTEM_CAP_CWD;
+    check(darling_readonly_file_route(&route) == -EOPNOTSUPP && cwd_calls == before,
+        "old cwd peer refuses the new route operation before transport");
+    before = open_cwd_calls;
+    check(darling_readonly_open_cwd("relative", 8, DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW,
+        &operand, &recorded) == -EOPNOTSUPP && open_cwd_calls == before,
+        "cwd open requires its separately negotiated capability");
+    int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) abort();
+    before = classify_dispatch_calls;
+    check(darling_readonly_acquire_dispatch(fd, &operand) == -EOPNOTSUPP &&
+        operand.fd == -1 && classify_dispatch_calls == before,
+        "old descriptor peer releases capture without new classification");
+    capabilities = DSERVER_READONLY_FILESYSTEM_CAP_OPEN_DISPATCH;
+    check(darling_readonly_acquire_dispatch(fd, &operand) == 0 && operand.fd != fd &&
+        operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE,
+        "new descriptor dispatch retains an explicit Native object");
+    darling_readonly_release(&operand);
+    int minimum = fcntl(fd, F_DUPFD_CLOEXEC, 32);
+    if (minimum < 0 || close(minimum)) abort();
+    check(darling_readonly_acquire_dispatch_minimum(fd, minimum, &operand) == 0 &&
+        operand.fd == minimum && (fcntl(operand.fd, F_GETFD) & FD_CLOEXEC),
+        "minimum-aware dispatch capture allocates the first eligible CLOEXEC alias once");
+    darling_readonly_release(&operand);
+    before = classify_dispatch_calls;
+    check(darling_readonly_acquire_dispatch_minimum(fd, -1, &operand) == -EINVAL &&
+        operand.fd == -1 && classify_dispatch_calls == before,
+        "negative minimum refuses before dispatch capture or classification");
+    unsigned closed = close_calls;
+    classify_error = -ESTALE;
+    check(darling_readonly_acquire_dispatch_minimum(fd, minimum, &operand) == -ESTALE &&
+        operand.fd == -1 && close_calls == closed + 1,
+        "failed minimum-aware classification closes its unpublished alias once");
+    classify_error = 0;
+    close(fd);
+    expected_path = "relative";
+    check(darling_readonly_open_cwd(expected_path, 8, DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT,
+        &operand, &recorded) == 0 && observed_policy == DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT &&
+        operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED && (fcntl(operand.fd, F_GETFD) & FD_CLOEXEC),
+        "cwd open adopts one classified CLOEXEC lease for captured relative bytes");
+    darling_readonly_release(&operand);
+    before = open_cwd_calls;
+    check(darling_readonly_open_absolute_policy(expected_path, 8,
+        DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW, &operand, &recorded) == -EINVAL &&
+        open_cwd_calls == before, "older absolute open contract stays unchanged");
+    expected_path = "/object";
+    capabilities = DSERVER_READONLY_FILESYSTEM_CAPABILITIES;
+    cwd_route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
+}
+
 int main(void)
 {
     native_controls();
@@ -1316,6 +1394,7 @@ int main(void)
     typed_path_controls();
     path_dispatch_controls();
     cwd_controls();
+    open_dispatch_controls();
     for (unsigned index = 0; index < lease_count; ++index)
         close(leases[index].reader);
     printf("dormant readonly adapter: %u checks, %u failures\n", checks, failures);

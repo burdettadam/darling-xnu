@@ -138,6 +138,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/helper/misc/readonly_descriptor.c
 	src/xnu_syscall/bsd/helper/misc/readonly_guest_open.c
 	src/xnu_syscall/bsd/helper/misc/readonly_guest_cwd.c
+	src/xnu_syscall/bsd/helper/misc/readonly_guest_file.c
 	src/xnu_syscall/bsd/helper/misc/posix_ipc_name.c
 	src/xnu_syscall/bsd/helper/misc/host_platform.c
 	src/xnu_syscall/bsd/helper/misc/platform_identity.c
@@ -452,6 +453,10 @@ include_directories(
 option(DARLING_TEST_READONLY_STAT_PROBE "Build fixed-path private stat investigation probe" OFF)
 option(DARLING_TEST_PATH_STAT_DISPATCH "Exercise public stat/lstat with authenticated namespace dispatch" OFF)
 option(DARLING_TEST_CWD_DISPATCH "Exercise authenticated cwd and relative stat in the isolated guest profile" OFF)
+option(DARLING_TEST_PUBLIC_FILE_OPEN "Compile the dormant public open and descriptor metadata candidate" OFF)
+if(DARLING_TEST_PUBLIC_FILE_OPEN AND NOT DARLING_TEST_CWD_DISPATCH)
+	message(FATAL_ERROR "Public open candidate requires the isolated authenticated cwd profile")
+endif()
 if(DARLING_TEST_CWD_DISPATCH AND NOT DARLING_TEST_PATH_STAT_DISPATCH)
 	message(FATAL_ERROR "Cwd dispatch requires the isolated authenticated path stat profile")
 endif()
@@ -469,6 +474,9 @@ if(DARLING_TEST_PATH_STAT_DISPATCH)
 endif()
 if(DARLING_TEST_CWD_DISPATCH)
 	target_compile_definitions(emulation PRIVATE DARLING_TEST_CWD_DISPATCH=1)
+endif()
+if(DARLING_TEST_PUBLIC_FILE_OPEN)
+	target_compile_definitions(emulation PRIVATE DARLING_TEST_PUBLIC_FILE_OPEN=1)
 endif()
 set_target_properties(emulation_dyld PROPERTIES COMPILE_FLAGS "-ffunction-sections -DVARIANT_DYLD")
 add_dependencies(emulation rtsig_h generate_dserver_rpc_wrappers)
@@ -524,6 +532,10 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_HOST_SYSTEM_PROCESSOR STREQ
 		COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/readonly-cwd/run-host.py"
 			"${CMAKE_SOURCE_DIR}/src/external/darlingserver" "${HOST_CC}")
 	set_tests_properties(xnu_readonly_cwd_dispatch PROPERTIES TIMEOUT 60 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+	add_test(NAME xnu_readonly_open_wrappers
+		COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/readonly-open/run-host.py"
+			"${CMAKE_SOURCE_DIR}/src/external/darlingserver" "${HOST_CC}")
+	set_tests_properties(xnu_readonly_open_wrappers PROPERTIES TIMEOUT 60 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 	add_test(NAME xnu_recorded_stat_projection
 		COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/recorded-stat/run-host.py" "${HOST_CC}"
 			"${CMAKE_SOURCE_DIR}/src/external/darlingserver")
@@ -548,6 +560,7 @@ else()
 	message(STATUS "xnu_metadata_mutations not registered: its host fixture requires Linux x86_64")
 	message(STATUS "xnu_readonly_descriptor_adapter not registered: its host fixture requires Linux x86_64")
 	message(STATUS "xnu_readonly_cwd_dispatch not registered: its host fixture requires Linux x86_64")
+	message(STATUS "xnu_readonly_open_wrappers not registered: its host fixture requires Linux x86_64")
 	message(STATUS "xnu_s2c_receive not registered: its host fixture requires Linux x86_64")
 	message(STATUS "xnu_counted_user_memory not registered: its host fixture requires Linux x86_64")
 	message(STATUS "xnu_read_count_width not registered: its host fixture requires Linux x86_64")

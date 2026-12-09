@@ -3,8 +3,11 @@
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_guest_file.h>
+#endif
 
-long long sys_lseek(int fd, long long offset, int whence)
+static long long native_lseek(int fd, long long offset, int whence)
 {
 	long long ret;
 
@@ -24,4 +27,13 @@ long long sys_lseek(int fd, long long offset, int whence)
 		ret = errno_linux_to_bsd(ret);
 
 	return ret;
+}
+
+long long sys_lseek(int fd, long long offset, int whence)
+{
+#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+	return darling_readonly_seek_dispatch_bsd(fd, offset, whence, native_lseek);
+#else
+	return native_lseek(fd, offset, whence);
+#endif
 }

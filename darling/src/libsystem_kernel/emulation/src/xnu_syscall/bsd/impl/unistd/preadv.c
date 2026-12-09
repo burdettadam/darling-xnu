@@ -4,6 +4,9 @@
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_guest_file.h>
+#endif
 
 static long sys_preadv_common(int fd, struct iovec* iovp, unsigned int len, long long ofs, bool cancelable);
 
@@ -18,7 +21,7 @@ long sys_preadv_nocancel(int fd, struct iovec* iovp, unsigned int len, long long
 	return sys_preadv_common(fd, iovp, len, ofs, false);
 }
 
-static long sys_preadv_common(int fd, struct iovec* iovp, unsigned int len, long long ofs, bool cancelable)
+static long native_preadv_common(int fd, struct iovec* iovp, unsigned int len, long long ofs, bool cancelable)
 {
 	long ret;
 
@@ -27,4 +30,24 @@ static long sys_preadv_common(int fd, struct iovec* iovp, unsigned int len, long
 		return errno_linux_to_bsd(ret);
 
 	return ret;
+}
+
+#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+struct preadv_context { struct iovec* vectors; unsigned int count; long long offset; bool cancelable; };
+static long native_preadv_callback(int descriptor, void* opaque)
+{
+	struct preadv_context* context = opaque;
+	return native_preadv_common(descriptor, context->vectors, context->count, context->offset, context->cancelable);
+}
+#endif
+
+static long sys_preadv_common(int fd, struct iovec* iovp, unsigned int len, long long ofs, bool cancelable)
+{
+#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+	struct preadv_context context = { iovp, len, ofs, cancelable };
+	return darling_readonly_descriptor_dispatch_bsd(fd, DARLING_READONLY_FD_NATIVE_ONLY,
+		0, native_preadv_callback, &context);
+#else
+	return native_preadv_common(fd, iovp, len, ofs, cancelable);
+#endif
 }

@@ -6,6 +6,9 @@
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
+#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+#include <darling/emulation/xnu_syscall/bsd/helper/stat/readonly_guest_stat.h>
+#endif
 
 // An open /dev/bpfN is a packet socket underneath; report the character
 // device it stands for.
@@ -21,7 +24,7 @@ static void bpf_fstat_fixup(int fd, struct linux_stat* lstat)
 	}
 }
 
-long sys_fstat(int fd, struct stat* stat)
+static long native_fstat(int fd, int state_fd, struct stat* stat)
 {
 	int ret;
 	struct linux_stat lstat;
@@ -35,7 +38,7 @@ long sys_fstat(int fd, struct stat* stat)
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 
-	bpf_fstat_fixup(fd, &lstat);
+	bpf_fstat_fixup(state_fd, &lstat);
 	stat_linux_to_bsd(&lstat, stat);
 	if (darling_bsdflags_applies(lstat.st_mode))
 		stat_set_flags(stat, darling_bsdflags_get_fd(fd));
@@ -43,7 +46,7 @@ long sys_fstat(int fd, struct stat* stat)
 	return 0;
 }
 
-long sys_fstat64(int fd, darling_stat64_t* stat)
+static long native_fstat64(int fd, int state_fd, darling_stat64_t* stat)
 {
 	int ret;
 	struct linux_stat lstat;
@@ -57,10 +60,28 @@ long sys_fstat64(int fd, darling_stat64_t* stat)
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 
-	bpf_fstat_fixup(fd, &lstat);
+	bpf_fstat_fixup(state_fd, &lstat);
 	stat_linux_to_bsd64(&lstat, stat);
 	if (darling_bsdflags_applies(lstat.st_mode))
 		stat_set_flags64(stat, darling_bsdflags_get_fd(fd));
 
 	return 0;
+}
+
+long sys_fstat(int fd, struct stat* stat)
+{
+#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+	return darling_readonly_fstat_open_dispatch_bsd(fd, stat, native_fstat);
+#else
+	return native_fstat(fd, fd, stat);
+#endif
+}
+
+long sys_fstat64(int fd, darling_stat64_t* stat)
+{
+#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+	return darling_readonly_fstat64_open_dispatch_bsd(fd, stat, native_fstat64);
+#else
+	return native_fstat64(fd, fd, stat);
+#endif
 }

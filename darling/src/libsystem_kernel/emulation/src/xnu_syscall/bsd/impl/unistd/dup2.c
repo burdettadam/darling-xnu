@@ -10,10 +10,13 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/nofile_limit.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/nosigpipe.h>
+#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_guest_file.h>
+#endif
 
 extern void kqueue_dup(int oldfd, int newfd);
 
-long sys_dup2(int fd_from, int fd_to)
+static long native_dup2(int fd_from, int fd_to)
 {
 	int ret;
 
@@ -49,4 +52,22 @@ long sys_dup2(int fd_from, int fd_to)
 	}
 
 	return ret;
+}
+
+#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+static long native_dup2_callback(int descriptor, void* context)
+{
+	return native_dup2(descriptor, *(int*)context);
+}
+#endif
+
+long sys_dup2(int fd_from, int fd_to)
+{
+#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+	if (nofile_limit_exceeded(fd_to))
+		return -EBADF;
+	return darling_readonly_dup2_dispatch_bsd(fd_from, fd_to, native_dup2_callback, &fd_to);
+#else
+	return native_dup2(fd_from, fd_to);
+#endif
 }

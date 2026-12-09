@@ -17,6 +17,12 @@
 
 #include <darlingserver/rpc.h>
 
+#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_guest_file.h>
+#include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
+#define LINUX_SC_PAGESIZE 30
+#endif
+
 #ifndef O_NOFOLLOW
 #	define O_NOFOLLOW 0x0100
 #endif
@@ -76,7 +82,7 @@ long sys_openat_nocancel(int fd, const char* filename, int flags, unsigned int m
 	return sys_openat_common(fd, filename, flags, mode, false);
 }
 
-long sys_openat_common(int fd, const char* filename, int flags, unsigned int mode, bool cancelable)
+static long native_openat_common(int fd, const char* filename, int flags, unsigned int mode, bool cancelable)
 {
 	int ret, linux_flags;
 	if (!filename)
@@ -142,4 +148,14 @@ long sys_openat_common(int fd, const char* filename, int flags, unsigned int mod
 		ret = reopen_non_symlink(ret, linux_flags);
 
 	return nofile_limit_check_new(ret);
+}
+
+long sys_openat_common(int fd, const char* filename, int flags, unsigned int mode, bool cancelable)
+{
+#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+	return darling_readonly_open_dispatch_bsd(fd, filename, (size_t)native_sysconf(LINUX_SC_PAGESIZE),
+		flags, mode, cancelable, native_openat_common);
+#else
+	return native_openat_common(fd, filename, flags, mode, cancelable);
+#endif
 }
