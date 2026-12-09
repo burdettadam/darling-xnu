@@ -317,6 +317,8 @@ static long int dserver_rpc_receive_message_cloexec(int socket, dserver_rpc_hook
 
 #define dserver_rpc_hooks_get_bad_message_status() (-LINUX_EBADMSG)
 
+#define dserver_rpc_hooks_get_bad_descriptor_status() (-LINUX_EBADF)
+
 #define dserver_rpc_hooks_get_communication_error_status() (-LINUX_ECOMM)
 
 #define dserver_rpc_hooks_get_broken_pipe_status() (-LINUX_EPIPE)
