@@ -9,6 +9,7 @@
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/common/user_memory.h>
 #include <darling/emulation/conversion/fcntl/open.h>
+#include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/fstat.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/stat.h>
@@ -18,6 +19,15 @@
 #include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/stat/readonly_guest_stat.h>
+#if defined(DARLING_TEST_CWD_DISPATCH) && !defined(VARIANT_DYLD)
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/chdir.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/fchdir.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/pthread_chdir.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/pthread_fchdir.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/fcntl/fcntl.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/stat/fstatat.h>
+#endif
 
 #define SAME_TIME(field) (legacy.st_##field##timespec.tv_sec == wide.st_##field##timespec.tv_sec && \
 	legacy.st_##field##timespec.tv_nsec == wide.st_##field##timespec.tv_nsec)
@@ -300,7 +310,9 @@ int __darling_test_path_stat_dispatch(size_t page)
 		return errno_linux_to_bsd(-LINUX_EIO);
 	__builtin_memcpy(&before, &regular, sizeof(before));
 	if (sys_stat64("/not-installed", &regular) != errno_linux_to_bsd(-LINUX_ENOENT) ||
+#if !defined(DARLING_TEST_CWD_DISPATCH)
 		sys_stat64("private/config", &regular) != errno_linux_to_bsd(-LINUX_EOPNOTSUPP) ||
+#endif
 		sys_stat64("", &regular) != errno_linux_to_bsd(-LINUX_ENOENT) ||
 		sys_stat64(NULL, &regular) != errno_linux_to_bsd(-LINUX_EFAULT) ||
 		__builtin_memcmp(&before, &regular, sizeof(before)) ||
@@ -308,5 +320,59 @@ int __darling_test_path_stat_dispatch(size_t page)
 		sys_lstat64("/config-link", NULL) != errno_linux_to_bsd(-LINUX_EFAULT))
 		return errno_linux_to_bsd(-LINUX_EIO);
 	return 0;
+}
+#endif
+
+#if defined(DARLING_TEST_CWD_DISPATCH) && !defined(VARIANT_DYLD)
+VISIBLE
+int __darling_test_cwd_path_stat(size_t page)
+{
+	(void)page;
+	darling_stat64_t absolute, relative, literal;
+	struct stat legacy;
+	char native_before[4096], native_after[4096];
+	long before_size = LINUX_SYSCALL(__NR_getcwd, native_before, sizeof(native_before));
+	if (before_size <= 0)
+		return errno_linux_to_bsd(-LINUX_EIO);
+	int result = errno_linux_to_bsd(-LINUX_EIO);
+	if (sys_pthread_fchdir(-1) || sys_chdir("/") ||
+		sys_stat64("/private/config", &absolute) || sys_chdir("/private") ||
+		sys_stat64("config", &relative) || sys_stat("config", &legacy) ||
+		relative.st_ino != absolute.st_ino || relative.st_dev != absolute.st_dev ||
+		legacy.st_ino != absolute.st_ino || legacy.st_mode != absolute.st_mode ||
+		sys_lstat64("../config-link", &literal) || !S_ISLNK(literal.st_mode) ||
+		sys_stat64("../config-link", &relative) || relative.st_ino != absolute.st_ino)
+		goto cleanup;
+	if (sys_chdir("config") != errno_linux_to_bsd(-LINUX_ENOTDIR) ||
+		sys_chdir("missing-directory") != errno_linux_to_bsd(-LINUX_ENOENT) ||
+		sys_chdir("") != errno_linux_to_bsd(-LINUX_ENOENT) ||
+		sys_chdir(NULL) != errno_linux_to_bsd(-LINUX_EFAULT) ||
+		sys_fchdir(-1) != errno_linux_to_bsd(-LINUX_EOPNOTSUPP) ||
+		sys_pthread_fchdir(0) != errno_linux_to_bsd(-LINUX_EOPNOTSUPP) ||
+		sys_stat64("config", &relative) || relative.st_ino != absolute.st_ino)
+		goto cleanup;
+	/* Both remaining textual and retained native lookups refuse instead of
+	 * observing the unrelated Linux cwd. F_GETPATH is Darwin command 50. */
+	if (sys_open_nocancel("config", BSD_O_RDONLY, 0) != errno_linux_to_bsd(-LINUX_EOPNOTSUPP) ||
+		sys_fstatat(BSD_AT_FDCWD, "config", &legacy, 0) != errno_linux_to_bsd(-LINUX_EOPNOTSUPP) ||
+		sys_fcntl_nocancel(0, 50, (long)native_after) != errno_linux_to_bsd(-LINUX_EOPNOTSUPP))
+		goto cleanup;
+	if (sys_chdir("..") || sys_stat64("private/config", &relative) ||
+		relative.st_ino != absolute.st_ino || sys_pthread_chdir("/private") ||
+		sys_chdir("/") || sys_stat64("config", &relative) ||
+		relative.st_ino != absolute.st_ino ||
+		sys_pthread_chdir("config") != errno_linux_to_bsd(-LINUX_ENOTDIR) ||
+		sys_stat64("config", &relative) || relative.st_ino != absolute.st_ino ||
+		sys_pthread_fchdir(-1) || sys_stat64("private/config", &relative) ||
+		relative.st_ino != absolute.st_ino)
+		goto cleanup;
+	long after_size = LINUX_SYSCALL(__NR_getcwd, native_after, sizeof(native_after));
+	if (after_size != before_size || __builtin_memcmp(native_before, native_after, (size_t)before_size))
+		goto cleanup;
+	result = 0;
+cleanup:
+	if (sys_pthread_fchdir(-1) || sys_chdir("/"))
+		return errno_linux_to_bsd(-LINUX_EIO);
+	return result;
 }
 #endif

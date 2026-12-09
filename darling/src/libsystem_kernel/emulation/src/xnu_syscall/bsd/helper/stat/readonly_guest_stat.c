@@ -103,7 +103,11 @@ static int select_path(const char* path, size_t native_page_size, uint32_t final
 		return (int)length;
 	if (!length)
 		return -LINUX_ENOENT;
+#if defined(DARLING_TEST_CWD_DISPATCH) && !defined(VARIANT_DYLD)
+	return darling_readonly_path_stat_cwd(captured, (size_t)length, final_symlink, route, values);
+#else
 	return darling_readonly_path_stat_dispatch(captured, (size_t)length, final_symlink, route, values);
+#endif
 }
 
 long darling_readonly_stat_path_dispatch_bsd(const char* path, size_t native_page_size,

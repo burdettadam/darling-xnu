@@ -377,6 +377,35 @@ int dserver_rpc_readonly_filesystem_path_stat_dispatch(uint32_t path_length, con
         modification_nanoseconds, change_seconds, change_nanoseconds, birth_seconds, birth_nanoseconds);
 }
 
+static unsigned cwd_stat_calls, cwd_calls;
+static uint32_t cwd_operation, cwd_route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
+int dserver_rpc_readonly_filesystem_path_stat_cwd(uint32_t path_length, const uint8_t* path,
+    uint32_t policy, uint32_t* route, uint32_t* kind, uint32_t* present, int32_t* device,
+    uint64_t* inode, uint64_t* links, uint64_t* size, uint64_t* blocks512,
+    uint64_t* block_size, uint32_t* uid, uint32_t* gid, uint32_t* permissions,
+    uint32_t* flags, uint32_t* generation, int64_t* access_seconds, int32_t* access_nanoseconds,
+    int64_t* modification_seconds, int32_t* modification_nanoseconds, int64_t* change_seconds,
+    int32_t* change_nanoseconds, int64_t* birth_seconds, int32_t* birth_nanoseconds)
+{
+    ++cwd_stat_calls;
+    return dserver_rpc_readonly_filesystem_path_stat_dispatch(path_length, path, policy,
+        route, kind, present, device, inode, links, size, blocks512, block_size, uid, gid,
+        permissions, flags, generation, access_seconds, access_nanoseconds,
+        modification_seconds, modification_nanoseconds, change_seconds,
+        change_nanoseconds, birth_seconds, birth_nanoseconds);
+}
+
+int dserver_rpc_readonly_filesystem_cwd(uint32_t operation, uint32_t length,
+    const uint8_t* path, uint32_t* route)
+{
+    ++cwd_calls;
+    cwd_operation = operation;
+    if (length && (length != strlen(expected_path) || memcmp(path, expected_path, length)))
+        return -EINVAL;
+    *route = cwd_route;
+    return operation_error;
+}
+
 int dserver_rpc_readonly_filesystem_set_flags(int fd, uint32_t flags)
 {
     ++set_flags_calls;
@@ -1208,6 +1237,71 @@ static void path_dispatch_controls(void)
     status_error = 0;
 }
 
+static void cwd_controls(void)
+{
+    const uint32_t process = DSERVER_READONLY_FILESYSTEM_CWD_PROCESS_CHDIR;
+    const uint32_t thread = DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CHDIR;
+    const uint32_t clear = DSERVER_READONLY_FILESYSTEM_CWD_THREAD_CLEAR;
+    const uint32_t native = DSERVER_READONLY_FILESYSTEM_CWD_NATIVE_ONLY;
+    const uint32_t follow = DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW;
+    uint32_t route = UINT32_MAX;
+    unsigned before = cwd_calls, status_before = status_calls;
+    check(darling_readonly_cwd(process, NULL, 3, &route) == -EFAULT &&
+        darling_readonly_cwd(process, "", 0, &route) == -ENOENT &&
+        darling_readonly_cwd(process, "/object", DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY, &route) == -ENAMETOOLONG &&
+        darling_readonly_cwd(99, NULL, 0, &route) == -EINVAL &&
+        darling_readonly_cwd(clear, "/object", 7, &route) == -EINVAL &&
+        darling_readonly_cwd(native, NULL, 1, &route) == -EINVAL &&
+        darling_readonly_cwd(clear, NULL, 0, NULL) == -EFAULT &&
+        cwd_calls == before && status_calls == status_before && route == UINT32_MAX,
+        "cwd invalid operands refuse before negotiation without output publication");
+    check(darling_readonly_cwd(process, "/object", 7, &route) == 0 &&
+        cwd_operation == process && route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED,
+        "cwd Process change preserves explicit managed route");
+    expected_path = "relative";
+    check(darling_readonly_cwd(thread, expected_path, 8, &route) == 0 && cwd_operation == thread,
+        "thread cwd sends relative text to authenticated Server selection");
+    check(darling_readonly_cwd(clear, NULL, 0, &route) == 0 && cwd_operation == clear,
+        "thread clear sends no pathname");
+    route = UINT32_MAX;
+    check(darling_readonly_native_path() == -EOPNOTSUPP &&
+        darling_readonly_cwd(native, NULL, 0, &route) == -EOPNOTSUPP && route == UINT32_MAX,
+        "managed route cannot authorize a remaining native-only path operation");
+    cwd_route = DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE;
+    capabilities = DSERVER_READONLY_FILESYSTEM_CAP_CWD | DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH;
+    check(darling_readonly_native_path() == 0 && darling_readonly_probe() == -EOPNOTSUPP,
+        "Legacy cwd capability permits native-only operation without managed adapter admission");
+    capabilities &= ~DSERVER_READONLY_FILESYSTEM_CAP_CWD;
+    before = cwd_calls;
+    check(darling_readonly_cwd(clear, NULL, 0, &route) == -EOPNOTSUPP && cwd_calls == before,
+        "old peer refuses before appended cwd RPC");
+    struct darling_recorded_path_stat values = {0};
+    unsigned stat_before = cwd_stat_calls;
+    check(darling_readonly_path_stat_cwd("relative", 8, follow, &route, &values) == -EOPNOTSUPP &&
+        cwd_stat_calls == stat_before, "old peer refuses before appended relative stat RPC");
+    capabilities |= DSERVER_READONLY_FILESYSTEM_CAP_CWD;
+    path_dispatch_route = DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE;
+    check(darling_readonly_path_stat_cwd("relative", 8, follow, &route, &values) == 0 &&
+        route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE && values.kind == 0,
+        "cwd-aware stat permits explicit Legacy routing");
+    route = UINT32_MAX;
+    cwd_route = 99;
+    check(darling_readonly_cwd(clear, NULL, 0, &route) == -EBADMSG && route == UINT32_MAX,
+        "malformed cwd route is terminal");
+    cwd_route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
+    operation_error = -ESTALE;
+    before = cwd_calls;
+    check(darling_readonly_cwd(process, "relative", 8, &route) == -ESTALE &&
+        cwd_calls == before + 1 && route == UINT32_MAX, "failed cwd mutation is not retried or converted to native");
+    operation_error = 1;
+    check(darling_readonly_cwd(clear, NULL, 0, &route) == -EBADMSG && route == UINT32_MAX,
+        "positive cwd status is malformed");
+    operation_error = 0;
+    path_dispatch_route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
+    capabilities = DSERVER_READONLY_FILESYSTEM_CAPABILITIES;
+    expected_path = "/object";
+}
+
 int main(void)
 {
     native_controls();
@@ -1221,6 +1315,7 @@ int main(void)
     regular_path_stat_controls();
     typed_path_controls();
     path_dispatch_controls();
+    cwd_controls();
     for (unsigned index = 0; index < lease_count; ++index)
         close(leases[index].reader);
     printf("dormant readonly adapter: %u checks, %u failures\n", checks, failures);

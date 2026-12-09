@@ -27,6 +27,10 @@
 
 #include <darlingserver/rpc.h>
 
+#if defined(DARLING_TEST_CWD_DISPATCH) && !defined(VARIANT_DYLD)
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
+#endif
+
 #ifndef O_NOFOLLOW
 #   define O_NOFOLLOW 0x0100
 #endif
@@ -300,6 +304,11 @@ static long sys_fcntl_common(int fd, int cmd, long arg, bool cancelable)
 			break;
 		case F_GETPATH:
 		{
+#if defined(DARLING_TEST_CWD_DISPATCH) && !defined(VARIANT_DYLD)
+			ret = darling_readonly_native_path();
+			if (ret)
+				return errno_linux_to_bsd(ret);
+#endif
 			ret = fdpath(fd, arg, MAXPATHLEN);
 			if (ret < 0)
 				return errno_linux_to_bsd(ret);

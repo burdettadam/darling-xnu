@@ -131,6 +131,21 @@ int darling_readonly_path_stat_guest(const char* path, size_t native_page_size,
 int darling_readonly_path_stat_dispatch(const char* path, size_t length,
 	uint32_t final_symlink, uint32_t* route, struct darling_recorded_path_stat* output);
 
+/* Separately negotiated cwd-aware transport. The earlier dispatch retains
+ * its absolute-only Managed contract. Relative paths use the authenticated
+ * Process/Thread directory selected by the Server, never native cwd text. */
+int darling_readonly_path_stat_cwd(const char* path, size_t length,
+	uint32_t final_symlink, uint32_t* route, struct darling_recorded_path_stat* output);
+/* Trusted captured paths are required only for PROCESS_CHDIR/THREAD_CHDIR.
+ * THREAD_CLEAR and NATIVE_ONLY require NULL/zero. A successful Managed cwd
+ * change is committed before its reply; a transport error must not be retried.
+ * NATIVE_ONLY admits no Managed operation. No numeric directory fd is sent. */
+int darling_readonly_cwd(uint32_t operation, const char* path, size_t length,
+	uint32_t* route);
+/* Select Native for a remaining native-only operation. A Managed selection,
+ * refused selection or unavailable peer is terminal, in Linux errno space. */
+int darling_readonly_native_path(void);
+
 int darling_readonly_get_status_flags(const struct darling_readonly_operand* operand,
 	int* flags);
 int darling_readonly_set_status_flags(const struct darling_readonly_operand* operand,

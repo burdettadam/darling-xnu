@@ -3,6 +3,9 @@
 #	define _GNU_SOURCE
 #endif
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
+#if defined(DARLING_TEST_CWD_DISPATCH) && !defined(VARIANT_DYLD)
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
+#endif
 #include "name_equivalence.h"
 #ifdef TEST
 #	include <strings.h>
@@ -1056,6 +1059,14 @@ static int vchroot_owned_component(struct context* ctxt, int offset, bool native
 static int vchroot_expand_internal(struct vchroot_expand_args* args, bool allow_fast,
 		bool* used_fast, unsigned int final_flags, int* object_fd)
 {
+#if defined(DARLING_TEST_CWD_DISPATCH) && !defined(VARIANT_DYLD)
+	/* The isolated managed cwd is owned by the Server. Remaining native
+	 * pathname consumers must not observe an unrelated Linux cwd. Both
+	 * textual expansion and retained-object lookup enter this boundary. */
+	int admission = darling_readonly_native_path();
+	if (admission)
+		return admission;
+#endif
 	struct context ctxt;
 
 #ifndef TEST

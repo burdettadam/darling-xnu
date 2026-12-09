@@ -93,6 +93,10 @@ with tempfile.TemporaryDirectory(prefix="darling-recorded-stat-") as temp:
     subprocess.run([compiler] + flags + ["-I" + str(work / "generated"),
                     "-DDARLING_TEST_PATH_STAT_DISPATCH=1", "-fsyntax-only",
                     str(here / "macho-probe.c")], check=True)
+    subprocess.run([compiler] + flags + ["-I" + str(work / "generated"),
+                    "-DDARLING_TEST_PATH_STAT_DISPATCH=1", "-DDARLING_TEST_CWD_DISPATCH=1",
+                    "-fsyntax-only", str(here / "macho-probe.c"),
+                    str(emulation / "src/xnu_syscall/bsd/helper/stat/readonly_guest_stat.c")], check=True)
     binary = work / "test"
     subprocess.run([compiler] + flags + ["-DDARLING_TEST_PATH_STAT_DISPATCH=1",
                     str(emulation / "src/conversion/stat/recorded.c"),
