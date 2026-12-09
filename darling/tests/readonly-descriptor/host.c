@@ -354,6 +354,29 @@ int dserver_rpc_readonly_filesystem_path_stat(uint32_t path_length, const uint8_
     return stat_values(present, device, inode, links, size, blocks512, block_size, uid, gid, permissions, flags, generation, access_seconds, access_nanoseconds, modification_seconds, modification_nanoseconds, change_seconds, change_nanoseconds, birth_seconds, birth_nanoseconds);
 }
 
+static unsigned path_dispatch_calls;
+static uint32_t path_dispatch_route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
+static int native_tuple;
+int dserver_rpc_readonly_filesystem_path_stat_dispatch(uint32_t path_length, const uint8_t* path,
+    uint32_t policy, uint32_t* route, uint32_t* kind, uint32_t* present, int32_t* device,
+    uint64_t* inode, uint64_t* links, uint64_t* size, uint64_t* blocks512,
+    uint64_t* block_size, uint32_t* uid, uint32_t* gid, uint32_t* permissions,
+    uint32_t* flags, uint32_t* generation, int64_t* access_seconds, int32_t* access_nanoseconds,
+    int64_t* modification_seconds, int32_t* modification_nanoseconds, int64_t* change_seconds,
+    int32_t* change_nanoseconds, int64_t* birth_seconds, int32_t* birth_nanoseconds)
+{
+    ++path_dispatch_calls;
+    *route = path_dispatch_route;
+    if (path_dispatch_route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE) {
+        *inode = native_tuple ? 77 : 0;
+        return operation_error;
+    }
+    return dserver_rpc_readonly_filesystem_path_stat(path_length, path, policy, kind, present,
+        device, inode, links, size, blocks512, block_size, uid, gid, permissions, flags,
+        generation, access_seconds, access_nanoseconds, modification_seconds,
+        modification_nanoseconds, change_seconds, change_nanoseconds, birth_seconds, birth_nanoseconds);
+}
+
 int dserver_rpc_readonly_filesystem_set_flags(int fd, uint32_t flags)
 {
     ++set_flags_calls;
@@ -1142,6 +1165,49 @@ static void typed_path_controls(void)
         "open-only rejection policy is not admitted as typed stat");
 }
 
+static void path_dispatch_controls(void)
+{
+    struct darling_recorded_path_stat result = {0}, prior;
+    uint32_t route = UINT32_MAX;
+    const uint32_t follow = DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW;
+    typed_kind = DARLING_RECORDED_KIND_DIRECTORY;
+    check(darling_readonly_path_stat_dispatch("/object", 7, follow, &route, &result) == 0 &&
+        route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED && result.kind == typed_kind &&
+        result.fields.inode == 77, "combined dispatch accepts explicit managed typed metadata");
+    prior = result;
+    capabilities &= ~DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH;
+    unsigned before = path_dispatch_calls;
+    route = UINT32_MAX;
+    check(darling_readonly_path_stat_dispatch("/object", 7, follow, &route, &result) == -EOPNOTSUPP &&
+        route == UINT32_MAX && !memcmp(&prior, &result, sizeof(result)) && path_dispatch_calls == before,
+        "older peer refuses before unknown appended dispatch RPC");
+    capabilities = DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH;
+    path_dispatch_route = DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE;
+    check(darling_readonly_probe() == -EOPNOTSUPP &&
+        darling_readonly_path_stat_dispatch("relative", 8, follow, &route, &result) == 0 &&
+        route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE && result.kind == 0 && result.fields.present == 0,
+        "Legacy dispatch-only peer permits explicit native and still refuses original managed adapter");
+    prior = result; route = UINT32_MAX;
+    native_tuple = 1;
+    check(darling_readonly_path_stat_dispatch("/object", 7, follow, &route, &result) == -EBADMSG &&
+        route == UINT32_MAX && !memcmp(&prior, &result, sizeof(result)),
+        "native route carrying metadata is malformed, not fallback");
+    native_tuple = 0; operation_error = -EACCES;
+    check(darling_readonly_path_stat_dispatch("/object", 7, follow, &route, &result) == -EACCES &&
+        route == UINT32_MAX && !memcmp(&prior, &result, sizeof(result)),
+        "operation refusal never publishes a native decision");
+    operation_error = 0; path_dispatch_route = 99;
+    check(darling_readonly_path_stat_dispatch("/object", 7, follow, &route, &result) == -EBADMSG &&
+        route == UINT32_MAX && !memcmp(&prior, &result, sizeof(result)), "unknown namespace route refuses");
+    path_dispatch_route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
+    capabilities = DSERVER_READONLY_FILESYSTEM_CAPABILITIES;
+    status_error = -ENXIO; before = path_dispatch_calls;
+    check(darling_readonly_path_stat_dispatch("/object", 7, follow, &route, &result) == -ENXIO &&
+        path_dispatch_calls == before && route == UINT32_MAX,
+        "unadmitted status is terminal before dispatch");
+    status_error = 0;
+}
+
 int main(void)
 {
     native_controls();
@@ -1154,6 +1220,7 @@ int main(void)
     regular_stat_controls();
     regular_path_stat_controls();
     typed_path_controls();
+    path_dispatch_controls();
     for (unsigned index = 0; index < lease_count; ++index)
         close(leases[index].reader);
     printf("dormant readonly adapter: %u checks, %u failures\n", checks, failures);

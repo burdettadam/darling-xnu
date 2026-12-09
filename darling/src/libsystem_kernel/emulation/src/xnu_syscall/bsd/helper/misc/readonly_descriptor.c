@@ -52,19 +52,8 @@ static int valid_metadata(const struct darling_readonly_metadata* metadata)
 		(metadata->mode & ~UINT32_C(07777)) == 0;
 }
 
-static int probe_capabilities(uint32_t additional_capabilities)
+static int probe_required_capabilities(uint32_t required)
 {
-	/* Preserve the capability contract of the original adapter entry points;
-	 * adding a new operation must not make their existing peers unsupported. */
-	const uint32_t required = DSERVER_READONLY_FILESYSTEM_CAP_INERT_WRITER |
-		DSERVER_READONLY_FILESYSTEM_CAP_READ_AT |
-		DSERVER_READONLY_FILESYSTEM_CAP_RECORDED_METADATA |
-		DSERVER_READONLY_FILESYSTEM_CAP_SEQUENTIAL_READ |
-		DSERVER_READONLY_FILESYSTEM_CAP_SEEK |
-		DSERVER_READONLY_FILESYSTEM_CAP_DESCRIPTION_STATUS |
-		DSERVER_READONLY_FILESYSTEM_CAP_STATUS_FLAGS |
-		DSERVER_READONLY_FILESYSTEM_CAP_CLASSIFY |
-		DSERVER_READONLY_FILESYSTEM_CAP_NATIVE_PIPE_CREATE | additional_capabilities;
 	uint32_t version = 0, capacity = 0, limit = 0, capabilities = 0;
 	int result = dserver_rpc_readonly_filesystem_status(&version, &capacity,
 		&limit, &capabilities);
@@ -80,6 +69,21 @@ static int probe_capabilities(uint32_t additional_capabilities)
 		(capabilities & required) != required)
 		return -LINUX_EOPNOTSUPP;
 	return 0;
+}
+
+static int probe_capabilities(uint32_t additional_capabilities)
+{
+	/* Preserve the original managed adapter contract. The new namespace
+	 * dispatch separately accepts a Legacy peer advertising only its bit. */
+	return probe_required_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_INERT_WRITER |
+		DSERVER_READONLY_FILESYSTEM_CAP_READ_AT |
+		DSERVER_READONLY_FILESYSTEM_CAP_RECORDED_METADATA |
+		DSERVER_READONLY_FILESYSTEM_CAP_SEQUENTIAL_READ |
+		DSERVER_READONLY_FILESYSTEM_CAP_SEEK |
+		DSERVER_READONLY_FILESYSTEM_CAP_DESCRIPTION_STATUS |
+		DSERVER_READONLY_FILESYSTEM_CAP_STATUS_FLAGS |
+		DSERVER_READONLY_FILESYSTEM_CAP_CLASSIFY |
+		DSERVER_READONLY_FILESYSTEM_CAP_NATIVE_PIPE_CREATE | additional_capabilities);
 }
 
 int darling_readonly_probe(void)
@@ -476,6 +480,54 @@ int darling_readonly_path_stat_guest(const char* path, size_t native_page_size,
 		return result;
 	if (result != 0 || !darling_recorded_path_stat_valid_transport(&selected))
 		return -LINUX_EBADMSG;
+	*output = selected;
+	return 0;
+}
+
+int darling_readonly_path_stat_dispatch(const char* path, size_t length,
+	uint32_t final_symlink, uint32_t* route, struct darling_recorded_path_stat* output)
+{
+	if (!path || !route || !output)
+		return -LINUX_EFAULT;
+	if (!length)
+		return -LINUX_ENOENT;
+	if (length >= DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY)
+		return -LINUX_ENAMETOOLONG;
+	if (final_symlink != DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW &&
+		final_symlink != DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN)
+		return -LINUX_EINVAL;
+	int result = probe_required_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH);
+	if (result)
+		return result;
+	uint32_t selected_route = UINT32_MAX;
+	struct darling_recorded_path_stat selected = {0};
+	struct darling_recorded_regular_stat* v = &selected.fields;
+	result = dserver_rpc_readonly_filesystem_path_stat_dispatch((uint32_t)length,
+		(const uint8_t*)path, final_symlink, &selected_route, &selected.kind,
+		&v->present, &v->device, &v->inode, &v->links, &v->size, &v->blocks512,
+		&v->block_size, &v->uid, &v->gid, &v->permissions, &v->flags, &v->generation,
+		&v->access.seconds, &v->access.nanoseconds, &v->modification.seconds,
+		&v->modification.nanoseconds, &v->change.seconds, &v->change.nanoseconds,
+		&v->birth.seconds, &v->birth.nanoseconds);
+	if (result < 0)
+		return result;
+	if (result != 0)
+		return -LINUX_EBADMSG;
+	if (selected_route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED) {
+		if (!darling_recorded_path_stat_valid_transport(&selected))
+			return -LINUX_EBADMSG;
+	} else if (selected_route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE) {
+		/* Native carries no metadata. Do not accept a mixed route/tuple. */
+		if (selected.kind | v->present | v->device | v->inode | v->links | v->size |
+			v->blocks512 | v->block_size | v->uid | v->gid | v->permissions | v->flags |
+			v->generation | v->access.seconds | v->access.nanoseconds | v->modification.seconds |
+			v->modification.nanoseconds | v->change.seconds | v->change.nanoseconds |
+			v->birth.seconds | v->birth.nanoseconds)
+			return -LINUX_EBADMSG;
+	} else {
+		return -LINUX_EBADMSG;
+	}
+	*route = selected_route;
 	*output = selected;
 	return 0;
 }

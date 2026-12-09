@@ -11,6 +11,8 @@
 #include <darling/emulation/conversion/fcntl/open.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/fstat.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/stat/stat.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/stat/lstat.h>
 #include <darlingserver/rpc.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/duct_errno.h>
@@ -267,3 +269,44 @@ int __darling_test_typed_path_stat(size_t page)
 		return errno_linux_to_bsd(-LINUX_EIO);
 	return 0;
 }
+
+#if defined(DARLING_TEST_PATH_STAT_DISPATCH) && !defined(VARIANT_DYLD)
+/* Exercise the public syscall entry points behind the isolated build gate.
+ * Their native page size comes from the production libc bridge. */
+VISIBLE
+int __darling_test_path_stat_dispatch(size_t page)
+{
+	(void)page;
+	struct stat legacy_directory, legacy_link;
+	darling_stat64_t directory, literal, followed, regular, before;
+	long result = sys_stat("/private", &legacy_directory);
+	if (result) return (int)result;
+	result = sys_stat64("/private", &directory);
+	if (result) return (int)result;
+	result = sys_lstat("/config-link", &legacy_link);
+	if (result) return (int)result;
+	result = sys_lstat64("/config-link", &literal);
+	if (result) return (int)result;
+	result = sys_stat64("/config-link", &followed);
+	if (result) return (int)result;
+	result = sys_stat64("/private/config", &regular);
+	if (result) return (int)result;
+	if (!S_ISDIR(directory.st_mode) || directory.st_mode != legacy_directory.st_mode ||
+		directory.st_ino != legacy_directory.st_ino || !S_ISLNK(literal.st_mode) ||
+		literal.st_mode != legacy_link.st_mode || literal.st_ino != legacy_link.st_ino ||
+		literal.st_ino == regular.st_ino || !S_ISREG(followed.st_mode) ||
+		followed.st_ino != regular.st_ino || followed.st_uid != regular.st_uid ||
+		directory.st_dev != regular.st_dev || literal.st_dev != regular.st_dev)
+		return errno_linux_to_bsd(-LINUX_EIO);
+	__builtin_memcpy(&before, &regular, sizeof(before));
+	if (sys_stat64("/not-installed", &regular) != errno_linux_to_bsd(-LINUX_ENOENT) ||
+		sys_stat64("private/config", &regular) != errno_linux_to_bsd(-LINUX_EOPNOTSUPP) ||
+		sys_stat64("", &regular) != errno_linux_to_bsd(-LINUX_ENOENT) ||
+		sys_stat64(NULL, &regular) != errno_linux_to_bsd(-LINUX_EFAULT) ||
+		__builtin_memcmp(&before, &regular, sizeof(before)) ||
+		sys_stat("/private/config", NULL) != errno_linux_to_bsd(-LINUX_EFAULT) ||
+		sys_lstat64("/config-link", NULL) != errno_linux_to_bsd(-LINUX_EFAULT))
+		return errno_linux_to_bsd(-LINUX_EIO);
+	return 0;
+}
+#endif

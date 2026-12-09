@@ -7,6 +7,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
 #include <darling/emulation/conversion/stat/recorded.h>
 #include <darling/emulation/conversion/duct_errno.h>
+#include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/common/user_memory.h>
 
 static int copy_stat(void* output, const void* candidate, size_t size)
@@ -87,6 +88,58 @@ int darling_readonly_typed_stat64_guest(const char* path, size_t native_page_siz
 	darling_stat64_t candidate;
 	result = darling_recorded_path_stat_project64(&values, &candidate);
 	return result ? result : copy_stat(output, &candidate, sizeof(candidate));
+}
+
+static int select_path(const char* path, size_t native_page_size, uint32_t final_symlink,
+	char captured[DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY], uint32_t* route,
+	struct darling_recorded_path_stat* values)
+{
+	if (final_symlink != DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW &&
+		final_symlink != DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN)
+		return -LINUX_EINVAL;
+	long length = darling_copyinstr(captured, path, DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY,
+		native_page_size);
+	if (length < 0)
+		return (int)length;
+	if (!length)
+		return -LINUX_ENOENT;
+	return darling_readonly_path_stat_dispatch(captured, (size_t)length, final_symlink, route, values);
+}
+
+long darling_readonly_stat_path_dispatch_bsd(const char* path, size_t native_page_size,
+	uint32_t final_symlink, struct stat* output, darling_native_path_stat_bsd_fn native_stat)
+{
+	char captured[DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY];
+	struct darling_recorded_path_stat values;
+	uint32_t route = UINT32_MAX;
+	int result = select_path(path, native_page_size, final_symlink, captured, &route, &values);
+	if (result)
+		return errno_linux_to_bsd(result);
+	if (route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE)
+		return native_stat ? native_stat(captured, output) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
+		return errno_linux_to_bsd(-LINUX_EBADMSG);
+	struct stat candidate;
+	result = darling_recorded_path_stat_project(&values, &candidate);
+	return errno_linux_to_bsd(result ? result : copy_stat(output, &candidate, sizeof(candidate)));
+}
+
+long darling_readonly_stat64_path_dispatch_bsd(const char* path, size_t native_page_size,
+	uint32_t final_symlink, darling_stat64_t* output, darling_native_path_stat64_bsd_fn native_stat)
+{
+	char captured[DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY];
+	struct darling_recorded_path_stat values;
+	uint32_t route = UINT32_MAX;
+	int result = select_path(path, native_page_size, final_symlink, captured, &route, &values);
+	if (result)
+		return errno_linux_to_bsd(result);
+	if (route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE)
+		return native_stat ? native_stat(captured, output) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
+		return errno_linux_to_bsd(-LINUX_EBADMSG);
+	darling_stat64_t candidate;
+	result = darling_recorded_path_stat_project64(&values, &candidate);
+	return errno_linux_to_bsd(result ? result : copy_stat(output, &candidate, sizeof(candidate)));
 }
 
 int darling_readonly_fstat_dispatch(int fd, struct stat* output,

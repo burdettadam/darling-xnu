@@ -54,3 +54,47 @@ capture/route fixture to test dispatch and lifetime; the real capture adapter
 has separate native and isolated Mach-O controls. Public wrappers are unchanged.
 Native BPF descriptor alias handling, normal startup and older peers, and
 complete public path/device/directory routing require further qualification.
+
+## Authenticated path dispatch candidate
+
+The matching Server now supplies one explicit namespace decision together with
+typed metadata for a managed path. The client first negotiates capability 8192
+through the existing status message. A Legacy server may advertise only this
+bit; original managed-descriptor operations still require their original mask.
+Older peers refuse before the appended message is sent. Missing selection,
+authorization failure, unsupported relative anchors and missing managed paths
+never select native handling.
+
+The shared path dispatcher copies the guest string once and passes only the
+captured string to either route. The Managed route uses the existing checked
+legacy/wide projection and counted copyout. The Native callback delegates to
+existing `fstatat` with its existing final-link policy; its BSD error is returned
+directly. The adapter's Linux errors are converted once. Native metadata from
+the wire must be empty, and unknown route values refuse.
+
+`DARLING_TEST_PATH_STAT_DISPATCH` is OFF by default and requires the existing
+isolated stat-probe profile. It connects only public `stat`, `stat64`, `lstat`
+and `lstat64` in `emulation`; dyld and direct `fstatat` remain on their existing
+path. There is no production activation, relative managed anchor, descriptor
+or read admission, mutable ownership or privilege change.
+
+The host runner compiles the actual four public wrapper bodies, generated RPC
+declarations and test-only probe syntax, with controlled namespace/native-libc
+providers. It checks both typed layouts, terminal errors, input/output faults,
+original-path mutation and the BSD error boundary. Separate default/dyld
+controls link no namespace helper and require native delegation. These are
+native controls, not signed Mach-O execution; the isolated guest profile also
+calls ordinary exported libc `stat`/`lstat` and the test-only ABI probe.
+
+Local recovery on 8 December 2026 compiled these controls, but this execution
+environment refuses self `process_vm_readv`/`process_vm_writev` with EPERM.
+The prior adapter at `df5a92c` failed 41 of 188 controls and this candidate failed
+the same 41 of 195; all seven added wire-routing controls passed. The new
+recorded-stat run failed 34 of 62 controls, so guest-memory qualification is
+pending the GitHub-hosted run. Default and dyld wrapper controls passed, as did
+the unchanged native vchroot metadata/error-precedence suite (335/335). No
+failed assertion was removed or weakened.
+
+Provenance: the same public Darwin stat contract and pinned public type headers
+listed above, plus the existing Darling native path behavior. No external
+implementation was copied and no restricted material was used.

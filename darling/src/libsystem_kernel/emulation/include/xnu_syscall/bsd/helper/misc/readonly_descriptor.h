@@ -124,6 +124,13 @@ int darling_readonly_regular_path_stat_guest(const char* path, size_t native_pag
 int darling_readonly_path_stat_guest(const char* path, size_t native_page_size,
 	uint32_t final_symlink, struct darling_recorded_path_stat* output);
 
+/* One authenticated namespace decision and, for Managed, typed metadata.
+ * path is a trusted, already captured NUL-terminated string of length bytes.
+ * Native is an explicit server result, never an interpretation of an error.
+ * Successful outputs alone are published. Negative Linux errno throughout. */
+int darling_readonly_path_stat_dispatch(const char* path, size_t length,
+	uint32_t final_symlink, uint32_t* route, struct darling_recorded_path_stat* output);
+
 int darling_readonly_get_status_flags(const struct darling_readonly_operand* operand,
 	int* flags);
 int darling_readonly_set_status_flags(const struct darling_readonly_operand* operand,

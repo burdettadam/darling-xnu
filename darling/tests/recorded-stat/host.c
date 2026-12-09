@@ -11,6 +11,10 @@
 #include <unistd.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/stat/readonly_guest_stat.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/stat/stat.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/stat/lstat.h>
+#include <darling/emulation/conversion/common_at.h>
+#include <darling/emulation/conversion/errno.h>
 
 _Static_assert(sizeof(struct stat) == 120 && sizeof(struct stat64) == 144,
 	"selected x86_64 legacy and wide public stat layouts");
@@ -136,6 +140,49 @@ int darling_readonly_path_stat_guest(const char* path, size_t page, uint32_t pol
 	if (!result)
 		output->kind = source_kind;
 	return result;
+}
+
+static uint32_t path_route, path_policy;
+static int path_error, native_path_flags;
+static unsigned path_calls, native_path_calls;
+static char* mutable_guest_path;
+static const char* expected_path = "/object";
+int darling_readonly_path_stat_dispatch(const char* path, size_t length, uint32_t policy,
+	uint32_t* route, struct darling_recorded_path_stat* output)
+{
+	++path_calls;
+	path_policy = policy;
+	if (length != strlen(expected_path) || strcmp(path, expected_path) || path == mutable_guest_path)
+		abort();
+	if (mutable_guest_path)
+		strcpy(mutable_guest_path, "/changed");
+	if (path_error)
+		return path_error;
+	*route = path_route;
+	output->kind = source_kind;
+	output->fields = source_values;
+	return 0;
+}
+
+long native_sysconf(int name)
+{
+	if (name != 30)
+		abort();
+	return sysconf(_SC_PAGESIZE);
+}
+void* _pthread_getspecific_direct(unsigned long key) { (void)key; return NULL; }
+long sys_fstatat(int fd, const char* path, struct stat* output, int flag)
+{
+	(void)output;
+	++native_path_calls;
+	if (fd != LINUX_AT_FDCWD || strcmp(path, expected_path) || path == mutable_guest_path)
+		abort();
+	native_path_flags = flag;
+	return errno_linux_to_bsd(-ELOOP); /* BSD ELOOP must not be converted a second time. */
+}
+long sys_fstatat64(int fd, const char* path, darling_stat64_t* output, int flag)
+{
+	return sys_fstatat(fd, path, (struct stat*)output, flag);
 }
 
 long linux_syscall(long a, long b, long c, long d, long e, long f, int number)
@@ -289,6 +336,71 @@ static void dispatch_controls(void)
 		"invalid classified route defensively refuses both dispatches");
 }
 
+static void path_dispatch_controls(void)
+{
+	struct stat legacy;
+	darling_stat64_t wide, old;
+	source_values = values(); source_kind = DARLING_RECORDED_KIND_DIRECTORY;
+	path_route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
+	check(sys_stat("/object", &legacy) == 0 && sys_stat64("/object", &wide) == 0 &&
+		legacy.st_mode == (S_IFDIR | source_values.permissions) && wide.st_mode == legacy.st_mode &&
+		path_policy == DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW && native_path_calls == 0,
+		"public stat wrappers use authenticated managed metadata in both layouts");
+	source_kind = DARLING_RECORDED_KIND_SYMLINK;
+	check(sys_lstat("/object", &legacy) == 0 && sys_lstat64("/object", &wide) == 0 &&
+		legacy.st_mode == (S_IFLNK | source_values.permissions) && wide.st_mode == legacy.st_mode &&
+		path_policy == DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN && native_path_calls == 0,
+		"public lstat wrappers retain final link in both layouts");
+	memcpy(&old, &wide, sizeof(old));
+	const int failures[] = {ENOENT, EACCES, ENXIO, EOPNOTSUPP, EBADMSG};
+	for (size_t i = 0; i < sizeof(failures) / sizeof(failures[0]); ++i) {
+		path_error = -failures[i];
+		check(sys_stat64("/object", &wide) == errno_linux_to_bsd(path_error) &&
+			!memcmp(&old, &wide, sizeof(wide)) && native_path_calls == 0,
+			"managed or transport refusal converts once, preserves output and never falls back");
+	}
+	path_error = 0; path_route = 99;
+	check(sys_lstat64("/object", &wide) == errno_linux_to_bsd(-EBADMSG) &&
+		!memcmp(&old, &wide, sizeof(wide)) && native_path_calls == 0, "unknown route cannot reach native callback");
+	path_route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
+	unsigned before = path_calls;
+	check(sys_stat64("", &wide) == errno_linux_to_bsd(-ENOENT) &&
+		sys_stat64(NULL, &wide) == errno_linux_to_bsd(-EFAULT) && path_calls == before &&
+		!memcmp(&old, &wide, sizeof(wide)), "empty and null input refuse before any namespace call");
+	char long_path[DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY + 1];
+	memset(long_path, 'x', sizeof(long_path)); long_path[sizeof(long_path) - 1] = '\0';
+	check(sys_lstat64(long_path, &wide) == errno_linux_to_bsd(-ENAMETOOLONG) &&
+		path_calls == before && native_path_calls == 0, "overlong input never reaches namespace or native route");
+	check(sys_stat("/object", NULL) == errno_linux_to_bsd(-EFAULT) &&
+		sys_lstat64("/object", NULL) == errno_linux_to_bsd(-EFAULT),
+		"both public ABI routes use counted output-fault delivery");
+	size_t page = (size_t)sysconf(_SC_PAGESIZE);
+	void* guard = mmap(NULL, page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (guard == MAP_FAILED)
+		abort();
+	before = path_calls;
+	check(sys_stat64((const char*)guard, &wide) == errno_linux_to_bsd(-EFAULT) && path_calls == before &&
+		sys_stat("/object", (struct stat*)guard) == errno_linux_to_bsd(-EFAULT) &&
+		sys_lstat64("/object", (darling_stat64_t*)guard) == errno_linux_to_bsd(-EFAULT) &&
+		native_path_calls == 0, "inaccessible input and both output layouts remain fault-aware and terminal");
+	if (munmap(guard, page))
+		abort();
+	path_route = DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE;
+	char guest_path[16] = "/object"; mutable_guest_path = guest_path;
+	check(sys_stat64(guest_path, &wide) == errno_linux_to_bsd(-ELOOP) && strcmp(guest_path, "/changed") == 0 &&
+		native_path_calls == 1 && native_path_flags == 0,
+		"native stat uses captured path after original memory changes and preserves BSD result");
+	mutable_guest_path = NULL;
+	expected_path = "relative";
+	check(sys_lstat("relative", &legacy) == errno_linux_to_bsd(-ELOOP) && sys_lstat64("relative", &wide) == errno_linux_to_bsd(-ELOOP) &&
+		native_path_calls == 3 && native_path_flags == BSD_AT_SYMLINK_NOFOLLOW,
+		"explicit native relative lstat keeps existing fstatat final-link flags in both layouts");
+	path_route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED; path_error = -EOPNOTSUPP;
+	check(sys_stat64("relative", &wide) == errno_linux_to_bsd(-EOPNOTSUPP) && native_path_calls == 3,
+		"unqualified selected relative anchor is terminal");
+	expected_path = "/object"; path_error = 0;
+}
+
 int main(void)
 {
 	struct stat legacy, old;
@@ -374,6 +486,7 @@ int main(void)
 	source_kind = 99;
 	check(darling_readonly_typed_stat64_guest("/object", 4096, 0, &wide) == -EINVAL &&
 		!memcmp(&wide_old, &wide, sizeof(wide)), "invalid type never reaches guest copyout");
+	path_dispatch_controls();
 	printf("recorded stat projection and delivery: %u checks, %u failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

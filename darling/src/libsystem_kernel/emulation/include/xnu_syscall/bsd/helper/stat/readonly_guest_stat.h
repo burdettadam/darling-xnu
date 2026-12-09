@@ -36,6 +36,19 @@ int darling_readonly_typed_stat_guest(const char* path, size_t native_page_size,
 int darling_readonly_typed_stat64_guest(const char* path, size_t native_page_size,
 	uint32_t final_symlink, darling_stat64_t* output);
 
+/* Dormant path dispatch for the isolated public stat/lstat candidate. Copy
+ * the guest pathname once, then receive an explicit authenticated Native or
+ * Managed result. Native callbacks consume only that captured pathname and
+ * return BSD errno, as the existing fstatat wrappers do. All results from
+ * these two dispatchers are BSD errno; managed errors are converted once.
+ * Missing callbacks, negotiation failures and managed refusals are terminal. */
+typedef long (*darling_native_path_stat_bsd_fn)(const char* captured_path, struct stat* output);
+typedef long (*darling_native_path_stat64_bsd_fn)(const char* captured_path, darling_stat64_t* output);
+long darling_readonly_stat_path_dispatch_bsd(const char* path, size_t native_page_size,
+	uint32_t final_symlink, struct stat* output, darling_native_path_stat_bsd_fn native_stat);
+long darling_readonly_stat64_path_dispatch_bsd(const char* path, size_t native_page_size,
+	uint32_t final_symlink, darling_stat64_t* output, darling_native_path_stat64_bsd_fn native_stat);
+
 /* Dormant descriptor dispatcher for an explicitly selected caller. Capture and
  * classify the fd once, then retain it for either route. Native callbacks use
  * only the retained fd and return negative Linux errno; they are responsible
