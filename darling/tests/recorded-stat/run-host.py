@@ -18,7 +18,7 @@ if not (server / "include/darlingserver/recorded-regular-stat.h").is_file():
 if platform.system() != "Linux" or platform.machine() != "x86_64":
     sys.exit("BLOCKED: recorded stat fixture requires Linux x86_64")
 
-from layout import fixture_stat_declarations
+from layout import fixture_linux_stat_header, fixture_stat_declarations
 declarations, mode = fixture_stat_declarations(xnu)
 with tempfile.TemporaryDirectory(prefix="darling-recorded-stat-") as temp:
     work = pathlib.Path(temp)
@@ -29,6 +29,9 @@ with tempfile.TemporaryDirectory(prefix="darling-recorded-stat-") as temp:
         "#ifndef FIXTURE_PUBLIC_STAT_H\n#define FIXTURE_PUBLIC_STAT_H\n"
         "#include <stdint.h>\n#include <time.h>\n#define _DARWIN_C_SOURCE 1\n"
         + mode + "\n" + declarations + "\n#endif\n")
+    stat_override = work / "override/darling/emulation/conversion/stat"
+    stat_override.mkdir(parents=True)
+    (stat_override / "common.h").write_text(fixture_linux_stat_header(xnu))
     override = work / "override/darling/emulation/linux_premigration"
     override.mkdir(parents=True)
     # The native libc bridge is controlled here; compile the actual public

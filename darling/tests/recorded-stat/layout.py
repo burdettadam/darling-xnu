@@ -1,5 +1,21 @@
-"""Map primitive types from the pinned public Darwin stat headers for host controls."""
+"""Map pinned Darwin and Linux stat primitives for Linux host controls."""
 import re
+
+
+def fixture_linux_stat_header(xnu):
+    """Keep production layouts while using the host's canonical Linux UAPI types.
+
+    The production conversion header supplies these types for Darwin builds.
+    Linux host headers may already declare them, so the host-only override must
+    import the UAPI declarations instead of redeclaring their names. Both host
+    runners require Linux x86_64; the include-order control checks its layout.
+    """
+    common = (xnu / "darling/src/libsystem_kernel/emulation/include/conversion/stat/common.h").read_text()
+    kernel_types = ("typedef unsigned long long __kernel_ulong_t;\n"
+                    "typedef long long __kernel_long_t;\n")
+    assert common.count(kernel_types) == 2, "production Linux stat primitive declarations changed"
+    return "#include <asm/posix_types.h>\n" + common.replace(kernel_types, "")
+
 
 def fixture_stat_declarations(xnu):
     stat = (xnu / "bsd/sys/stat.h").read_text()

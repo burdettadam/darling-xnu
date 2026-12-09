@@ -21,12 +21,17 @@ with tempfile.TemporaryDirectory(prefix="darling-readonly-open-") as temporary:
     (work / "include/darling").mkdir(parents=True)
     (work / "include/darling/emulation").symlink_to(emulation / "include")
     (work / "include/fcntl.h").write_text(
+        # Exercise the UAPI dependency also on hosts with older glibc headers.
+        "#include <linux/openat2.h>\n"
         "#define stat fixture_host_stat\n#define stat64 fixture_host_stat64\n"
         "#include_next <fcntl.h>\n#undef stat\n#undef stat64\n")
     spec = importlib.util.spec_from_file_location("readonly_open_stat_layout", here.parent / "recorded-stat/layout.py")
     layout = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(layout)
     declarations, mode = layout.fixture_stat_declarations(xnu)
+    stat_override = work / "override/darling/emulation/conversion/stat"
+    stat_override.mkdir(parents=True)
+    (stat_override / "common.h").write_text(layout.fixture_linux_stat_header(xnu))
     (work / "include/sys").mkdir()
     (work / "include/sys/stat.h").write_text(
         "#ifndef FIXTURE_PUBLIC_STAT_H\n#define FIXTURE_PUBLIC_STAT_H\n"
@@ -64,6 +69,10 @@ with tempfile.TemporaryDirectory(prefix="darling-readonly-open-") as temporary:
              "-I" + str(work / "include"), "-isystem", str(work / "generated"),
              "-isystem", str(server / "include"),
              "-I" + str(here.parent / "ownership-inputs/include")]
+    for name, defines in (("before", ["-DFIXTURE_UAPI_FIRST=1"]), ("after", [])):
+        print("public open wrapper Linux UAPI include order: " + name, flush=True)
+        subprocess.run([compiler] + flags + defines +
+            ["-fsyntax-only", str(here / "include-order.c")], check=True)
     errno_object = work / "errno.o"
     subprocess.run([compiler] + flags + ["-isystem", str(work / "darwin-errno"),
         "-D__DARWIN_UNIX03=1", "-Wno-override-init", "-Wno-sign-compare", "-c",
