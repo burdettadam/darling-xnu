@@ -1649,11 +1649,22 @@ static void guest_read_controls(void)
         "changing caller metadata during transport cannot change the captured vector request");
     memcpy(vectors, snapshot, maximum * sizeof(*vectors));
     guest_expected_count = 0; guest_actual = 0;
+    before = guest_vector_calls;
     unsigned copies = input_memory_calls;
     check(darling_readonly_readv_guest(&operand, NULL, 0,
-        DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL, 0) == 0 && guest_wire_valid && input_memory_calls == copies,
-        "zero vectors carry four empty canonical slices without reading a metadata pointer");
+        DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL, 0) == -EINVAL &&
+        guest_vector_calls == before && input_memory_calls == copies,
+        "zero vectors fail the public count contract before metadata capture or delivery");
+    const struct iovec first = snapshot[0];
+    vectors[0] = snapshot[0] = (struct iovec){ (void*)1, 0 };
+    guest_expected_count = 1;
+    check(darling_readonly_readv_guest(&operand, vectors, 1,
+        DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL, 0) == 0 && guest_wire_valid &&
+        guest_vector_calls == before + 1 && input_memory_calls == copies + 1,
+        "one zero-length vector preserves a canonical zero-byte delivery request");
+    vectors[0] = snapshot[0] = first;
     before = guest_vector_calls;
+    copies = input_memory_calls;
     check(darling_readonly_readv_guest(&operand, vectors, maximum + 1,
         DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL, 0) == -EINVAL && guest_vector_calls == before &&
         input_memory_calls == copies, "vector counts beyond the public maximum fail before metadata capture");

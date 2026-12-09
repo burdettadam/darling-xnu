@@ -481,7 +481,7 @@ long darling_readonly_readv_guest(const struct darling_readonly_operand* operand
 	int result = guest_read_arguments(operand, operation, offset);
 	if (result)
 		return result;
-	if (vector_count > DSERVER_READONLY_FILESYSTEM_IOV_MAX)
+	if (!vector_count || vector_count > DSERVER_READONLY_FILESYSTEM_IOV_MAX)
 		return -LINUX_EINVAL;
 	/* Keep the complete native metadata snapshot and its canonical wire bytes
 	 * off the caller's stack. Only the copied native entries are inspected.

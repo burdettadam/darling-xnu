@@ -290,11 +290,12 @@ Public delivery requests can exceed that old limit. Counts must fit the native
 guest `ssize_t`; explicit offsets must be nonnegative; wrapped address ranges
 are refused. Vector metadata is captured once with counted copyin into an owned
 anonymous native mapping, without a libc allocator or descriptor allocation.
-A short metadata capture returns `EFAULT` before file-data dispatch. At most
-1024 vectors are encoded as fixed little-endian 64-bit address/length pairs in
-four canonical 4096-byte slices, in one RPC. Empty vectors have empty slices
-and do not inspect a metadata pointer. The mapping is released after success,
-refusal, malformed response or transport failure.
+A short metadata capture returns `EFAULT` before file-data dispatch. A valid
+request contains 1 through 1024 vectors, encoded as fixed little-endian 64-bit
+address/length pairs in four canonical 4096-byte slices, in one RPC. Zero vectors
+return `EINVAL` before metadata capture; one valid zero-length vector still
+permits a zero-byte request. The mapping is released after success, refusal,
+malformed response or transport failure.
 
 Run the isolated adapter controls with:
 
@@ -314,5 +315,9 @@ The added contract follows the public
 [read](https://man7.org/linux/man-pages/man2/read.2.html),
 [pread](https://man7.org/linux/man-pages/man2/pread.2.html), and
 [readv/preadv](https://man7.org/linux/man-pages/man2/readv.2.html) documentation,
-plus the appended protocol's explicit bounds. No external implementation code,
-undocumented platform quirk or new dependency was used.
+plus the appended protocol's explicit bounds. The public vector count lower
+bound follows Apple's archived
+[read(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/read.2.html)
+contract; the upper bound follows `UIO_MAXIOV` in the target's `bsd/sys/uio.h`.
+No external implementation code, undocumented platform quirk or new dependency
+was used.
