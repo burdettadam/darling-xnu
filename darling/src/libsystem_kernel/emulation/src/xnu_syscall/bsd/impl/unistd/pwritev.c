@@ -45,8 +45,13 @@ static long sys_pwritev_common(int fd, struct iovec* iovp, unsigned int len, lon
 {
 #if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
 	struct pwritev_context context = { iovp, len, ofs, cancelable };
+#if defined(DARLING_TEST_PUBLIC_FILE_READ)
+	return darling_owned_descriptor_dispatch_bsd(fd, DARLING_OWNED_PIPE_WRITE, 0,
+		native_pwritev_callback, NULL, &context);
+#else
 	return darling_owned_pipe_dispatch_bsd(fd, DARLING_OWNED_PIPE_OBJECT, 0,
 		native_pwritev_callback, &context);
+#endif
 #else
 	return native_pwritev_common(fd, iovp, len, ofs, cancelable);
 #endif

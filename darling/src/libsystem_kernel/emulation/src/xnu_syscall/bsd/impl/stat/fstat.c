@@ -71,7 +71,9 @@ static long native_fstat64(int fd, int state_fd, darling_stat64_t* stat)
 
 long sys_fstat(int fd, struct stat* stat)
 {
-#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
+#if defined(DARLING_TEST_PUBLIC_FILE_READ) && !defined(VARIANT_DYLD)
+	return darling_readonly_fstat_open_dispatch_bsd(fd, stat, native_fstat);
+#elif defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
 	return darling_owned_pipe_fstat_bsd(fd, stat, native_fstat);
 #elif defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
 	return darling_readonly_fstat_open_dispatch_bsd(fd, stat, native_fstat);
@@ -82,7 +84,9 @@ long sys_fstat(int fd, struct stat* stat)
 
 long sys_fstat64(int fd, darling_stat64_t* stat)
 {
-#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
+#if defined(DARLING_TEST_PUBLIC_FILE_READ) && !defined(VARIANT_DYLD)
+	return darling_readonly_fstat64_open_dispatch_bsd(fd, stat, native_fstat64);
+#elif defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
 	return darling_owned_pipe_fstat64_bsd(fd, stat, native_fstat64);
 #elif defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
 	return darling_readonly_fstat64_open_dispatch_bsd(fd, stat, native_fstat64);

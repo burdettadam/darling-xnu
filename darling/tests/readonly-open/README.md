@@ -11,15 +11,16 @@ as `xnu_readonly_open_wrappers` on Linux x86_64.
 
 The runner compiles the actual `open`/`openat`, `fstat`/`fstat64`, `fcntl`,
 `dup`/`dup2`, `close`, `lseek`, and scalar/vector read/write wrapper bodies. It checks
-default, dyld, public-open, and startup-owned-pipe builds. Native operations use owned host descriptors;
+default, dyld, public-open, startup-owned-pipe, and composed regular-read builds. Native operations use owned host descriptors;
 the transport, pathname preparation, and counted memory interfaces are explicit
 fixture seams. Public stat layouts and fcntl constants come from the pinned XNU
 headers, shared with the recorded-stat runner. This is a wrapper contract test,
 not a live guest or Server integration result.
 
 `DARLING_TEST_PUBLIC_FILE_OPEN` defaults to `OFF` and requires the existing
-isolated authenticated cwd profile when enabled. The signed guest profile keeps
-it off. Default and dyld wrappers retain their existing routes.
+isolated authenticated cwd profile when enabled. The original startup-stream
+profile keeps it off; the separately selected regular-read profile composes it
+with startup streams. Default and dyld wrappers retain their existing routes.
 
 The candidate supports Managed read-only open with `O_CLOEXEC`, optionally
 `O_NOFOLLOW`, through the authenticated cwd-aware open transport. Absolute paths
@@ -57,7 +58,8 @@ one-free-slot success and ownership on refusal.
 ## Separate startup pipe profile
 
 `DARLING_TEST_STARTUP_PIPE_STREAMS` also defaults to `OFF`. It requires the
-isolated cwd profile and cannot be enabled together with public-open. Its
+isolated cwd profile and can be combined with public-open only through the
+separate regular-read profile below. Its
 appended typed classification distinguishes ordinary owned pipe endpoints from
 regular-file leases and unrelated native descriptors. Explicit Legacy selection
 retains the original native callback; selected pipe operations retain their
@@ -80,8 +82,49 @@ remain separately scoped runtime requirements. Replacement `dup2` retains an
 extra endpoint during typed admission; descriptor-table exhaustion parity is
 not established by this initial profile.
 
+## Composed regular-read profile
+
+`DARLING_TEST_PUBLIC_FILE_READ` defaults to `OFF` and requires public-open,
+startup streams and cwd dispatch together. The existing Legacy and pipe
+callbacks remain intact. A selected regular-file lease uses negotiated
+Server-owned scalar, positional and vector delivery, logical seek/status, and
+the shared recorded-stat projection. The inert lease pipe is never used for
+file data or reported as the regular file. Unrelated selected descriptors
+remain refused; errors never enable native fallback.
+
+The composed profile admits plain `O_RDONLY`, with optional `O_CLOEXEC` and
+`O_NOFOLLOW`. Transport receipt stays atomically CLOEXEC; plain open clears
+that slot flag before publishing the descriptor. `dup`, `F_DUPFD`,
+`F_DUPFD_CLOEXEC`, same-slot and replacement `dup2`, both descriptor-flag values,
+and native close reuse the pipe profile's retained-object alias machinery.
+Aliases share the Server description's offset and supported status flags.
+Read-only regular descriptors return `EBADF` for the write families. Numeric
+relative directory descriptors, other open flags, and unsupported regular
+status/control operations remain explicit refusals. The retained-source
+full-table replacement-`dup2` limit remains unchanged.
+
+The wrapper controls preserve all original profile cases and add ordinary open
+flags, both regular stat layouts, independent open offsets, shared alias reads,
+positional cursor preservation, large requests and full-width return counts,
+zero/short/EOF results, alias flags, slot replacement, write refusal and cleanup.
+Delivery and pathname behavior are declared fixture seams here; these checks
+do not qualify actual guest memory delivery, later selected fork/exec, readiness,
+file mappings, directory I/O, writable storage, or production activation.
+
+The corresponding adapter controls in `readonly-descriptor` separately test
+capability negotiation, bounded result validation, complete vector capture and
+the canonical four-slice wire representation. No client copyout or reported
+transfer count advances the Server's shared cursor.
+
 Provenance: independently implemented from the existing native wrappers and
 the public [pipe](https://man7.org/linux/man-pages/man7/pipe.7.html),
 [dup](https://man7.org/linux/man-pages/man2/dup.2.html), and
 [fcntl](https://man7.org/linux/man-pages/man2/fcntl.2.html) contracts. No external
 implementation code or restricted material was used.
+
+The added regular-read controls follow the public
+[read](https://man7.org/linux/man-pages/man2/read.2.html),
+[pread](https://man7.org/linux/man-pages/man2/pread.2.html),
+[readv/preadv](https://man7.org/linux/man-pages/man2/readv.2.html), and
+[open](https://man7.org/linux/man-pages/man2/open.2.html) contracts. They do not
+infer undocumented platform behavior or add application-specific handling.

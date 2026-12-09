@@ -120,6 +120,19 @@ struct iovec;
 #define DARLING_READONLY_VECTOR_LIMIT 16
 long darling_readonly_readv_at_guest(const struct darling_readonly_operand* operand,
 	const struct iovec* vectors, size_t vector_count, int64_t offset);
+/* Negotiated delivery into the current admitted guest image. The Server owns
+ * the transfer and commits its actual delivered prefix; no client copyout or
+ * caller-reported count can move the shared cursor. One RPC covers the whole
+ * scalar/vector request, including requests larger than the private read cap.
+ * Positional mode preserves the shared cursor. Zero/EOF do not access a
+ * destination. Errors and malformed replies are terminal and never retried.
+ * Vector metadata is captured completely before the RPC, up to the public
+ * transport IOV_MAX; its destinations are fixed-width addresses on the wire,
+ * not a remotely fetched native iovec array. */
+long darling_readonly_read_guest(const struct darling_readonly_operand* operand,
+	void* destination, size_t count, uint32_t operation, int64_t offset);
+long darling_readonly_readv_guest(const struct darling_readonly_operand* operand,
+	const struct iovec* vectors, size_t vector_count, uint32_t operation, int64_t offset);
 int darling_readonly_seek(const struct darling_readonly_operand* operand,
 	int64_t displacement, int origin, uint64_t* offset);
 /* Obtain a trusted private projection tuple from one admitted lease.

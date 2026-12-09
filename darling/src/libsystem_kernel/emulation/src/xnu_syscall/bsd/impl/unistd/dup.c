@@ -44,7 +44,10 @@ static long native_dup_callback(int descriptor, void* context)
 long sys_dup(int fd)
 {
 #if (defined(DARLING_TEST_PUBLIC_FILE_OPEN) || defined(DARLING_TEST_STARTUP_PIPE_STREAMS)) && !defined(VARIANT_DYLD)
-#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS)
+#if defined(DARLING_TEST_PUBLIC_FILE_READ)
+	return darling_owned_descriptor_dispatch_bsd(fd, DARLING_OWNED_PIPE_DUP,
+		0, native_dup_callback, NULL, &fd);
+#elif defined(DARLING_TEST_STARTUP_PIPE_STREAMS)
 	return darling_owned_pipe_dispatch_bsd(fd, DARLING_OWNED_PIPE_DUP,
 		0, native_dup_callback, &fd);
 #else

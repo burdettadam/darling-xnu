@@ -60,8 +60,13 @@ static long sys_writev_common(int fd, struct iovec* iovp, unsigned int len, bool
 {
 #if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
 	struct writev_context context = { iovp, len, cancelable };
+#if defined(DARLING_TEST_PUBLIC_FILE_READ)
+	return darling_owned_descriptor_dispatch_bsd(fd, DARLING_OWNED_PIPE_WRITE, 0,
+		native_writev_callback, NULL, &context);
+#else
 	return darling_owned_pipe_dispatch_bsd(fd, DARLING_OWNED_PIPE_OBJECT, 0,
 		native_writev_callback, &context);
+#endif
 #else
 	return native_writev_common(fd, iovp, len, cancelable);
 #endif

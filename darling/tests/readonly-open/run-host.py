@@ -89,8 +89,10 @@ with tempfile.TemporaryDirectory(prefix="darling-readonly-open-") as temporary:
                  "-DDARLING_TEST_PATH_STAT_DISPATCH=1"]
     pipes = ["-DDARLING_TEST_STARTUP_PIPE_STREAMS=1", "-DDARLING_TEST_CWD_DISPATCH=1",
              "-DDARLING_TEST_PATH_STAT_DISPATCH=1"]
+    files = candidate + pipes + ["-DDARLING_TEST_PUBLIC_FILE_READ=1"]
     for name, defines in (("default", []),
-            ("dyld", ["-DVARIANT_DYLD=1"] + candidate + pipes), ("candidate", candidate), ("owned-pipes", pipes)):
+            ("dyld", ["-DVARIANT_DYLD=1"] + files), ("candidate", candidate),
+            ("owned-pipes", pipes), ("regular-files", files)):
         binary = work / name
         print("public open wrapper variant: " + name, flush=True)
         subprocess.run([compiler] + flags + defines + [str(source) for source in sources] +

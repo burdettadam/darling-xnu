@@ -67,7 +67,9 @@ long sys_dup2(int fd_from, int fd_to)
 #if (defined(DARLING_TEST_PUBLIC_FILE_OPEN) || defined(DARLING_TEST_STARTUP_PIPE_STREAMS)) && !defined(VARIANT_DYLD)
 	if (nofile_limit_exceeded(fd_to))
 		return -EBADF;
-#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS)
+#if defined(DARLING_TEST_PUBLIC_FILE_READ)
+	return darling_owned_descriptor_dup2_bsd(fd_from, fd_to, native_dup2_callback, &fd_to);
+#elif defined(DARLING_TEST_STARTUP_PIPE_STREAMS)
 	return darling_owned_pipe_dup2_bsd(fd_from, fd_to, native_dup2_callback, &fd_to);
 #else
 	return darling_readonly_dup2_dispatch_bsd(fd_from, fd_to, native_dup2_callback, &fd_to);

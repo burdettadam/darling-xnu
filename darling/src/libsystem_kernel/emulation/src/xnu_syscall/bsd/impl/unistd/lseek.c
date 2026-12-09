@@ -33,7 +33,9 @@ static long long native_lseek(int fd, long long offset, int whence)
 long long sys_lseek(int fd, long long offset, int whence)
 {
 #if (defined(DARLING_TEST_PUBLIC_FILE_OPEN) || defined(DARLING_TEST_STARTUP_PIPE_STREAMS)) && !defined(VARIANT_DYLD)
-#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS)
+#if defined(DARLING_TEST_PUBLIC_FILE_READ)
+	return darling_owned_descriptor_seek_bsd(fd, offset, whence, native_lseek);
+#elif defined(DARLING_TEST_STARTUP_PIPE_STREAMS)
 	return darling_owned_pipe_seek_bsd(fd, offset, whence, native_lseek);
 #else
 	return darling_readonly_seek_dispatch_bsd(fd, offset, whence, native_lseek);

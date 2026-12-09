@@ -9,7 +9,7 @@ emulation="$here/../../src/libsystem_kernel/emulation"
 server=${1:?matching darlingserver source directory is required}
 compiler=${2:-cc}
 profile=${3:-all}
-case "$profile" in all|owned-pipe) ;; *) echo 'unknown descriptor test profile' >&2; exit 2 ;; esac
+case "$profile" in all|owned-pipe|guest-read) ;; *) echo 'unknown descriptor test profile' >&2; exit 2 ;; esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/darling-readonly-adapter.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 mkdir -p "$work/include/darling" "$work/generated/darlingserver"
@@ -29,6 +29,8 @@ fi
     "$here/host.c" -o "$work/test"
 if [ "$profile" = owned-pipe ]; then
     "$work/test" --owned-pipe
+elif [ "$profile" = guest-read ]; then
+    "$work/test" --guest-read
 else
     "$work/test"
 fi

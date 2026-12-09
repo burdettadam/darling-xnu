@@ -1,4 +1,5 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
+#include <limits.h>
 #include <sys/uio.h>
 
 #include <darling/emulation/common/base.h>
@@ -6,6 +7,7 @@
 #include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/conversion/fcntl/fcntl.h>
 #include <darling/emulation/conversion/fcntl/open.h>
+#include <darling/emulation/conversion/mman/duct_mman.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darlingserver/rpc.h>
 
@@ -413,6 +415,130 @@ long darling_readonly_readv_at_guest(const struct darling_readonly_operand* oper
 			return delivered ? (long)delivered : -LINUX_EFAULT;
 	}
 	return (long)delivered;
+}
+
+static int guest_read_arguments(const struct darling_readonly_operand* operand,
+	uint32_t operation, int64_t offset)
+{
+	int result = managed_operand(operand);
+	if (result)
+		return result;
+	if ((operation != DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL &&
+		operation != DSERVER_READONLY_FILESYSTEM_READ_POSITIONAL) ||
+		(operation == DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL && offset != 0) || offset < 0)
+		return -LINUX_EINVAL;
+	return 0;
+}
+
+static long guest_read_reply(int result, uint64_t actual, uint64_t requested)
+{
+	if (result)
+		return result < 0 ? result : -LINUX_EBADMSG;
+	return actual > requested || actual > (uint64_t)LONG_MAX ? -LINUX_EBADMSG : (long)actual;
+}
+
+long darling_readonly_read_guest(const struct darling_readonly_operand* operand,
+	void* destination, size_t count, uint32_t operation, int64_t offset)
+{
+	int result = guest_read_arguments(operand, operation, offset);
+	if (result)
+		return result;
+	if (count > (size_t)LONG_MAX)
+		return -LINUX_EINVAL;
+	if (count && (uintptr_t)destination > UINTPTR_MAX - (count - 1))
+		return -LINUX_EFAULT;
+	result = probe_required_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_GUEST_READ_DELIVERY);
+	if (result)
+		return result;
+	uint64_t actual = 0;
+	result = dserver_rpc_readonly_filesystem_read_guest(operand->fd,
+		(uint64_t)(uintptr_t)destination, (uint64_t)count, operation, offset, &actual);
+	return guest_read_reply(result, actual, count);
+}
+
+static void store_little_u64(uint8_t* destination, uint64_t value)
+{
+	for (unsigned int byte = 0; byte < 8; ++byte)
+		destination[byte] = (uint8_t)(value >> (byte * 8));
+}
+
+static long allocate_vector_snapshot(size_t size)
+{
+	/* Temporary libsystem_kernel storage cannot depend on the guest allocator
+	 * or a public descriptor path. The native anonymous mapping owns no FD. */
+#ifdef __NR_mmap2
+	return LINUX_SYSCALL(__NR_mmap2, NULL, size, LINUX_PROT_READ | LINUX_PROT_WRITE,
+		LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS, -1, 0);
+#else
+	return LINUX_SYSCALL(__NR_mmap, NULL, size, LINUX_PROT_READ | LINUX_PROT_WRITE,
+		LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS, -1, 0);
+#endif
+}
+
+long darling_readonly_readv_guest(const struct darling_readonly_operand* operand,
+	const struct iovec* vectors, size_t vector_count, uint32_t operation, int64_t offset)
+{
+	int result = guest_read_arguments(operand, operation, offset);
+	if (result)
+		return result;
+	if (vector_count > DSERVER_READONLY_FILESYSTEM_IOV_MAX)
+		return -LINUX_EINVAL;
+	/* Keep the complete native metadata snapshot and its canonical wire bytes
+	 * off the caller's stack. Only the copied native entries are inspected.
+	 * The small public vector limit bounds both multiplication and allocation. */
+	size_t native_size = vector_count * sizeof(struct iovec);
+	size_t wire_size = vector_count * DSERVER_READONLY_FILESYSTEM_IOV_TUPLE_SIZE;
+	long allocation = vector_count ? allocate_vector_snapshot(native_size + wire_size) : 0;
+	if (vector_count && (uintptr_t)allocation >= (uintptr_t)-4095)
+		return allocation;
+	struct iovec* captured = (struct iovec*)allocation;
+	uint8_t* wire = vector_count ? (uint8_t*)captured + native_size : NULL;
+	long copied = darling_copyin_counted(captured, vectors, native_size);
+	long outcome;
+	if (copied < 0 || (size_t)copied != native_size) {
+		outcome = copied < 0 ? copied : -LINUX_EFAULT;
+		goto finish;
+	}
+	uint64_t requested = 0;
+	for (size_t index = 0; index < vector_count; ++index) {
+		size_t length = captured[index].iov_len;
+		uintptr_t address = (uintptr_t)captured[index].iov_base;
+		if (length > (uint64_t)LONG_MAX - requested) {
+			outcome = -LINUX_EINVAL;
+			goto finish;
+		}
+		if (length && address > UINTPTR_MAX - (length - 1)) {
+			outcome = -LINUX_EFAULT;
+			goto finish;
+		}
+		requested += length;
+		uint8_t* tuple = wire + index * DSERVER_READONLY_FILESYSTEM_IOV_TUPLE_SIZE;
+		store_little_u64(tuple, (uint64_t)address);
+		store_little_u64(tuple + 8, (uint64_t)length);
+	}
+	result = probe_required_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_GUEST_READ_DELIVERY);
+	if (result) {
+		outcome = result;
+		goto finish;
+	}
+	uint32_t lengths[4];
+	const uint8_t* slices[4];
+	for (size_t index = 0; index < 4; ++index) {
+		size_t start = index * DSERVER_READONLY_FILESYSTEM_IOV_SLICE_SIZE;
+		size_t available = wire_size > start ? wire_size - start : 0;
+		lengths[index] = available > DSERVER_READONLY_FILESYSTEM_IOV_SLICE_SIZE ?
+			DSERVER_READONLY_FILESYSTEM_IOV_SLICE_SIZE : (uint32_t)available;
+		slices[index] = lengths[index] ? wire + start : NULL;
+	}
+	uint64_t actual = 0;
+	result = dserver_rpc_readonly_filesystem_readv_guest(operand->fd, operation, offset,
+		(uint32_t)vector_count, lengths[0], slices[0], lengths[1], slices[1],
+		lengths[2], slices[2], lengths[3], slices[3], &actual);
+	outcome = guest_read_reply(result, actual, requested);
+finish:
+	if (vector_count)
+		LINUX_SYSCALL(__NR_munmap, captured, native_size + wire_size);
+	return outcome;
 }
 
 int darling_readonly_seek(const struct darling_readonly_operand* operand,

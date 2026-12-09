@@ -1,9 +1,11 @@
 # Dormant read-only descriptor adapter
 
-This increment supplies a private libsystem_kernel adapter for the authenticated
-selected-filesystem RPCs. It is compiled into emulation, but **no public syscall
-wrapper invokes it**. Production selection, public Darwin descriptor routing,
-guest fork/exec inheritance and unchanged sudo remain unqualified.
+This adapter supplies libsystem_kernel transport for authenticated
+selected-filesystem RPCs. Its original bounded operations remain private.
+Separate default-OFF wrapper profiles are documented in `../readonly-open`;
+their composed regular-read profile uses the negotiated delivery APIs described
+below. Production activation, general descriptor routing, guest fork/exec
+inheritance and unchanged sudo remain unqualified.
 
 ## Implemented boundary
 
@@ -20,8 +22,9 @@ An error is terminal, including admission, permission, lifetime, unsupported
 feature and communication failures. Only the explicit successful `NATIVE` result
 permits native dispatch. The matching classifier conservatively refuses every
 unknown FIFO object, regardless of its read/write endpoint flags; it cannot
-establish an ordinary pipe's provenance in this slice. Public routing must not
-be enabled while ordinary pipe routing remains unsupported.
+establish an ordinary pipe's provenance in this slice. The later typed
+owned-pipe classifier is separate; its positive admission does not change this
+original classification contract.
 
 The adapter checks the existing status operation for the required capabilities
 before invoking an appended RPC. It does not cache admission. Its private open
@@ -270,3 +273,46 @@ identity, mode, owner sentinels and timestamps with the shared Server header,
 then publishes the trusted tuple. Missing policy, absent birth and malformed
 metadata remain distinct outcomes. The existing stat converter will check
 Darwin layout widths; no public wrapper, guest copyout or fallback is enabled.
+
+## Negotiated current-image delivery
+
+The new `darling_readonly_read_guest` and `darling_readonly_readv_guest` adapters
+require `GUEST_READ_DELIVERY` before sending either appended RPC. That capability
+is advertised only while the Server has published its admitted initial-image
+destination owner. One scalar or vector request returns the Server's actual
+delivered count. These adapters neither copy file bytes locally nor acknowledge
+a caller-reported count, and never replay a failed operation. Sequential cursor
+ownership, transfer permission and publication/retirement checks remain with
+the Server operation. The earlier bounded byte-reply APIs retain their private
+4096-byte limit and original behavior.
+
+Public delivery requests can exceed that old limit. Counts must fit the native
+guest `ssize_t`; explicit offsets must be nonnegative; wrapped address ranges
+are refused. Vector metadata is captured once with counted copyin into an owned
+anonymous native mapping, without a libc allocator or descriptor allocation.
+A short metadata capture returns `EFAULT` before file-data dispatch. At most
+1024 vectors are encoded as fixed little-endian 64-bit address/length pairs in
+four canonical 4096-byte slices, in one RPC. Empty vectors have empty slices
+and do not inspect a metadata pointer. The mapping is released after success,
+refusal, malformed response or transport failure.
+
+Run the isolated adapter controls with:
+
+```sh
+sh darling/tests/readonly-descriptor/run-host.sh /path/to/darlingserver cc guest-read
+```
+
+The controls exercise the real adapter, native mapping ownership and descriptor
+capture with a declared protocol peer and controlled metadata-copy provider.
+They cover capability absence, large/full-width requests, scalar and vector
+result bounds, all slice boundaries, metadata mutation, short/unavailable input,
+aggregate overflow, address wrapping and cleanup. They supply no actual Server
+delivery or guest-runtime qualification. The complete runner retains the older
+provider controls unchanged.
+
+The added contract follows the public
+[read](https://man7.org/linux/man-pages/man2/read.2.html),
+[pread](https://man7.org/linux/man-pages/man2/pread.2.html), and
+[readv/preadv](https://man7.org/linux/man-pages/man2/readv.2.html) documentation,
+plus the appended protocol's explicit bounds. No external implementation code,
+undocumented platform quirk or new dependency was used.

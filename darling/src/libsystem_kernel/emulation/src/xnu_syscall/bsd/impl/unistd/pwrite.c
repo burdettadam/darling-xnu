@@ -45,8 +45,13 @@ static long sys_pwrite_common(int fd, const void* mem, int len, long long ofs, b
 {
 #if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
 	struct pwrite_context context = { mem, len, ofs, cancelable };
+#if defined(DARLING_TEST_PUBLIC_FILE_READ)
+	return darling_owned_descriptor_dispatch_bsd(fd, DARLING_OWNED_PIPE_WRITE, 0,
+		native_pwrite_callback, NULL, &context);
+#else
 	return darling_owned_pipe_dispatch_bsd(fd, DARLING_OWNED_PIPE_OBJECT, 0,
 		native_pwrite_callback, &context);
+#endif
 #else
 	return native_pwrite_common(fd, mem, len, ofs, cancelable);
 #endif

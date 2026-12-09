@@ -1,12 +1,14 @@
 #include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/conversion/fcntl/open.h>
 #include <darling/emulation/common/user_memory.h>
+#include <darling/emulation/common/base.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/nofile_limit.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_guest_file.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/conversion/fcntl/fcntl.h>
+#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <limits.h>
 
 static long call_native(int descriptor, darling_native_descriptor_bsd_fn native_call, void* context)
@@ -148,7 +150,11 @@ long darling_readonly_open_dispatch_bsd(int directory, const char* path, size_t 
 			errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
 	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
 		return errno_linux_to_bsd(-LINUX_EBADMSG);
-	if (!(flags & BSD_O_CLOEXEC) || (flags & ~(BSD_O_CLOEXEC | BSD_O_NOFOLLOW)))
+	if (
+#if !defined(DARLING_TEST_PUBLIC_FILE_READ) || defined(VARIANT_DYLD)
+		!(flags & BSD_O_CLOEXEC) ||
+#endif
+		(flags & ~(BSD_O_CLOEXEC | BSD_O_NOFOLLOW)))
 		return errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
 	if (captured[0] != '/' && directory != BSD_AT_FDCWD && directory != LINUX_AT_FDCWD)
 		return errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
@@ -163,6 +169,21 @@ long darling_readonly_open_dispatch_bsd(int directory, const char* path, size_t 
 		darling_readonly_release(&operand);
 		return errno_linux_to_bsd(-LINUX_EMFILE);
 	}
+#if defined(DARLING_TEST_PUBLIC_FILE_READ) && !defined(VARIANT_DYLD)
+	if (!(flags & BSD_O_CLOEXEC)) {
+		/* The transport receives with atomic CLOEXEC. Publish exactly the
+		 * caller's requested slot flags after admission and limit checks. */
+#ifdef __NR_fcntl64
+		error = (int)LINUX_SYSCALL(__NR_fcntl64, operand.fd, LINUX_F_SETFD, 0);
+#else
+		error = (int)LINUX_SYSCALL(__NR_fcntl, operand.fd, LINUX_F_SETFD, 0);
+#endif
+		if (error) {
+			darling_readonly_release(&operand);
+			return errno_linux_to_bsd(error);
+		}
+	}
+#endif
 	/* Ownership of this actual native alias passes to the public caller.
 	 * Ordinary close remains the existing native close path. */
 	return operand.fd;

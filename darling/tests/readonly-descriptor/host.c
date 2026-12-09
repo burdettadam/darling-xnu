@@ -2,6 +2,7 @@
  * controlled matching RPC peer. These controls do not qualify a guest ABI. */
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,6 +53,20 @@ struct lease {
 };
 static struct lease leases[24];
 static unsigned lease_count;
+static unsigned guest_scalar_calls, guest_vector_calls;
+static int guest_read_status;
+static uint64_t guest_actual, guest_requested, guest_destination;
+static uint32_t guest_operation;
+static int64_t guest_offset;
+static int guest_metadata_control;
+static const void* guest_metadata_start;
+static size_t guest_metadata_size;
+static long guest_metadata_limit = -1;
+static const struct iovec* guest_expected_vectors;
+static size_t guest_expected_count;
+static struct iovec* guest_mutate_vectors;
+static int guest_wire_valid;
+static int guest_allocation_error, guest_live_mappings;
 
 static void check(int condition, const char* label)
 {
@@ -64,6 +79,8 @@ static void check(int condition, const char* label)
 
 long linux_syscall(long a1, long a2, long a3, long a4, long a5, long a6, int number)
 {
+    if (guest_metadata_control && number == SYS_mmap && guest_allocation_error)
+        return -guest_allocation_error;
     if (number == SYS_close)
         ++close_calls;
     if (number == SYS_read || number == SYS_pread64)
@@ -77,8 +94,22 @@ long linux_syscall(long a1, long a2, long a3, long a4, long a5, long a6, int num
         ++input_memory_calls;
         if (input_memory_error)
             return -input_memory_error;
+        if (guest_metadata_control) {
+            const struct iovec* local = (const void*)a2;
+            const struct iovec* remote = (const void*)a4;
+            if (a3 != 1 || a5 != 1 || remote->iov_base != guest_metadata_start ||
+                remote->iov_len > guest_metadata_size || local->iov_len != remote->iov_len) return -EFAULT;
+            size_t count = remote->iov_len;
+            if (guest_metadata_limit >= 0 && count > (size_t)guest_metadata_limit) count = (size_t)guest_metadata_limit;
+            memcpy(local->iov_base, remote->iov_base, count);
+            return (long)count;
+        }
     }
     long result = syscall(number, a1, a2, a3, a4, a5, a6);
+    if (guest_metadata_control && result >= 0) {
+        if (number == SYS_mmap) ++guest_live_mappings;
+        if (number == SYS_munmap) --guest_live_mappings;
+    }
     return result < 0 ? -errno : result;
 }
 
@@ -263,6 +294,58 @@ int dserver_rpc_readonly_filesystem_read_at(int fd, uint64_t offset, uint32_t co
     uint32_t* actual, uint8_t* data)
 {
     return read_reply(fd, offset, count, actual, data, 0);
+}
+
+/* Protocol-only delivery peer: no bytes or reported client count are used to
+ * implement a public read here. The real Server provider has separate tests. */
+int dserver_rpc_readonly_filesystem_read_guest(int fd, uint64_t destination, uint64_t requested,
+    uint32_t operation, int64_t offset, uint64_t* actual)
+{
+    ++guest_scalar_calls;
+    if (!lookup(fd)) return -EBADF;
+    guest_destination = destination; guest_requested = requested;
+    guest_operation = operation; guest_offset = offset;
+    if (guest_read_status) return guest_read_status;
+    *actual = guest_actual; return 0;
+}
+
+static uint64_t load_little_u64(const uint8_t* bytes)
+{
+    uint64_t value = 0;
+    for (unsigned index = 0; index < 8; ++index) value |= (uint64_t)bytes[index] << (index * 8);
+    return value;
+}
+
+int dserver_rpc_readonly_filesystem_readv_guest(int fd, uint32_t operation, int64_t offset,
+    uint32_t count, uint32_t size0, const uint8_t* slice0, uint32_t size1, const uint8_t* slice1,
+    uint32_t size2, const uint8_t* slice2, uint32_t size3, const uint8_t* slice3, uint64_t* actual)
+{
+    ++guest_vector_calls;
+    if (!lookup(fd)) return -EBADF;
+    if (guest_mutate_vectors) {
+        guest_mutate_vectors[0] = (struct iovec){ (void*)1, 99 };
+        guest_mutate_vectors = NULL;
+    }
+    guest_operation = operation; guest_offset = offset;
+    const uint32_t sizes[4] = { size0, size1, size2, size3 };
+    const uint8_t* slices[4] = { slice0, slice1, slice2, slice3 };
+    guest_wire_valid = count == guest_expected_count;
+    for (unsigned slice = 0; slice < 4; ++slice) {
+        size_t first = (size_t)slice * 256;
+        size_t entries = count > first ? count - first : 0;
+        if (entries > 256) entries = 256;
+        if (sizes[slice] != entries * 16 || (!slices[slice] && entries)) {
+            guest_wire_valid = 0; continue;
+        }
+        for (size_t entry = 0; entry < entries; ++entry) {
+            const struct iovec* wanted = &guest_expected_vectors[first + entry];
+            const uint8_t* tuple = slices[slice] + entry * 16;
+            if (load_little_u64(tuple) != (uint64_t)(uintptr_t)wanted->iov_base ||
+                load_little_u64(tuple + 8) != wanted->iov_len) guest_wire_valid = 0;
+        }
+    }
+    if (guest_read_status) return guest_read_status;
+    *actual = guest_actual; return 0;
 }
 
 int dserver_rpc_readonly_filesystem_seek(int fd, int64_t displacement, uint32_t origin, uint64_t* offset)
@@ -1471,11 +1554,158 @@ static void owned_pipe_controls(void)
     capabilities = DSERVER_READONLY_FILESYSTEM_CAPABILITIES;
 }
 
+static void guest_read_controls(void)
+{
+    struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+    struct darling_readonly_metadata metadata;
+    capabilities = DSERVER_READONLY_FILESYSTEM_DELIVERY_CAPABILITIES;
+    check(darling_readonly_open_absolute("/object", 7, &operand, &metadata) == 0,
+        "guest-delivery controls own an admitted regular lease");
+    char destination[16] = {0};
+    guest_actual = 131089;
+    unsigned old_reads = read_calls, native_reads = native_read_calls;
+    check(darling_readonly_read_guest(&operand, destination, 131089,
+        DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL, 0) == 131089 &&
+        guest_requested == 131089 && guest_destination == (uint64_t)(uintptr_t)destination &&
+        guest_operation == DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL && !guest_offset &&
+        read_calls == old_reads && native_read_calls == native_reads,
+        "one negotiated delivery request preserves counts beyond the private 4096-byte reply limit");
+    guest_actual = (uint64_t)INT_MAX + 17;
+    check(darling_readonly_read_guest(&operand, destination, (size_t)guest_actual,
+        DSERVER_READONLY_FILESYSTEM_READ_POSITIONAL, 9) == (long)guest_actual &&
+        guest_operation == DSERVER_READONLY_FILESYSTEM_READ_POSITIONAL && guest_offset == 9,
+        "positional delivery transports and returns full-width byte counts");
+    unsigned before = guest_scalar_calls;
+    capabilities = DSERVER_READONLY_FILESYSTEM_CAPABILITIES;
+    check(darling_readonly_read_guest(&operand, NULL, 0,
+        DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL, 0) == -EOPNOTSUPP && guest_scalar_calls == before,
+        "an older peer refuses even zero delivery before the appended RPC");
+    capabilities = DSERVER_READONLY_FILESYSTEM_DELIVERY_CAPABILITIES;
+    check(darling_readonly_read_guest(&operand, destination, (size_t)LONG_MAX + 1,
+        DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL, 0) == -EINVAL &&
+        darling_readonly_read_guest(&operand, destination, 1, 7, 0) == -EINVAL &&
+        darling_readonly_read_guest(&operand, destination, 1,
+            DSERVER_READONLY_FILESYSTEM_READ_POSITIONAL, -1) == -EINVAL &&
+        darling_readonly_read_guest(&operand, destination, 1,
+            DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL, 1) == -EINVAL && guest_scalar_calls == before,
+        "invalid count mode and offsets are refused before delivery");
+    check(darling_readonly_read_guest(&operand, (void*)(UINTPTR_MAX - 1), 4,
+        DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL, 0) == -EFAULT && guest_scalar_calls == before,
+        "wrapped scalar address ranges are refused without a delivery call");
+    guest_actual = 0;
+    check(darling_readonly_read_guest(&operand, NULL, 0,
+        DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL, 0) == 0 && guest_scalar_calls == before + 1,
+        "zero delivery sends the admitted operation without local destination access");
+    guest_actual = 3;
+    check(darling_readonly_read_guest(&operand, destination, 8,
+        DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL, 0) == 3,
+        "the actual positive delivery prefix is the public adapter result");
+    guest_actual = 9;
+    check(darling_readonly_read_guest(&operand, destination, 8,
+        DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL, 0) == -EBADMSG,
+        "a scalar actual count beyond the request is malformed");
+    guest_read_status = 1;
+    check(darling_readonly_read_guest(&operand, destination, 8,
+        DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL, 0) == -EBADMSG,
+        "an unexpected positive delivery transport status is malformed");
+    guest_read_status = -EINTR; before = guest_scalar_calls;
+    check(darling_readonly_read_guest(&operand, destination, 8,
+        DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL, 0) == -EINTR && guest_scalar_calls == before + 1,
+        "an interrupted delivery is not retried or switched to the old reply-copy path");
+    guest_read_status = 0;
+
+    const size_t maximum = DSERVER_READONLY_FILESYSTEM_IOV_MAX;
+    struct iovec* vectors = calloc(maximum, sizeof(*vectors));
+    struct iovec* snapshot = calloc(maximum, sizeof(*snapshot));
+    uint8_t* storage = malloc(maximum * 128);
+    if (!vectors || !snapshot || !storage) abort();
+    for (size_t index = 0; index < maximum; ++index)
+        vectors[index] = (struct iovec){ storage + index * 128, 128 };
+    memcpy(snapshot, vectors, maximum * sizeof(*vectors));
+    guest_metadata_control = 1; guest_metadata_start = vectors;
+    guest_metadata_size = maximum * sizeof(*vectors);
+    guest_expected_vectors = snapshot;
+    guest_allocation_error = ENOMEM;
+    before = guest_vector_calls; unsigned allocation_copies = input_memory_calls;
+    check(darling_readonly_readv_guest(&operand, vectors, maximum,
+        DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL, 0) == -ENOMEM &&
+        guest_vector_calls == before && input_memory_calls == allocation_copies && !guest_live_mappings,
+        "owned metadata allocation failure precedes capture and delivery");
+    guest_allocation_error = 0;
+    const size_t boundaries[] = { 1, 255, 256, 257, 768, 1023, 1024 };
+    for (size_t index = 0; index < sizeof(boundaries) / sizeof(boundaries[0]); ++index) {
+        guest_expected_count = boundaries[index]; guest_actual = guest_expected_count * 128;
+        before = guest_vector_calls; unsigned copies = input_memory_calls;
+        check(darling_readonly_readv_guest(&operand, vectors, guest_expected_count,
+            DSERVER_READONLY_FILESYSTEM_READ_POSITIONAL, 7) == (long)guest_actual &&
+            guest_wire_valid && guest_vector_calls == before + 1 && input_memory_calls == copies + 1 &&
+            guest_operation == DSERVER_READONLY_FILESYSTEM_READ_POSITIONAL && guest_offset == 7,
+            "public vector slice boundary uses one complete snapshot and one canonical RPC");
+    }
+    guest_expected_count = 1024; guest_actual = maximum * 128; guest_mutate_vectors = vectors;
+    check(darling_readonly_readv_guest(&operand, vectors, maximum,
+        DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL, 0) == (long)guest_actual && guest_wire_valid &&
+        vectors[0].iov_base == (void*)1,
+        "changing caller metadata during transport cannot change the captured vector request");
+    memcpy(vectors, snapshot, maximum * sizeof(*vectors));
+    guest_expected_count = 0; guest_actual = 0;
+    unsigned copies = input_memory_calls;
+    check(darling_readonly_readv_guest(&operand, NULL, 0,
+        DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL, 0) == 0 && guest_wire_valid && input_memory_calls == copies,
+        "zero vectors carry four empty canonical slices without reading a metadata pointer");
+    before = guest_vector_calls;
+    check(darling_readonly_readv_guest(&operand, vectors, maximum + 1,
+        DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL, 0) == -EINVAL && guest_vector_calls == before &&
+        input_memory_calls == copies, "vector counts beyond the public maximum fail before metadata capture");
+    guest_metadata_limit = (long)sizeof(*vectors) - 1;
+    check(darling_readonly_readv_guest(&operand, vectors, 1,
+        DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL, 0) == -EFAULT && guest_vector_calls == before,
+        "a positive short metadata copy fails before any file-data operation");
+    guest_metadata_limit = -1;
+    check(darling_readonly_readv_guest(&operand, (void*)1, 1,
+        DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL, 0) == -EFAULT && guest_vector_calls == before,
+        "inaccessible vector metadata sends no data operation");
+    vectors[0] = (struct iovec){ NULL, (size_t)LONG_MAX };
+    vectors[1] = (struct iovec){ NULL, 1 };
+    check(darling_readonly_readv_guest(&operand, vectors, 2,
+        DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL, 0) == -EINVAL && guest_vector_calls == before,
+        "the aggregate vector length must fit the guest ssize_t range");
+    vectors[0] = (struct iovec){ (void*)UINTPTR_MAX, 2 };
+    check(darling_readonly_readv_guest(&operand, vectors, 1,
+        DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL, 0) == -EFAULT && guest_vector_calls == before,
+        "wrapped vector destination ranges are refused before delivery");
+    memcpy(vectors, snapshot, maximum * sizeof(*vectors));
+    guest_expected_count = 1; guest_actual = 129;
+    check(darling_readonly_readv_guest(&operand, vectors, 1,
+        DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL, 0) == -EBADMSG,
+        "a vector actual count cannot exceed its captured aggregate");
+    guest_actual = 4;
+    check(darling_readonly_readv_guest(&operand, vectors, 1,
+        DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL, 0) == 4,
+        "a short vector delivery preserves the actual aggregate prefix");
+    guest_read_status = -ESTALE; before = guest_vector_calls;
+    check(darling_readonly_readv_guest(&operand, vectors, 1,
+        DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL, 0) == -ESTALE && guest_vector_calls == before + 1,
+        "vector transport refusal is terminal without replay");
+    guest_read_status = 0;
+    check(!guest_live_mappings, "every completed or refused vector path releases its owned native mapping");
+    guest_metadata_control = 0; guest_expected_vectors = NULL;
+    free(vectors); free(snapshot); free(storage);
+    darling_readonly_release(&operand);
+    capabilities = DSERVER_READONLY_FILESYSTEM_CAPABILITIES;
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--owned-pipe")) {
         owned_pipe_controls();
         printf("typed pipe adapter: %u checks, %u failures\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--guest-read")) {
+        guest_read_controls();
+        for (unsigned index = 0; index < lease_count; ++index) close(leases[index].reader);
+        printf("guest delivery adapter: %u checks, %u failures\n", checks, failures);
         return failures ? 1 : 0;
     }
     native_controls();
@@ -1492,6 +1722,7 @@ int main(int argc, char** argv)
     cwd_controls();
     open_dispatch_controls();
     owned_pipe_controls();
+    guest_read_controls();
     for (unsigned index = 0; index < lease_count; ++index)
         close(leases[index].reader);
     printf("dormant readonly adapter: %u checks, %u failures\n", checks, failures);

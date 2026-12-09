@@ -12,6 +12,7 @@
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/conversion/fcntl/fcntl.h>
 #include <darling/emulation/conversion/errno.h>
+#include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/fdpath.h>
@@ -426,6 +427,22 @@ static long native_fcntl_callback(int descriptor, void* opaque)
 	return native_fcntl_common(descriptor, context->state_fd, context->command,
 		context->argument, context->cancelable);
 }
+#if defined(DARLING_TEST_PUBLIC_FILE_READ)
+static long managed_fcntl_callback(const struct darling_readonly_operand* operand, void* opaque)
+{
+	struct fcntl_context* context = opaque;
+	if (context->command == F_GETFL) {
+		int flags = 0;
+		int error = darling_readonly_get_status_flags(operand, &flags);
+		return error ? errno_linux_to_bsd(error) : flags;
+	}
+	if (context->command == F_SETFL)
+		return context->argument < INT_MIN || context->argument > INT_MAX ?
+			errno_linux_to_bsd(-LINUX_EINVAL) :
+			errno_linux_to_bsd(darling_readonly_set_status_flags(operand, (int)context->argument));
+	return errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+}
+#endif
 #endif
 
 static long sys_fcntl_common(int fd, int cmd, long arg, bool cancelable)
@@ -441,7 +458,12 @@ static long sys_fcntl_common(int fd, int cmd, long arg, bool cancelable)
 		case F_DUPFD_CLOEXEC: operation = DARLING_OWNED_PIPE_DUP_CLOEXEC; break;
 	}
 	struct fcntl_context context = { fd, cmd, arg, cancelable };
+#if defined(DARLING_TEST_PUBLIC_FILE_READ)
+	return darling_owned_descriptor_dispatch_bsd(fd, operation, arg,
+		native_fcntl_callback, managed_fcntl_callback, &context);
+#else
 	return darling_owned_pipe_dispatch_bsd(fd, operation, arg, native_fcntl_callback, &context);
+#endif
 #elif defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
 	enum darling_readonly_fd_operation operation = DARLING_READONLY_FD_NATIVE_ONLY;
 	switch (cmd) {

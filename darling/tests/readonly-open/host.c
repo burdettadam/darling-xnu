@@ -2,6 +2,7 @@
  * fixtures. Native descriptor and close operations use owned Linux objects. */
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -49,13 +50,23 @@ static uint32_t namespace_route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
 static uint32_t descriptor_route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
 static uint32_t final_policy;
 static int route_error, open_error, capture_error, acquire_error, descriptor_limit = -1;
-static int last_received = -1, last_captured = -1, readers[64], reader_count, recorded_flags;
+static int last_received = -1, last_captured = -1, readers[64], reader_count;
 static char captured_path[4096];
 static char* mutate_path;
 static int bpf_expected = -1, bpf_observed = -1;
-static uint64_t position;
 static int cancellation;
 static long copy_limit = -1;
+static uint64_t reader_positions[64];
+#if defined(DARLING_TEST_PUBLIC_FILE_READ) && !defined(VARIANT_DYLD)
+static int reader_flags[64];
+#else
+static uint64_t position;
+static int recorded_flags;
+#endif
+static unsigned guest_read_calls, guest_vector_calls;
+static int guest_read_error;
+static long guest_read_limit = -1, guest_read_override = -1;
+#define REGULAR_SIZE 8197U
 _libkernel_functions_t _libkernel_functions;
 volatile int bpf_device_fd_count;
 
@@ -184,6 +195,16 @@ int darling_readonly_acquire_dispatch(int fd, struct darling_readonly_operand* o
 int darling_readonly_acquire(int fd, struct darling_readonly_operand* operand)
 { return darling_readonly_acquire_dispatch(fd, operand); }
 
+static int regular_index(int fd)
+{
+    struct linux_stat wanted, candidate;
+    if (syscall(SYS_fstat, fd, &wanted) || (fcntl(fd, F_GETFL) & O_ACCMODE) != O_WRONLY) return -1;
+    for (int index = 0; index < reader_count; ++index)
+        if (!syscall(SYS_fstat, readers[index], &candidate) &&
+            wanted.st_dev == candidate.st_dev && wanted.st_ino == candidate.st_ino) return index;
+    return -1;
+}
+
 static struct { uint64_t device, inode; } owned_pipes[4];
 static unsigned owned_pipe_count;
 #if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
@@ -202,6 +223,11 @@ int darling_readonly_classify_owned_pipe(int fd, uint32_t* route, uint32_t* acce
     int flags = fcntl(fd, F_GETFL);
     if (flags < 0 || syscall(SYS_fstat, fd, &status)) return -errno;
     if ((flags & O_PATH) || !S_ISFIFO(status.st_mode)) return -EOPNOTSUPP;
+#if defined(DARLING_TEST_PUBLIC_FILE_READ) && !defined(VARIANT_DYLD)
+    if (regular_index(fd) >= 0) {
+        *route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED; *access = 0; return 0;
+    }
+#endif
     for (unsigned i = 0; i < owned_pipe_count; ++i) {
         if (owned_pipes[i].device == status.st_dev && owned_pipes[i].inode == status.st_ino) {
             *route = DSERVER_READONLY_FILESYSTEM_ROUTE_OWNED_PIPE;
@@ -230,6 +256,9 @@ int darling_readonly_regular_stat(const struct darling_readonly_operand* operand
     *output = (struct darling_recorded_regular_stat){ .present = DARLING_RECORDED_STAT_BASE,
         .device = 301, .inode = 25, .links = 1, .size = 42, .blocks512 = 8, .block_size = 4096,
         .uid = 701, .gid = 702, .permissions = 0400, .generation = 57 };
+#if defined(DARLING_TEST_PUBLIC_FILE_READ) && !defined(VARIANT_DYLD)
+    output->size = REGULAR_SIZE;
+#endif
     return 0;
 }
 void darling_readonly_release(struct darling_readonly_operand* operand)
@@ -239,15 +268,81 @@ void darling_readonly_release(struct darling_readonly_operand* operand)
     operand->fd = -1; operand->route = UINT32_MAX;
 }
 int darling_readonly_get_status_flags(const struct darling_readonly_operand* operand, int* output)
-{ *output = recorded_flags; return 0; }
+{
+#if defined(DARLING_TEST_PUBLIC_FILE_READ) && !defined(VARIANT_DYLD)
+    int index = regular_index(operand->fd);
+    if (index < 0) return -EBADF;
+    *output = reader_flags[index]; return 0;
+#else
+    *output = recorded_flags; return 0;
+#endif
+}
 int darling_readonly_set_status_flags(const struct darling_readonly_operand* operand, int flags)
-{ if (flags & ~BSD_O_APPEND) return -EOPNOTSUPP; recorded_flags = flags; return 0; }
+{
+    if (flags & ~BSD_O_APPEND) return -EOPNOTSUPP;
+#if defined(DARLING_TEST_PUBLIC_FILE_READ) && !defined(VARIANT_DYLD)
+    int index = regular_index(operand->fd);
+    if (index < 0) return -EBADF;
+    reader_flags[index] = flags;
+#else
+    recorded_flags = flags;
+#endif
+    return 0;
+}
 int darling_readonly_seek(const struct darling_readonly_operand* operand, int64_t offset, int origin, uint64_t* result)
 {
     if (origin < 0 || origin > 2 || offset < 0) return -EINVAL;
+#if defined(DARLING_TEST_PUBLIC_FILE_READ) && !defined(VARIANT_DYLD)
+    int index = regular_index(operand->fd);
+    if (index < 0) return -EBADF;
+    reader_positions[index] = (origin == 1 ? reader_positions[index] : origin == 2 ? REGULAR_SIZE : 0) + (uint64_t)offset;
+    *result = reader_positions[index]; return 0;
+#else
     position = origin == 1 ? position + (uint64_t)offset : (uint64_t)offset; *result = position; return 0;
+#endif
 }
-#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
+
+/* Controlled delivery adapter results, independent of the native pipe bytes.
+ * These seams test wrapper routing/width; the real RPC and owner are tested
+ * separately. All destinations used here are owned host fixture storage. */
+static long fixture_read(const struct darling_readonly_operand* operand, void* output,
+    size_t count, uint32_t operation, int64_t offset)
+{
+    int index = regular_index(operand->fd);
+    if (index < 0) return -EBADF;
+    if (offset < 0) return -EINVAL;
+    if (guest_read_error) return guest_read_error;
+    if (guest_read_override >= 0) return guest_read_override;
+    uint64_t start = operation == DSERVER_READONLY_FILESYSTEM_READ_POSITIONAL ? (uint64_t)offset : reader_positions[index];
+    size_t amount = start < REGULAR_SIZE ? REGULAR_SIZE - (size_t)start : 0;
+    if (amount > count) amount = count;
+    if (guest_read_limit >= 0 && amount > (size_t)guest_read_limit) amount = (size_t)guest_read_limit;
+    for (size_t byte = 0; byte < amount; ++byte) ((char*)output)[byte] = (char)('a' + (start + byte) % 26);
+    if (operation == DSERVER_READONLY_FILESYSTEM_READ_SEQUENTIAL) reader_positions[index] += amount;
+    return (long)amount;
+}
+long darling_readonly_read_guest(const struct darling_readonly_operand* operand, void* output,
+    size_t count, uint32_t operation, int64_t offset)
+{
+    ++guest_read_calls;
+    return fixture_read(operand, output, count, operation, offset);
+}
+long darling_readonly_readv_guest(const struct darling_readonly_operand* operand,
+    const struct iovec* vectors, size_t count, uint32_t operation, int64_t offset)
+{
+    ++guest_vector_calls;
+    if (guest_read_override >= 0) return guest_read_override;
+    long total = 0;
+    for (size_t index = 0; index < count; ++index) {
+        long result = fixture_read(operand, vectors[index].iov_base, vectors[index].iov_len,
+            operation, operation == DSERVER_READONLY_FILESYSTEM_READ_POSITIONAL ? offset + total : 0);
+        if (result < 0) return total ? total : result;
+        total += result;
+        if ((size_t)result != vectors[index].iov_len) break;
+    }
+    return total;
+}
+#if defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
 static long native_error(int fd, void* context) { return -62; }
 #endif
 
@@ -425,6 +520,118 @@ static void startup_pipe_controls(int regular)
 }
 #endif
 
+#if defined(DARLING_TEST_PUBLIC_FILE_READ) && !defined(VARIANT_DYLD)
+static void regular_file_controls(int native)
+{
+    namespace_route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
+    int file = (int)sys_open_nocancel("regular", BSD_O_RDONLY, 0);
+    check(file >= 0 && fcntl(file, F_GETFD) == 0,
+        "plain read-only open publishes an alias without silently retaining CLOEXEC");
+    int separate = (int)sys_openat_nocancel(-17, "/regular", BSD_O_CLOEXEC | BSD_O_NOFOLLOW, 0);
+    check(separate >= 0 && fcntl(separate, F_GETFD) == FD_CLOEXEC &&
+        final_policy == DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT,
+        "CLOEXEC NOFOLLOW and absolute openat retain the requested contract");
+    unsigned before = opens;
+    check(sys_open_nocancel("regular", BSD_O_WRONLY, 0) == bsd(-EOPNOTSUPP) &&
+        sys_open_nocancel("regular", BSD_O_CREAT, 0600) == bsd(-EOPNOTSUPP) &&
+        sys_openat_nocancel(native, "regular", 0, 0) == bsd(-EOPNOTSUPP) && opens == before,
+        "unsupported access flags and numeric relative directory inputs create no lease");
+    struct stat narrow;
+    darling_stat64_t wide;
+    check(sys_fstat(file, &narrow) == 0 && sys_fstat64(file, &wide) == 0 &&
+        S_ISREG(narrow.st_mode) && S_ISREG(wide.st_mode) && narrow.st_dev == 301 &&
+        wide.st_dev == 301 && narrow.st_size == REGULAR_SIZE && wide.st_size == REGULAR_SIZE,
+        "both regular stat layouts use recorded metadata instead of inert pipe metadata");
+    copy_limit = 16;
+    check(sys_fstat64(file, &wide) == bsd(-EFAULT), "regular metadata retains counted output failure");
+    copy_limit = -1;
+
+    char large[REGULAR_SIZE + 3], bytes[16] = {0};
+    check(sys_read_nocancel(file, large, 8193) == 8193 && large[0] == 'a' &&
+        large[4096] == (char)('a' + 4096 % 26) && large[8192] == (char)('a' + 8192 % 26) &&
+        sys_lseek(file, 0, SEEK_CUR) == 8193,
+        "regular scalar read passes requests larger than the old private limit");
+    check(sys_read_nocancel(file, bytes, sizeof(bytes)) == 4 &&
+        sys_read_nocancel(file, (void*)1, 1) == 0 && sys_read_nocancel(file, NULL, 0) == 0 &&
+        sys_pread_nocancel(file, NULL, 0, 0) == 0 && sys_readv_nocancel(file, NULL, 0) == 0,
+        "short EOF and zero reads use delivered results without touching empty destinations");
+    check(sys_lseek(separate, 0, SEEK_CUR) == 0, "independent opens retain distinct logical cursors");
+    int expected = dup(file);
+    if (expected < 0 || close(expected)) abort();
+    int alias = (int)sys_dup(file);
+    int cloexec = (int)sys_fcntl_nocancel(alias, 67, 32);
+    check(alias == expected && fcntl(alias, F_GETFD) == 0 && cloexec >= 32 &&
+        fcntl(cloexec, F_GETFD) == FD_CLOEXEC,
+        "regular dup and CLOEXEC duplication transfer the single lowest-slot capture");
+    check(one_free_slot(alias, -1) && one_free_slot(alias, F_DUPFD) && one_free_slot(alias, 67),
+        "regular alias duplication succeeds with one descriptor slot available");
+    check(sys_lseek(file, 6, SEEK_SET) == 6 && sys_read_nocancel(alias, bytes, 5) == 5 &&
+        !memcmp(bytes, "ghijk", 5) && sys_lseek(cloexec, 0, SEEK_CUR) == 11,
+        "sequential reads through aliases advance the one logical cursor");
+    check(sys_pread_nocancel(alias, bytes, 4, 2) == 4 && !memcmp(bytes, "cdef", 4) &&
+        sys_lseek(file, 0, SEEK_CUR) == 11 && sys_pread_nocancel(alias, bytes, 1, -1) == bsd(-EINVAL),
+        "positional reads preserve the shared cursor and reject negative offsets");
+    struct iovec vectors[2] = { { bytes, 2 }, { bytes + 2, 3 } };
+    before = guest_vector_calls;
+    check(sys_readv_nocancel(alias, vectors, 2) == 5 && !memcmp(bytes, "lmnop", 5) &&
+        guest_vector_calls == before + 1 && sys_lseek(file, 0, SEEK_CUR) == 16,
+        "vector read enters one delivery adapter and advances its returned aggregate");
+    check(sys_preadv_nocancel(alias, vectors, 2, 1) == 5 && !memcmp(bytes, "bcdef", 5) &&
+        sys_lseek(file, 0, SEEK_CUR) == 16,
+        "positional vector read uses its explicit offset without changing the cursor");
+    guest_read_error = -EFAULT;
+    check(sys_read_nocancel(alias, bytes, 8) == bsd(-EFAULT) && sys_lseek(file, 0, SEEK_CUR) == 16,
+        "a delivered error is converted once without a native data fallback");
+    guest_read_error = 0; guest_read_limit = 3;
+    check(sys_read_nocancel(alias, bytes, 8) == 3 && sys_lseek(file, 0, SEEK_CUR) == 19,
+        "a positive delivered prefix remains the public return count");
+    guest_read_limit = -1;
+    guest_read_override = (long)INT_MAX + 17;
+    vectors[0].iov_len = (size_t)guest_read_override;
+    check(sys_read_nocancel(alias, bytes, (size_t)guest_read_override) == guest_read_override &&
+        sys_pread_nocancel(alias, bytes, (size_t)guest_read_override, 0) == guest_read_override &&
+        sys_readv_nocancel(alias, vectors, 1) == guest_read_override &&
+        sys_preadv_nocancel(alias, vectors, 1, 0) == guest_read_override,
+        "all four public regular read results retain ssize_t width instead of errno's int width");
+    guest_read_override = -1; vectors[0].iov_len = 2;
+    before = native_calls;
+    check(sys_write_nocancel(alias, "x", 1) == bsd(-EBADF) &&
+        sys_writev_nocancel(alias, vectors, 1) == bsd(-EBADF) &&
+        sys_pwrite_nocancel(alias, "x", 1, 0) == bsd(-EBADF) &&
+        sys_pwritev_nocancel(alias, vectors, 1, 0) == bsd(-EBADF) && native_calls == before,
+        "read-only regular aliases reject every write family without touching the inert pipe");
+    check(sys_fcntl_nocancel(file, F_GETFL, 0) == BSD_O_RDONLY &&
+        sys_fcntl_nocancel(alias, F_SETFL, BSD_O_APPEND) == 0 &&
+        sys_fcntl_nocancel(file, F_GETFL, 0) == BSD_O_APPEND &&
+        sys_fcntl_nocancel(cloexec, F_SETFL, 0) == 0,
+        "regular access and supported status flags come from the shared logical description");
+    check(sys_fcntl_nocancel(alias, F_SETFD, FD_CLOEXEC) == 0 &&
+        sys_dup2(alias, alias) == alias && fcntl(alias, F_GETFD) == FD_CLOEXEC &&
+        sys_fcntl_nocancel(alias, F_SETFD, 0) == 0 && fcntl(cloexec, F_GETFD) == FD_CLOEXEC &&
+        sys_fcntl_nocancel(alias, F_SETFD, 8) == bsd(-EINVAL),
+        "regular slot flags remain independent and same-slot dup2 preserves them");
+    int target = dup(native);
+    if (target < 0) abort();
+    check(sys_dup2(alias, target) == target && fcntl(target, F_GETFD) == 0 &&
+        sys_fstat64(target, &wide) == 0 && wide.st_dev == 301,
+        "regular dup2 replaces an occupied destination and clears its CLOEXEC flag");
+    int free_slot = dup(alias);
+    if (free_slot < 0 || close(free_slot)) abort();
+    check(sys_dup2(alias, free_slot) == free_slot && fcntl(free_slot, F_GETFD) == 0,
+        "regular dup2 retains a capture that already occupies the free destination");
+    check(sys_close_nocancel(file) == 0 && sys_read_nocancel(alias, bytes, 1) == 1 &&
+        sys_lseek(target, 0, SEEK_CUR) == 20,
+        "closing the original regular descriptor preserves aliases and their shared cursor");
+    acquire_error = -ESTALE; before = guest_read_calls;
+    check(sys_read_nocancel(alias, bytes, 1) == bsd(-ESTALE) && guest_read_calls == before &&
+        fcntl(last_captured, F_GETFD) < 0, "failed regular admission closes the capture before delivery");
+    acquire_error = 0;
+    check(sys_close_nocancel(alias) == 0 && sys_close_nocancel(cloexec) == 0 &&
+        sys_close_nocancel(target) == 0 && sys_close_nocancel(free_slot) == 0 &&
+        sys_close_nocancel(separate) == 0, "regular aliases use the existing native close lifecycle");
+}
+#endif
+
 int main(void)
 {
     int native = (int)syscall(SYS_memfd_create, "readonly-open-fixture", 1);
@@ -434,6 +641,9 @@ int main(void)
 #if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
     (void)vector;
     startup_pipe_controls(native);
+#if defined(DARLING_TEST_PUBLIC_FILE_READ)
+    regular_file_controls(native);
+#endif
 #elif defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
     char path[32] = "relative";
     mutate_path = path;

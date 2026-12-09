@@ -180,8 +180,10 @@ int darling_readonly_fstat64_dispatch(int fd, darling_stat64_t* output,
 	return result;
 }
 
+enum descriptor_stat_profile { STAT_OPEN, STAT_PIPE, STAT_FILES };
+
 static long fstat_dispatch_bsd(int fd, struct stat* output,
-	darling_native_stat_bsd_fn native_stat, int owned_pipe)
+	darling_native_stat_bsd_fn native_stat, enum descriptor_stat_profile profile)
 {
 	uint32_t route = UINT32_MAX;
 	int error = darling_readonly_file_route(&route);
@@ -192,22 +194,22 @@ static long fstat_dispatch_bsd(int fd, struct stat* output,
 	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
 		return errno_linux_to_bsd(-LINUX_EBADMSG);
 	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
-	error = owned_pipe ? darling_readonly_acquire_owned_pipe(fd, 0, &operand) :
+	error = profile != STAT_OPEN ? darling_readonly_acquire_owned_pipe(fd, 0, &operand) :
 		darling_readonly_acquire_dispatch(fd, &operand);
 	if (error)
 		return errno_linux_to_bsd(error);
 	long result;
-	if (!owned_pipe && operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED) {
+	if (profile != STAT_PIPE && operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED) {
 		result = errno_linux_to_bsd(darling_readonly_regular_stat_guest(&operand, output));
-	} else if ((!owned_pipe && operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE) ||
-		(owned_pipe && operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_OWNED_PIPE)) {
+	} else if ((profile == STAT_OPEN && operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE) ||
+		(profile != STAT_OPEN && operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_OWNED_PIPE)) {
 		struct stat candidate;
 		__builtin_memset(&candidate, 0, sizeof(candidate));
-		result = native_stat ? native_stat(operand.fd, owned_pipe ? operand.fd : fd, &candidate) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+		result = native_stat ? native_stat(operand.fd, profile != STAT_OPEN ? operand.fd : fd, &candidate) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
 		if (!result)
 			result = errno_linux_to_bsd(copy_stat(output, &candidate, sizeof(candidate)));
 	} else {
-		result = errno_linux_to_bsd(owned_pipe ? -LINUX_EOPNOTSUPP : -LINUX_EBADMSG);
+		result = errno_linux_to_bsd(profile == STAT_PIPE ? -LINUX_EOPNOTSUPP : -LINUX_EBADMSG);
 	}
 	darling_readonly_release(&operand);
 	return result;
@@ -216,17 +218,21 @@ static long fstat_dispatch_bsd(int fd, struct stat* output,
 long darling_readonly_fstat_open_dispatch_bsd(int fd, struct stat* output,
 	darling_native_stat_bsd_fn native_stat)
 {
-	return fstat_dispatch_bsd(fd, output, native_stat, 0);
+#if defined(DARLING_TEST_PUBLIC_FILE_READ) && !defined(VARIANT_DYLD)
+	return fstat_dispatch_bsd(fd, output, native_stat, STAT_FILES);
+#else
+	return fstat_dispatch_bsd(fd, output, native_stat, STAT_OPEN);
+#endif
 }
 
 long darling_owned_pipe_fstat_bsd(int fd, struct stat* output,
 	darling_native_stat_bsd_fn native_stat)
 {
-	return fstat_dispatch_bsd(fd, output, native_stat, 1);
+	return fstat_dispatch_bsd(fd, output, native_stat, STAT_PIPE);
 }
 
 static long fstat64_dispatch_bsd(int fd, darling_stat64_t* output,
-	darling_native_stat64_bsd_fn native_stat, int owned_pipe)
+	darling_native_stat64_bsd_fn native_stat, enum descriptor_stat_profile profile)
 {
 	uint32_t route = UINT32_MAX;
 	int error = darling_readonly_file_route(&route);
@@ -237,22 +243,22 @@ static long fstat64_dispatch_bsd(int fd, darling_stat64_t* output,
 	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
 		return errno_linux_to_bsd(-LINUX_EBADMSG);
 	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
-	error = owned_pipe ? darling_readonly_acquire_owned_pipe(fd, 0, &operand) :
+	error = profile != STAT_OPEN ? darling_readonly_acquire_owned_pipe(fd, 0, &operand) :
 		darling_readonly_acquire_dispatch(fd, &operand);
 	if (error)
 		return errno_linux_to_bsd(error);
 	long result;
-	if (!owned_pipe && operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED) {
+	if (profile != STAT_PIPE && operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED) {
 		result = errno_linux_to_bsd(darling_readonly_regular_stat64_guest(&operand, output));
-	} else if ((!owned_pipe && operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE) ||
-		(owned_pipe && operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_OWNED_PIPE)) {
+	} else if ((profile == STAT_OPEN && operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE) ||
+		(profile != STAT_OPEN && operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_OWNED_PIPE)) {
 		darling_stat64_t candidate;
 		__builtin_memset(&candidate, 0, sizeof(candidate));
-		result = native_stat ? native_stat(operand.fd, owned_pipe ? operand.fd : fd, &candidate) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+		result = native_stat ? native_stat(operand.fd, profile != STAT_OPEN ? operand.fd : fd, &candidate) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
 		if (!result)
 			result = errno_linux_to_bsd(copy_stat(output, &candidate, sizeof(candidate)));
 	} else {
-		result = errno_linux_to_bsd(owned_pipe ? -LINUX_EOPNOTSUPP : -LINUX_EBADMSG);
+		result = errno_linux_to_bsd(profile == STAT_PIPE ? -LINUX_EOPNOTSUPP : -LINUX_EBADMSG);
 	}
 	darling_readonly_release(&operand);
 	return result;
@@ -261,11 +267,15 @@ static long fstat64_dispatch_bsd(int fd, darling_stat64_t* output,
 long darling_readonly_fstat64_open_dispatch_bsd(int fd, darling_stat64_t* output,
 	darling_native_stat64_bsd_fn native_stat)
 {
-	return fstat64_dispatch_bsd(fd, output, native_stat, 0);
+#if defined(DARLING_TEST_PUBLIC_FILE_READ) && !defined(VARIANT_DYLD)
+	return fstat64_dispatch_bsd(fd, output, native_stat, STAT_FILES);
+#else
+	return fstat64_dispatch_bsd(fd, output, native_stat, STAT_OPEN);
+#endif
 }
 
 long darling_owned_pipe_fstat64_bsd(int fd, darling_stat64_t* output,
 	darling_native_stat64_bsd_fn native_stat)
 {
-	return fstat64_dispatch_bsd(fd, output, native_stat, 1);
+	return fstat64_dispatch_bsd(fd, output, native_stat, STAT_PIPE);
 }
