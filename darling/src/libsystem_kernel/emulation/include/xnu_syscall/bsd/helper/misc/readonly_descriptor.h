@@ -79,6 +79,20 @@ int darling_readonly_node_stat(const struct darling_readonly_operand* operand,
 	struct darling_recorded_path_stat* output);
 int darling_readonly_stat_at(int directory, const char* path, size_t length,
 	uint32_t final_symlink, struct darling_recorded_path_stat* output);
+/* Captured paths are internal bytes; only output is guest storage. Zero count
+ * still resolves the final link. A short output copy reports EFAULT, retaining
+ * any written prefix. No NUL is appended and no descriptor/cursor is changed.
+ * Counts above the representable signed result range are rejected before
+ * narrowing the otherwise bounded transport request. */
+long darling_readonly_readlink_path_guest(const char* path, size_t length, char* output, size_t count);
+long darling_readonly_readlink_at_guest(int directory, const char* path, size_t length,
+	char* output, size_t count);
+/* The explicit credential basis applies to traversal and final access. These
+ * queries do not mint a description or authorize a subsequent open/exec. */
+int darling_readonly_access_path(const char* path, size_t length, uint32_t mode,
+	uint32_t credential_basis, uint32_t final_symlink);
+int darling_readonly_access_at(int directory, const char* path, size_t length, uint32_t mode,
+	uint32_t credential_basis, uint32_t final_symlink);
 int darling_readonly_descriptor_cwd(int descriptor, uint32_t operation);
 /* Fetch and validate an authority-owned, NUL-terminated directory path before
  * counted delivery to the guest's MAXPATHLEN buffer. A short copy returns

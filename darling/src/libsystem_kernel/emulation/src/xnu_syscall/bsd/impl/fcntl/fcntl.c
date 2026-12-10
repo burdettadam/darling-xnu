@@ -50,7 +50,6 @@ int oflags_bsd_to_linux(int flags);
 int oflags_linux_to_bsd(int flags);
 
 extern int sprintf(char *str, const char *format, ...);
-long sys_readlink(const char* path, char* buf, unsigned long bsize);
 
 extern void kqueue_dup(int oldfd, int newfd);
 

@@ -435,6 +435,99 @@ int darling_readonly_open_node_at(int directory, const char* path, size_t length
 	return open_node(directory, 1, path, length, final_symlink, options, operand, metadata);
 }
 
+static long readlink_path(int directory, int anchored, const char* path, size_t length,
+	char* output, size_t count)
+{
+	int result = node_path_arguments(path, length);
+	if (result)
+		return result;
+	/* Public readlinkat uses size_t. The selected implementation rejects the
+	 * implementation-defined range above SSIZE_MAX; never narrow to int.
+	 * A zero count still asks the authority to validate the retained link.
+	 * See bsd/man/man2/readlink.2 and darling/tests/path-queries/README.md. */
+	if (count > (size_t)LONG_MAX)
+		return -LINUX_EINVAL;
+	anchored = anchored && path[0] != '/';
+	if (anchored && directory < 0)
+		return -LINUX_EBADF;
+	result = probe_required_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_PATH_QUERIES);
+	if (result)
+		return result;
+	uint32_t requested = count > DSERVER_READONLY_FILESYSTEM_READLINK_LIMIT ?
+		DSERVER_READONLY_FILESYSTEM_READLINK_LIMIT : (uint32_t)count;
+	uint32_t actual = UINT32_MAX;
+	uint8_t target[DSERVER_READONLY_FILESYSTEM_READLINK_LIMIT];
+	if (anchored)
+		result = dserver_rpc_readonly_filesystem_readlink_at(directory, (uint32_t)length,
+			(const uint8_t*)path, requested, &actual, target);
+	else
+		result = dserver_rpc_readonly_filesystem_readlink_path((uint32_t)length,
+			(const uint8_t*)path, requested, &actual, target);
+	if (result)
+		return result < 0 ? result : -LINUX_EBADMSG;
+	if (actual > requested)
+		return -LINUX_EBADMSG;
+	for (uint32_t index = 0; index < actual; ++index)
+		if (!target[index])
+			return -LINUX_EBADMSG;
+	if (!actual)
+		return 0;
+	long copied = darling_copyout_counted(output, target, actual);
+	if (copied < 0)
+		return copied;
+	return (size_t)copied == actual ? copied : -LINUX_EFAULT;
+}
+
+long darling_readonly_readlink_path_guest(const char* path, size_t length, char* output, size_t count)
+{
+	return readlink_path(-1, 0, path, length, output, count);
+}
+
+long darling_readonly_readlink_at_guest(int directory, const char* path, size_t length,
+	char* output, size_t count)
+{
+	return readlink_path(directory, 1, path, length, output, count);
+}
+
+static int access_path(int directory, int anchored, const char* path, size_t length,
+	uint32_t mode, uint32_t credential_basis, uint32_t final_symlink)
+{
+	int result = node_path_arguments(path, length);
+	if (result)
+		return result;
+	if ((mode & ~UINT32_C(7)) ||
+		(credential_basis != DSERVER_READONLY_FILESYSTEM_CREDENTIAL_REAL &&
+		 credential_basis != DSERVER_READONLY_FILESYSTEM_CREDENTIAL_EFFECTIVE) ||
+		(final_symlink != DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW &&
+		 final_symlink != DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN))
+		return -LINUX_EINVAL;
+	anchored = anchored && path[0] != '/';
+	if (anchored && directory < 0)
+		return -LINUX_EBADF;
+	result = probe_required_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_PATH_QUERIES);
+	if (result)
+		return result;
+	if (anchored)
+		result = dserver_rpc_readonly_filesystem_access_at(directory, (uint32_t)length,
+			(const uint8_t*)path, mode, credential_basis, final_symlink);
+	else
+		result = dserver_rpc_readonly_filesystem_access_path((uint32_t)length,
+			(const uint8_t*)path, mode, credential_basis, final_symlink);
+	return result <= 0 ? result : -LINUX_EBADMSG;
+}
+
+int darling_readonly_access_path(const char* path, size_t length, uint32_t mode,
+	uint32_t credential_basis, uint32_t final_symlink)
+{
+	return access_path(-1, 0, path, length, mode, credential_basis, final_symlink);
+}
+
+int darling_readonly_access_at(int directory, const char* path, size_t length, uint32_t mode,
+	uint32_t credential_basis, uint32_t final_symlink)
+{
+	return access_path(directory, 1, path, length, mode, credential_basis, final_symlink);
+}
+
 int darling_readonly_open_absolute_policy_guest(const char* path, size_t native_page_size,
 	uint32_t final_symlink, struct darling_readonly_operand* operand,
 	struct darling_readonly_metadata* metadata)

@@ -9,7 +9,13 @@
 #include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 
-long sys_faccessat(int fd, const char* filename, int amode, int flag)
+#if defined(DARLING_TEST_PUBLIC_PATH_QUERIES) && !defined(VARIANT_DYLD)
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_guest_path.h>
+#include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
+#define LINUX_SC_PAGESIZE 30
+#endif
+
+static long native_faccessat(int fd, const char* filename, int amode, int flag)
 {
 	int ret;
 
@@ -51,4 +57,14 @@ long sys_faccessat(int fd, const char* filename, int amode, int flag)
 		ret = errno_linux_to_bsd(ret);
 
 	return ret;
+}
+
+long sys_faccessat(int fd, const char* filename, int amode, int flag)
+{
+#if defined(DARLING_TEST_PUBLIC_PATH_QUERIES) && !defined(VARIANT_DYLD)
+	return darling_readonly_access_dispatch_bsd(fd, filename, native_sysconf(LINUX_SC_PAGESIZE),
+		amode, flag, native_faccessat);
+#else
+	return native_faccessat(fd, filename, amode, flag);
+#endif
 }

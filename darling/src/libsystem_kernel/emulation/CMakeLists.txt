@@ -140,6 +140,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/helper/misc/readonly_guest_open.c
 	src/xnu_syscall/bsd/helper/misc/readonly_guest_cwd.c
 	src/xnu_syscall/bsd/helper/misc/readonly_guest_file.c
+	src/xnu_syscall/bsd/helper/misc/readonly_guest_path.c
 	src/xnu_syscall/bsd/helper/misc/owned_pipe.c
 	src/xnu_syscall/bsd/helper/misc/posix_ipc_name.c
 	src/xnu_syscall/bsd/helper/misc/host_platform.c
@@ -460,6 +461,10 @@ option(DARLING_TEST_STARTUP_PIPE_STREAMS "Exercise admitted initial pipe streams
 option(DARLING_TEST_PUBLIC_FILE_READ "Exercise counted regular-file reads with admitted initial pipe streams" OFF)
 option(DARLING_TEST_PUBLIC_DIRECTORY "Exercise selected directory descriptions and descriptor-relative paths" OFF)
 option(DARLING_TEST_PUBLIC_ENUMERATION "Exercise selected filesystem metadata and directory enumeration" OFF)
+option(DARLING_TEST_PUBLIC_PATH_QUERIES "Exercise selected symlink text and explicit-credential access queries" OFF)
+if(DARLING_TEST_PUBLIC_PATH_QUERIES AND NOT DARLING_TEST_PUBLIC_ENUMERATION)
+	message(FATAL_ERROR "DARLING_TEST_PUBLIC_PATH_QUERIES requires the composed public enumeration profile")
+endif()
 if(DARLING_TEST_PUBLIC_ENUMERATION AND NOT DARLING_TEST_PUBLIC_DIRECTORY)
 	message(FATAL_ERROR "DARLING_TEST_PUBLIC_ENUMERATION requires the composed public directory profile")
 endif()
@@ -507,6 +512,9 @@ if(DARLING_TEST_PUBLIC_DIRECTORY)
 endif()
 if(DARLING_TEST_PUBLIC_ENUMERATION)
 	target_compile_definitions(emulation PRIVATE DARLING_TEST_PUBLIC_ENUMERATION=1)
+endif()
+if(DARLING_TEST_PUBLIC_PATH_QUERIES)
+	target_compile_definitions(emulation PRIVATE DARLING_TEST_PUBLIC_PATH_QUERIES=1)
 endif()
 set_target_properties(emulation_dyld PROPERTIES COMPILE_FLAGS "-ffunction-sections -DVARIANT_DYLD")
 add_dependencies(emulation rtsig_h generate_dserver_rpc_wrappers)
