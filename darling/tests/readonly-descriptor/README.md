@@ -391,3 +391,18 @@ Provenance: public Apple
 and [statfs](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/statfs.2.html)
 contracts, pinned public ABI widths and the explicit appended protocol. No
 external implementation or restricted source was copied.
+
+## Ordinary executable preparation
+
+`./run-host.sh /path/to/darlingserver cc exec-prepare` runs only the new
+preparation adapter controls. The new helper in the existing adapter receives real native
+descriptors from a controlled RPC peer and checks ownership, read-only access,
+all required memfd seals, actual size, bounded replies and cleanup on errors.
+This uses no guest-memory model and runs no executable. It does not establish
+server admission, exec checkout/completion, descriptor inheritance or a public
+`execve` route. The internal preparation helper leaves those existing gates
+unchanged and creates no attempt identity.
+
+The peer deliberately does not model image admission or Mach-O parsing; those
+belong to the Server. The checks follow the internal preparation protocol and
+the native descriptor/seal contract already used for retained image sources.

@@ -8,6 +8,7 @@
 #include <darling/emulation/conversion/fcntl/fcntl.h>
 #include <darling/emulation/conversion/fcntl/open.h>
 #include <darling/emulation/conversion/mman/duct_mman.h>
+#include <darling/emulation/conversion/stat/common.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darlingserver/rpc.h>
 
@@ -357,6 +358,70 @@ static int node_path_arguments(const char* path, size_t length)
 	for (size_t index = 0; index < length; ++index)
 		if (!path[index])
 			return -LINUX_EINVAL;
+	return 0;
+}
+
+int darling_readonly_prepare_exec(const char* path, size_t length,
+	int* image_fd, uint64_t* image_size)
+{
+	if (!image_fd || !image_size)
+		return -LINUX_EFAULT;
+	if (*image_fd != -1)
+		return -LINUX_EINVAL;
+	int result = node_path_arguments(path, length);
+	if (!result)
+		result = probe_required_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_EXEC_PREPARE);
+	if (result)
+		return result;
+	int received = -1;
+	uint64_t size = 0;
+	result = dserver_rpc_readonly_filesystem_prepare_exec((uint32_t)length,
+		(const uint8_t*)path, &received, &size);
+	if (result) {
+		if (received >= 0)
+			native_close(received);
+		return result < 0 ? result : -LINUX_EBADMSG;
+	}
+	if (received < 0)
+		return -LINUX_EBADMSG;
+	long flags = native_fcntl(received, LINUX_F_GETFD, 0);
+	if (flags < 0)
+		result = (int)flags;
+	else if (!(flags & FD_CLOEXEC))
+		result = -LINUX_EBADMSG;
+	if (!result) {
+		flags = native_fcntl(received, LINUX_F_GETFL, 0);
+		if (flags < 0)
+			result = (int)flags;
+		else if ((flags & (LINUX_O_WRONLY | LINUX_O_RDWR)) != LINUX_O_RDONLY)
+			result = -LINUX_EBADMSG;
+	}
+	struct linux_stat state;
+	if (!result) {
+#ifdef __NR_fstat64
+		result = (int)LINUX_SYSCALL(__NR_fstat64, received, &state);
+#else
+		result = (int)LINUX_SYSCALL(__NR_fstat, received, &state);
+#endif
+		if (!result && ((state.st_mode & 0170000) != 0100000 || state.st_size <= 0 ||
+			(uint64_t)state.st_size != size || size > DSERVER_READONLY_FILESYSTEM_EXEC_IMAGE_LIMIT))
+			result = -LINUX_EBADMSG;
+	}
+	if (!result) {
+		const int required = LINUX_F_SEAL_WRITE | LINUX_F_SEAL_GROW |
+			LINUX_F_SEAL_SHRINK | LINUX_F_SEAL_SEAL;
+		long seals = native_fcntl(received, LINUX_F_GET_SEALS, 0);
+		if (seals < 0)
+			result = (int)seals;
+		else if ((seals & required) != required)
+			result = -LINUX_EBADMSG;
+	}
+	if (result) {
+		native_close(received);
+		return result;
+	}
+	*image_fd = received;
+	*image_size = size;
 	return 0;
 }
 

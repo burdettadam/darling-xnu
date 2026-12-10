@@ -93,6 +93,14 @@ int darling_readonly_access_path(const char* path, size_t length, uint32_t mode,
 	uint32_t credential_basis, uint32_t final_symlink);
 int darling_readonly_access_at(int directory, const char* path, size_t length, uint32_t mode,
 	uint32_t credential_basis, uint32_t final_symlink);
+/* Prepare an ordinary executable's immutable bytes from an already captured
+ * selected pathname. The returned descriptor is an owned read-only, sealed,
+ * CLOEXEC source, not a managed data lease. Initialize *image_fd to -1; both
+ * outputs remain unchanged on failure. Preparation creates no exec attempt,
+ * changes no identity and does not enable the public execve route. The caller
+ * owns closing the descriptor or transferring it into a later exec contract. */
+int darling_readonly_prepare_exec(const char* path, size_t length,
+	int* image_fd, uint64_t* image_size);
 int darling_readonly_descriptor_cwd(int descriptor, uint32_t operation);
 /* Fetch and validate an authority-owned, NUL-terminated directory path before
  * counted delivery to the guest's MAXPATHLEN buffer. A short copy returns
