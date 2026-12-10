@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <errno.h>
+#include <string.h>
 
 #include <mach-o/loader.h>
 #include <mach-o/fat.h>
@@ -23,9 +24,14 @@
 #include <darling/emulation/common/bsdthread/per_thread_wd.h>
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
-#include <darling/emulation/xnu_syscall/bsd/impl/unistd/write.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/nofile_limit.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/host_platform.h>
+
+#if defined(DARLING_TEST_PUBLIC_PATH_QUERIES) && !defined(VARIANT_DYLD)
+#include <darling/emulation/common/user_memory.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
+#define LINUX_SC_PAGESIZE 30
+#endif
 
 #include <darlingserver/rpc.h>
 #include <darlingserver/exec-transition.h>
@@ -181,6 +187,11 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 	uint32_t exec_protocol_version = 0;
 	dserver_exec_transition_t exec_transition = {0, 0};
 	const char* path_to_exec = vc.path;
+	int fd = -1;
+	bool is_script = false;
+	bool is_macho = false;
+	bool selected_exec = false;
+	char shebang[256];
 	// referenced from the new environment until the execve below, so they
 	// must not be scoped to the block that fills them in
 	char mldr_lifetime_pipe_env[sizeof("__mldr_lifetime_pipe=") + DSERVER_EXEC_IMAGE_TEXT_SIZE] = { '\0' };
@@ -188,63 +199,118 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 	char mldr_exec_env[sizeof(DSERVER_EXEC_ENV_PREFIX) + DSERVER_EXEC_TRANSITION_TEXT_SIZE] = DSERVER_EXEC_ENV_PREFIX;
 	char mldr_image_env[sizeof(DSERVER_EXEC_IMAGE_ENV_PREFIX) + DSERVER_EXEC_IMAGE_TEXT_SIZE] = DSERVER_EXEC_IMAGE_ENV_PREFIX;
 	char android_ld_env[3 * 4096] = { '\0' };
+	char* mldr_root_env = NULL;
+
+#if defined(DARLING_TEST_PUBLIC_PATH_QUERIES) && !defined(VARIANT_DYLD)
+	uint32_t route = UINT32_MAX;
+	ret = darling_readonly_file_route(&route);
+	if (ret < 0)
+		return errno_linux_to_bsd(ret);
+	if (route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED) {
+		long path_length = darling_copyinstr(vc.path, fname, sizeof(vc.path),
+			(size_t)native_sysconf(LINUX_SC_PAGESIZE));
+		if (path_length < 0)
+			return errno_linux_to_bsd(path_length);
+		if (!path_length)
+			return -ENOENT;
+		ret = darling_readonly_exec_probe();
+		if (ret < 0)
+			return errno_linux_to_bsd(ret);
+		uint64_t image_size = 0;
+		ret = darling_readonly_prepare_exec(vc.path, (size_t)path_length, &fd, &image_size);
+		if (ret < 0)
+			return errno_linux_to_bsd(ret);
+		// Preparation admits only the ordinary, direct thin x86_64 image.
+		// Carry its sealed source through the existing loader handoff; neither
+		// pathname expansion nor a public descriptor read may reopen it.
+		selected_exec = true;
+		is_macho = true;
+	}
+#endif
 
 	ret = dserver_rpc_mldr_path(mldr_path, sizeof(mldr_path), &mldr_path_length, &exec_protocol_version);
 	if (ret < 0) {
+		if (fd >= 0) close_internal(fd);
 		return errno_linux_to_bsd(ret);
 	}
-	if (exec_protocol_version != DSERVER_EXEC_PROTOCOL_VERSION) return -EPROTONOSUPPORT;
-	if (mldr_path_length >= sizeof(mldr_path)) return -ENAMETOOLONG;
-
-	vc.flags = VCHROOT_FOLLOW;
-	vc.dfd = get_perthread_wd();
-
-	strcpy(vc.path, fname);
-
-	ret = vchroot_expand(&vc);
-	__simple_kprintf("execve expand %s -> %s, ret %d", fname, vc.path, ret);
-	if (ret < 0)
-		return errno_linux_to_bsd(ret);
-
-	char shebang[256];
-	int fd = sys_open_nocancel(fname, BSD_O_RDONLY, 0);
-	if (fd < 0)
-		return fd;
-
-	ret = sys_read_nocancel(fd, shebang, sizeof(shebang));
-	if (ret < 0) {
-		close_internal(fd);
-		return ret;
+	if (exec_protocol_version != DSERVER_EXEC_PROTOCOL_VERSION) {
+		if (fd >= 0) close_internal(fd);
+		return -EPROTONOSUPPORT;
+	}
+	if (mldr_path_length >= sizeof(mldr_path)) {
+		if (fd >= 0) close_internal(fd);
+		return -ENAMETOOLONG;
 	}
 
-	bool is_script = false;
-	bool is_macho = false;
-
-	if (ret < 4) {
-		close_internal(fd);
-		return -ENOEXEC;
+#if defined(DARLING_TEST_PUBLIC_PATH_QUERIES) && !defined(VARIANT_DYLD)
+	if (selected_exec) {
+		static const char suffix[] = "/usr/libexec/darling/mldr";
+		static const char variable[] = "__mldr_DYLD_ROOT_PATH=";
+		if (ret != 0 || mldr_path[0] != '/' ||
+			mldr_path_length <= sizeof(suffix) - 1 || mldr_path[mldr_path_length] != '\0' ||
+			memchr(mldr_path, '\0', mldr_path_length) != NULL ||
+			strcmp(mldr_path + mldr_path_length - (sizeof(suffix) - 1), suffix) != 0) {
+			close_internal(fd);
+			return -EPROTO;
+		}
+		// The server binds this packaged loader to the selected replacement
+		// contract. Recreate its runtime root from that path, never from a
+		// caller's DYLD_ROOT_PATH, for mldr's own interpreter load and dyld.
+		size_t root_length = mldr_path_length - (sizeof(suffix) - 1);
+		mldr_root_env = __builtin_alloca(sizeof(variable) + root_length);
+		memcpy(mldr_root_env, variable, sizeof(variable) - 1);
+		memcpy(mldr_root_env + sizeof(variable) - 1, mldr_path, root_length);
+		mldr_root_env[sizeof(variable) - 1 + root_length] = '\0';
 	}
+#endif
 
-	//if (ret >= 4)
-	{
-		is_script = shebang[0] == '#' && shebang[1] == '!';
-		if (!is_script)
+	if (!selected_exec) {
+		vc.flags = VCHROOT_FOLLOW;
+		vc.dfd = get_perthread_wd();
+
+		strcpy(vc.path, fname);
+
+		ret = vchroot_expand(&vc);
+		__simple_kprintf("execve expand %s -> %s, ret %d", fname, vc.path, ret);
+		if (ret < 0)
+			return errno_linux_to_bsd(ret);
+
+		fd = sys_open_nocancel(fname, BSD_O_RDONLY, 0);
+		if (fd < 0)
+			return fd;
+
+		ret = sys_read_nocancel(fd, shebang, sizeof(shebang));
+		if (ret < 0) {
+			close_internal(fd);
+			return ret;
+		}
+
+		if (ret < 4) {
+			close_internal(fd);
+			return -ENOEXEC;
+		}
+
+		//if (ret >= 4)
 		{
-			if (istext(shebang[0]) && istext(shebang[1]) && istext(shebang[2]) && istext(shebang[3]))
+			is_script = shebang[0] == '#' && shebang[1] == '!';
+			if (!is_script)
 			{
-				strcpy(shebang, "#!/bin/sh\n");
-				is_script = true;
+				if (istext(shebang[0]) && istext(shebang[1]) && istext(shebang[2]) && istext(shebang[3]))
+				{
+					strcpy(shebang, "#!/bin/sh\n");
+					is_script = true;
+				}
 			}
 		}
-	}
 
-	uint32_t magic = *(uint32_t*)shebang;
-	is_macho = magic == MH_MAGIC || magic == MH_CIGAM || magic == MH_MAGIC_64 || magic == MH_CIGAM_64 || magic == FAT_MAGIC || magic == FAT_CIGAM;
-	// Only a direct Mach-O image carries this exact classified object through
-	// checkout and native exec. Scripts continue to load their interpreter.
-	if (!is_macho || is_script) {
-		close_internal(fd);
-		fd = -1;
+		uint32_t magic = *(uint32_t*)shebang;
+		is_macho = magic == MH_MAGIC || magic == MH_CIGAM || magic == MH_MAGIC_64 || magic == MH_CIGAM_64 || magic == FAT_MAGIC || magic == FAT_CIGAM;
+		// Only a direct Mach-O image carries this exact classified object through
+		// checkout and native exec. Scripts continue to load their interpreter.
+		if (!is_macho || is_script) {
+			close_internal(fd);
+			fd = -1;
+		}
 	}
 
 	if (is_script)
@@ -358,7 +424,8 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 			while (envp[len]) len++;
 		}
 
-		const int new_env_count = (have_nofile_env ? 4 : 3) + add_android_ld + (fd >= 0);
+		const int new_env_count = (have_nofile_env ? 4 : 3) + add_android_ld +
+			(fd >= 0) + (mldr_root_env != NULL) + selected_exec;
 
 		// allocate a new envp and env0, env1 (+1 for trailing NULL)
 		modenvp = (const char**)__builtin_alloca(sizeof(void*) * (len + new_env_count + 1));
@@ -385,13 +452,24 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 			modenvp[env_idx++] = android_ld_env;
 		if (have_nofile_env)
 			modenvp[env_idx++] = mldr_nofile_env;
+		if (mldr_root_env)
+			modenvp[env_idx++] = mldr_root_env;
+		if (selected_exec)
+			modenvp[env_idx++] = DSERVER_EXEC_GUEST_PATH_ENV_PREFIX DSERVER_EXEC_GUEST_PATH_ENV_VALUE;
 
 		// append original env vars
 		if (envp) {
 			for (int i = 0; i < len; i++)
 			{
-				// Only this invocation supplies the private transition/image carriers.
-				if (dserver_exec_transition_is_env(envp[i]) || dserver_exec_image_is_env(envp[i]))
+				// Only this invocation supplies the private transition, image and
+				// guest-path metadata carriers; the latter grants no authority.
+				if (dserver_exec_transition_is_env(envp[i]) || dserver_exec_image_is_env(envp[i]) ||
+					env_has_name(envp[i], DSERVER_EXEC_GUEST_PATH_ENV_NAME))
+					continue;
+				// mldr exposes the private root as DYLD_ROOT_PATH to its dyld;
+				// selected replacement must have only the server-bound value.
+				if (mldr_root_env && (env_has_name(envp[i], "__mldr_DYLD_ROOT_PATH") ||
+					env_has_name(envp[i], "DYLD_ROOT_PATH")))
 					continue;
 				// replaced by the entry that android_ld_library_path built from it
 				if (add_android_ld && env_has_name(envp[i], "LD_LIBRARY_PATH"))
@@ -433,7 +511,7 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 	if (ret < 0) {
 		// A transport error may follow server preparation. Cancellation uses
 		// this call's pipe and cannot retire another image's operation.
-		sys_write_nocancel(dserver_execve_pipe[1], "\x01", 1);
+		LINUX_SYSCALL(__NR_write, dserver_execve_pipe[1], "\x01", 1);
 		close_internal(dserver_execve_pipe[0]);
 		close_internal(dserver_execve_pipe[1]);
 		if (fd >= 0) close_internal(fd);
@@ -445,7 +523,7 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 	if ((is_script || is_macho) && !dserver_exec_transition_format(
 		mldr_exec_env + sizeof(DSERVER_EXEC_ENV_PREFIX) - 1,
 		sizeof(mldr_exec_env) - (sizeof(DSERVER_EXEC_ENV_PREFIX) - 1), &exec_transition)) {
-		sys_write_nocancel(dserver_execve_pipe[1], "\x01", 1);
+		LINUX_SYSCALL(__NR_write, dserver_execve_pipe[1], "\x01", 1);
 		close_internal(dserver_execve_pipe[1]);
 		if (fd >= 0) close_internal(fd);
 		retire_exec_checkout(&exec_transition);
@@ -458,7 +536,7 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 		if (ret >= 0)
 			ret = LINUX_SYSCALL(__NR_fcntl, fd, LINUX_F_SETFD, ret & ~FD_CLOEXEC);
 		if (ret < 0) {
-			sys_write_nocancel(dserver_execve_pipe[1], "\x01", 1);
+			LINUX_SYSCALL(__NR_write, dserver_execve_pipe[1], "\x01", 1);
 			close_internal(dserver_execve_pipe[1]);
 			close_internal(fd);
 			retire_exec_checkout(&exec_transition);
@@ -504,9 +582,10 @@ exec_failed:
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
 
-	// the execve failed; write to the write end of the pipe.
-	// ignore errors.
-	sys_write_nocancel(dserver_execve_pipe[1], "\x01", 1);
+	// The private listener is not a guest descriptor. Its native failure byte
+	// must remain deliverable while selected filesystem admission is blocked.
+	// Ignore notification errors and retain the original exec failure.
+	LINUX_SYSCALL(__NR_write, dserver_execve_pipe[1], "\x01", 1);
 	close_internal(dserver_execve_pipe[1]);
 	if (fd >= 0) close_internal(fd);
 	if (owned_lifetime_pipe >= 0) close_internal(owned_lifetime_pipe);
