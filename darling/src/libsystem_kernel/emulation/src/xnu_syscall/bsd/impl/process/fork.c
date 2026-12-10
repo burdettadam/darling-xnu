@@ -23,6 +23,10 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/psynch/psynch_inproc.h>
 #include <darling/emulation/xnu_syscall/mach/impl/mach_sq.h>
 
+#if defined(DARLING_TEST_PUBLIC_PATH_QUERIES) && !defined(VARIANT_DYLD)
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
+#endif
+
 #include <darlingserver/rpc.h>
 
 extern _libkernel_functions_t _libkernel_functions;
@@ -36,6 +40,17 @@ __attribute__((force_align_arg_pointer))
 long sys_fork(void)
 {
 	int ret;
+#if defined(DARLING_TEST_PUBLIC_PATH_QUERIES) && !defined(VARIANT_DYLD)
+	uint32_t route = UINT32_MAX;
+	ret = darling_readonly_file_route(&route);
+	if (ret)
+		return errno_linux_to_bsd(ret);
+	/* Selected child admission needs its own native birth binding, memory
+	 * owner and installation completion. Refuse before native creation while
+	 * that contract is unavailable, before taking any fork bookkeeping lock. */
+	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE)
+		return errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+#endif
 	int wdfd = get_perthread_wd();
 	unsigned long long psynch_sigmask;
 	// The child may check in after this process has died, when the kernel already reports the container's

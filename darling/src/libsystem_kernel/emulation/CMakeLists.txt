@@ -137,6 +137,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/helper/misc/ownership.c
 	src/xnu_syscall/bsd/helper/misc/file_metadata.c
 	src/xnu_syscall/bsd/helper/misc/readonly_descriptor.c
+	src/xnu_syscall/bsd/helper/misc/exec_environment.c
 	src/xnu_syscall/bsd/helper/misc/readonly_guest_open.c
 	src/xnu_syscall/bsd/helper/misc/readonly_guest_cwd.c
 	src/xnu_syscall/bsd/helper/misc/readonly_guest_file.c

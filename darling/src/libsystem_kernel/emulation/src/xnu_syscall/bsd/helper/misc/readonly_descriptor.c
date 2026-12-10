@@ -364,7 +364,8 @@ static int node_path_arguments(const char* path, size_t length)
 int darling_readonly_exec_probe(void)
 {
 	return probe_required_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_EXEC_PREPARE |
-		DSERVER_READONLY_FILESYSTEM_CAP_MANAGED_EXEC);
+		DSERVER_READONLY_FILESYSTEM_CAP_MANAGED_EXEC |
+		DSERVER_READONLY_FILESYSTEM_CAP_EXEC_STARTUP);
 }
 
 int darling_readonly_prepare_exec(const char* path, size_t length,

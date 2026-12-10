@@ -26,6 +26,7 @@
 #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/nofile_limit.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/host_platform.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/exec_environment.h>
 
 #if defined(DARLING_TEST_PUBLIC_PATH_QUERIES) && !defined(VARIANT_DYLD)
 #include <darling/emulation/common/user_memory.h>
@@ -35,6 +36,7 @@
 
 #include <darlingserver/rpc.h>
 #include <darlingserver/exec-transition.h>
+#include <darlingserver/exec-startup.h>
 
 
 #undef memcpy
@@ -180,6 +182,7 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 	// too), and the code below walks the array
 	if (envp == NULL)
 		envp = empty_envp;
+	const char* const* guest_environment = envp;
 
 	struct vchroot_expand_args vc;
 	char mldr_path[4096];
@@ -188,6 +191,7 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 	dserver_exec_transition_t exec_transition = {0, 0};
 	const char* path_to_exec = vc.path;
 	int fd = -1;
+	int environment_fd = -1;
 	bool is_script = false;
 	bool is_macho = false;
 	bool selected_exec = false;
@@ -198,8 +202,9 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 	char mldr_nofile_env[48] = { '\0' };
 	char mldr_exec_env[sizeof(DSERVER_EXEC_ENV_PREFIX) + DSERVER_EXEC_TRANSITION_TEXT_SIZE] = DSERVER_EXEC_ENV_PREFIX;
 	char mldr_image_env[sizeof(DSERVER_EXEC_IMAGE_ENV_PREFIX) + DSERVER_EXEC_IMAGE_TEXT_SIZE] = DSERVER_EXEC_IMAGE_ENV_PREFIX;
+	char mldr_environment_env[sizeof(DSERVER_EXEC_ENVIRONMENT_ENV_PREFIX) + DSERVER_EXEC_ENVIRONMENT_TEXT_SIZE] = DSERVER_EXEC_ENVIRONMENT_ENV_PREFIX;
 	char android_ld_env[3 * 4096] = { '\0' };
-	char* mldr_root_env = NULL;
+	size_t selected_root_length = 0;
 
 #if defined(DARLING_TEST_PUBLIC_PATH_QUERIES) && !defined(VARIANT_DYLD)
 	uint32_t route = UINT32_MAX;
@@ -245,22 +250,18 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 #if defined(DARLING_TEST_PUBLIC_PATH_QUERIES) && !defined(VARIANT_DYLD)
 	if (selected_exec) {
 		static const char suffix[] = "/usr/libexec/darling/mldr";
-		static const char variable[] = "__mldr_DYLD_ROOT_PATH=";
 		if (ret != 0 || mldr_path[0] != '/' ||
-			mldr_path_length <= sizeof(suffix) - 1 || mldr_path[mldr_path_length] != '\0' ||
+			mldr_path_length < sizeof(suffix) - 1 || mldr_path[mldr_path_length] != '\0' ||
 			memchr(mldr_path, '\0', mldr_path_length) != NULL ||
 			strcmp(mldr_path + mldr_path_length - (sizeof(suffix) - 1), suffix) != 0) {
 			close_internal(fd);
 			return -EPROTO;
 		}
-		// The server binds this packaged loader to the selected replacement
-		// contract. Recreate its runtime root from that path, never from a
-		// caller's DYLD_ROOT_PATH, for mldr's own interpreter load and dyld.
-		size_t root_length = mldr_path_length - (sizeof(suffix) - 1);
-		mldr_root_env = __builtin_alloca(sizeof(variable) + root_length);
-		memcpy(mldr_root_env, variable, sizeof(variable) - 1);
-		memcpy(mldr_root_env + sizeof(variable) - 1, mldr_path, root_length);
-		mldr_root_env[sizeof(variable) - 1 + root_length] = '\0';
+		// Bind verifies that startup selected the same packaged loader root.
+		// The loader obtains that root again from the exact active attempt;
+		// no public or private environment value supplies it for this route.
+		selected_root_length = mldr_path_length - (sizeof(suffix) - 1);
+		if (!selected_root_length) selected_root_length = 1; // installed at native root
 	}
 #endif
 
@@ -417,15 +418,16 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 		// RLIMIT_NOFILE survives execve; mldr hands it to the new image
 		int have_nofile_env = nofile_limit_exec_env(mldr_nofile_env, sizeof(mldr_nofile_env) - 1);
 
-		int add_android_ld = android_ld_library_path(android_ld_env, sizeof(android_ld_env), mldr_path, envp);
+		int add_android_ld = selected_exec ? 0 :
+			android_ld_library_path(android_ld_env, sizeof(android_ld_env), mldr_path, envp);
 
 		// count original env vars (handling NULL envp safely)
-		if (envp) {
+		if (!selected_exec && envp) {
 			while (envp[len]) len++;
 		}
 
 		const int new_env_count = (have_nofile_env ? 4 : 3) + add_android_ld +
-			(fd >= 0) + (mldr_root_env != NULL) + selected_exec;
+			(fd >= 0) + 2 * selected_exec;
 
 		// allocate a new envp and env0, env1 (+1 for trailing NULL)
 		modenvp = (const char**)__builtin_alloca(sizeof(void*) * (len + new_env_count + 1));
@@ -452,10 +454,12 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 			modenvp[env_idx++] = android_ld_env;
 		if (have_nofile_env)
 			modenvp[env_idx++] = mldr_nofile_env;
-		if (mldr_root_env)
-			modenvp[env_idx++] = mldr_root_env;
-		if (selected_exec)
+		if (selected_exec) {
 			modenvp[env_idx++] = DSERVER_EXEC_GUEST_PATH_ENV_PREFIX DSERVER_EXEC_GUEST_PATH_ENV_VALUE;
+			// Filled from an owned sealed snapshot before checkout. The guest
+			// environment never becomes native dynamic-loader input.
+			modenvp[env_idx++] = mldr_environment_env;
+		}
 
 		// append original env vars
 		if (envp) {
@@ -464,12 +468,8 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 				// Only this invocation supplies the private transition, image and
 				// guest-path metadata carriers; the latter grants no authority.
 				if (dserver_exec_transition_is_env(envp[i]) || dserver_exec_image_is_env(envp[i]) ||
+					dserver_exec_environment_is_env(envp[i]) ||
 					env_has_name(envp[i], DSERVER_EXEC_GUEST_PATH_ENV_NAME))
-					continue;
-				// mldr exposes the private root as DYLD_ROOT_PATH to its dyld;
-				// selected replacement must have only the server-bound value.
-				if (mldr_root_env && (env_has_name(envp[i], "__mldr_DYLD_ROOT_PATH") ||
-					env_has_name(envp[i], "DYLD_ROOT_PATH")))
 					continue;
 				// replaced by the entry that android_ld_library_path built from it
 				if (add_android_ld && env_has_name(envp[i], "LD_LIBRARY_PATH"))
@@ -503,6 +503,19 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 		if (fd >= 0) close_internal(fd);
 		return errno_linux_to_bsd(ret);
 	}
+	if (selected_exec) {
+		ret = darling_exec_environment_capture(guest_environment, &environment_fd);
+		if (ret < 0 || !dserver_exec_environment_format(
+			mldr_environment_env + sizeof(DSERVER_EXEC_ENVIRONMENT_ENV_PREFIX) - 1,
+			sizeof(mldr_environment_env) - (sizeof(DSERVER_EXEC_ENVIRONMENT_ENV_PREFIX) - 1),
+			environment_fd)) {
+			close_internal(dserver_execve_pipe[0]);
+			close_internal(dserver_execve_pipe[1]);
+			if (fd >= 0) close_internal(fd);
+			if (environment_fd >= 0) close_internal(environment_fd);
+			return ret < 0 ? errno_linux_to_bsd(ret) : -EPROTO;
+		}
+	}
 
 	// Transfer independent references to the listener and, for direct Mach-O,
 	// the exact classified image. The local image remains owned until exec.
@@ -515,6 +528,7 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 		close_internal(dserver_execve_pipe[0]);
 		close_internal(dserver_execve_pipe[1]);
 		if (fd >= 0) close_internal(fd);
+		if (environment_fd >= 0) close_internal(environment_fd);
 		return errno_linux_to_bsd(ret);
 	}
 
@@ -526,19 +540,43 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 		LINUX_SYSCALL(__NR_write, dserver_execve_pipe[1], "\x01", 1);
 		close_internal(dserver_execve_pipe[1]);
 		if (fd >= 0) close_internal(fd);
+		if (environment_fd >= 0) close_internal(environment_fd);
 		retire_exec_checkout(&exec_transition);
 		return -EPROTO;
 	}
-	if (fd >= 0) {
-		// The loader takes ownership only when native exec succeeds, including
-		// its pre-registration retries. Preserve every other descriptor flag.
-		ret = LINUX_SYSCALL(__NR_fcntl, fd, LINUX_F_GETFD, 0);
-		if (ret >= 0)
-			ret = LINUX_SYSCALL(__NR_fcntl, fd, LINUX_F_SETFD, ret & ~FD_CLOEXEC);
-		if (ret < 0) {
+	if (selected_exec) {
+		char runtime_root[DSERVER_EXEC_STARTUP_ROOT_CAPACITY];
+		uint32_t version = 0, disposition = 0, root_length = 0;
+		ret = dserver_rpc_exec_startup(exec_transition.process_identity, exec_transition.attempt,
+			fd, environment_fd, dserver_exec_startup_bind, sizeof(runtime_root),
+			&version, &disposition, &root_length, (uint8_t*)runtime_root);
+		if (ret < 0 || version != DSERVER_EXEC_STARTUP_CONTRACT_VERSION ||
+			disposition != dserver_exec_startup_ordinary_restore ||
+			root_length != selected_root_length || root_length >= sizeof(runtime_root) ||
+			!dserver_exec_startup_root_valid((const uint8_t*)runtime_root, root_length) ||
+			memcmp(runtime_root, mldr_path, root_length) != 0) {
 			LINUX_SYSCALL(__NR_write, dserver_execve_pipe[1], "\x01", 1);
 			close_internal(dserver_execve_pipe[1]);
 			close_internal(fd);
+			close_internal(environment_fd);
+			retire_exec_checkout(&exec_transition);
+			return ret < 0 ? errno_linux_to_bsd(ret) : -EPROTO;
+		}
+	}
+	const int inherited_sources[] = {fd, environment_fd};
+	for (size_t source_index = 0; source_index < 2; ++source_index) {
+		int source = inherited_sources[source_index];
+		if (source < 0) continue;
+		// The loader takes ownership only when native exec succeeds, including
+		// its pre-registration retries. Preserve every other descriptor flag.
+		ret = LINUX_SYSCALL(__NR_fcntl, source, LINUX_F_GETFD, 0);
+		if (ret >= 0)
+			ret = LINUX_SYSCALL(__NR_fcntl, source, LINUX_F_SETFD, ret & ~FD_CLOEXEC);
+		if (ret < 0) {
+			LINUX_SYSCALL(__NR_write, dserver_execve_pipe[1], "\x01", 1);
+			close_internal(dserver_execve_pipe[1]);
+			if (fd >= 0) close_internal(fd);
+			if (environment_fd >= 0) close_internal(environment_fd);
 			retire_exec_checkout(&exec_transition);
 			return errno_linux_to_bsd(ret);
 		}
@@ -574,8 +612,10 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 		}
 	}
 
-	// let xtrace inject itself into the execve, if necessary
-	_xtrace_execve_inject(&envp);
+	// The selected route keeps its native bootstrap vector closed after Bind.
+	// Ordinary guest variables are restored from the admitted sealed carrier.
+	if (!selected_exec)
+		_xtrace_execve_inject(&envp);
 
 	ret = LINUX_SYSCALL(__NR_execve, path_to_exec, argvp, envp);
 exec_failed:
@@ -588,6 +628,7 @@ exec_failed:
 	LINUX_SYSCALL(__NR_write, dserver_execve_pipe[1], "\x01", 1);
 	close_internal(dserver_execve_pipe[1]);
 	if (fd >= 0) close_internal(fd);
+	if (environment_fd >= 0) close_internal(environment_fd);
 	if (owned_lifetime_pipe >= 0) close_internal(owned_lifetime_pipe);
 
 	bool exec_signals_restored = !exec_signals_blocked ||
