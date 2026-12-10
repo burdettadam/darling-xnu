@@ -28,7 +28,7 @@ extern char *strtok_r(char *str, const char *delim, char **saveptr);
 extern __SIZE_TYPE__ strlcpy(char* dst, const char* src, __SIZE_TYPE__ size);
 extern __SIZE_TYPE__ strlen(const char* str);
 extern int strncmp(const char* s1, const char* s2, __SIZE_TYPE__ len);
-extern char* strcpy(char* destination, const char* source);
+extern char* (strcpy)(char* destination, const char* source);
 
 static long native_statfs64(const char* path, struct bsd_statfs64* buf);
 

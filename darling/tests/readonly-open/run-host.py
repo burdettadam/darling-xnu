@@ -114,6 +114,12 @@ with tempfile.TemporaryDirectory(prefix="darling-readonly-open-") as temporary:
     files = candidate + pipes + ["-DDARLING_TEST_PUBLIC_FILE_READ=1"]
     directories = files + ["-DDARLING_TEST_PUBLIC_DIRECTORY=1"]
     enumeration = directories + ["-DDARLING_TEST_PUBLIC_ENUMERATION=1"]
+    for compile_profile, defines in (("default", []),
+            ("dyld", ["-DVARIANT_DYLD=1"] + enumeration), ("enumeration", enumeration)):
+        for wrapper, extra in (("statfs", []), ("fstatfs", ["-DFIXTURE_DESCRIPTOR_STATFS=1"])):
+            print("fortified string compile: " + compile_profile + "/" + wrapper, flush=True)
+            subprocess.run([compiler] + flags + defines + extra +
+                ["-fsyntax-only", str(here / "fortified-statfs.c")], check=True)
     for name, defines in (("default", []),
             ("dyld", ["-DVARIANT_DYLD=1"] + enumeration), ("candidate", candidate),
             ("owned-pipes", pipes), ("regular-files", files), ("directories", directories),

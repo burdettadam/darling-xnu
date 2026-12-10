@@ -207,6 +207,11 @@ separately in Server; actual libc opendir/readdir acceptance remains a hosted
 integration gate. The actual cwd/stat hook is also compiled with the enumeration
 profile by `../recorded-stat/run-cwd-probe-host.py`.
 
+`fortified-statfs.c` also compiles the actual statfs/fstatfs bodies in default,
+dyld and enumeration profiles with a function-like checked `strcpy` interface.
+This catches declarations that expand as calls while preserving the checked
+macro at call sites. It is a host compile control, not an SDK or guest build.
+
 Provenance: Apple's public
 [getdirentries](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/getdirentries.2.html),
 [statfs](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/statfs.2.html),
