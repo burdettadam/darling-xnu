@@ -7,6 +7,9 @@
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#if defined(DARLING_TEST_PUBLIC_ENUMERATION) && !defined(VARIANT_DYLD)
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
+#endif
 
 #define LINUX_SEEK_SET 0
 #define LINUX_SEEK_CUR 1
@@ -46,7 +49,7 @@ static inline void round_to_4(unsigned short* reclen)
 // a 255-byte name. Smaller caller buffers may not fit the first record.
 #define BSD_DIRENT_LARGEST_RECORD 280
 
-static unsigned int getdirentries_host_len(unsigned int len)
+static unsigned int getdirentries_host_len(size_t len)
 {
 	if (len < LINUX_DIRENT64_LARGEST_RECORD)
 		return LINUX_DIRENT64_LARGEST_RECORD;
@@ -78,7 +81,7 @@ static long getdirentries_unread(int fd, int opos, long long resume, long long s
 	return opos;
 }
 
-long sys_getdirentries(int fd, char* ibuf, unsigned int len, long* basep)
+static long native_getdirentries(int fd, char* ibuf, unsigned int len, long* basep)
 {
 	int ret, bpos = 0, opos = 0;
 	long long start = -1, resume = 0;
@@ -102,7 +105,7 @@ long sys_getdirentries(int fd, char* ibuf, unsigned int len, long* basep)
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 
-	while (bpos < ret && opos < len)
+	while (bpos < ret && (size_t)opos < len)
 	{
 		struct linux_dirent64* l64;
 		struct bsd_dirent* bsd;
@@ -137,7 +140,7 @@ long sys_getdirentries(int fd, char* ibuf, unsigned int len, long* basep)
 
 struct dirent64 __DARWIN_STRUCT_DIRENTRY;
 
-long sys_getdirentries64(int fd, char* ibuf, unsigned int len, long* basep)
+static long native_getdirentries64(int fd, char* ibuf, size_t len, int64_t* basep)
 {
 	int ret, bpos = 0, opos = 0;
 	long long start = -1, resume = 0;
@@ -161,7 +164,7 @@ long sys_getdirentries64(int fd, char* ibuf, unsigned int len, long* basep)
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 
-	while (bpos < ret && opos < len)
+	while (bpos < ret && (size_t)opos < len)
 	{
 		struct linux_dirent64* l64;
 		struct bsd_dirent64* bsd;
@@ -192,4 +195,54 @@ long sys_getdirentries64(int fd, char* ibuf, unsigned int len, long* basep)
 		return getdirentries_unread(fd, opos, resume, start);
 
 	return opos;
+}
+
+#if defined(DARLING_TEST_PUBLIC_ENUMERATION) && !defined(VARIANT_DYLD)
+static long selected_getdirentries(int fd, char* buffer, size_t count, void* basep, uint32_t layout)
+{
+	uint32_t route = UINT32_MAX;
+	int error = darling_readonly_file_route(&route);
+	if (error)
+		return errno_linux_to_bsd(error);
+	if (route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE)
+		return layout == DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_LEGACY ?
+			native_getdirentries(fd, buffer, (unsigned int)count, basep) :
+			native_getdirentries64(fd, buffer, count, basep);
+	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
+		return errno_linux_to_bsd(-LINUX_EBADMSG);
+	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+	uint32_t kind = 0;
+	error = darling_readonly_acquire_node(fd, 0, &operand, &kind);
+	if (error)
+		return errno_linux_to_bsd(error);
+	long result;
+	if (operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED &&
+		kind == DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY)
+		result = darling_readonly_directory_read_guest(&operand, buffer, count, basep, layout);
+	else if (operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED ||
+		operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_OWNED_PIPE)
+		result = -LINUX_ENOTDIR;
+	else
+		result = -LINUX_EBADMSG;
+	darling_readonly_release(&operand);
+	return result < 0 ? errno_linux_to_bsd(result) : result;
+}
+#endif
+
+long sys_getdirentries(int fd, char* buffer, unsigned int count, long* basep)
+{
+#if defined(DARLING_TEST_PUBLIC_ENUMERATION) && !defined(VARIANT_DYLD)
+	return selected_getdirentries(fd, buffer, count, basep, DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_LEGACY);
+#else
+	return native_getdirentries(fd, buffer, count, basep);
+#endif
+}
+
+long sys_getdirentries64(int fd, char* buffer, size_t count, int64_t* basep)
+{
+#if defined(DARLING_TEST_PUBLIC_ENUMERATION) && !defined(VARIANT_DYLD)
+	return selected_getdirentries(fd, buffer, count, basep, DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_WIDE);
+#else
+	return native_getdirentries64(fd, buffer, count, basep);
+#endif
 }

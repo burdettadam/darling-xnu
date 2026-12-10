@@ -13,4 +13,7 @@ if(BUILD_TESTING)
     add_test(NAME xnu_readonly_descriptor_adapter
         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-host.sh" "${DSERVER_SOURCE_DIR}" "${HOST_CC}")
     set_tests_properties(xnu_readonly_descriptor_adapter PROPERTIES TIMEOUT 60 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+    add_test(NAME xnu_readonly_enumeration_adapter
+        COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/run-host.sh" "${DSERVER_SOURCE_DIR}" "${HOST_CC}" enumeration)
+    set_tests_properties(xnu_readonly_enumeration_adapter PROPERTIES TIMEOUT 60 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 endif()

@@ -1722,9 +1722,16 @@ static void guest_read_controls(void)
 }
 
 #include "directory-controls.inc"
+#include "enumeration-controls.inc"
 
 int main(int argc, char** argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--enumeration")) {
+        enumeration_controls();
+        for (unsigned index = 0; index < lease_count; ++index) close(leases[index].reader);
+        printf("directory enumeration adapter: %u checks, %u failures\n", checks, failures);
+        return failures ? 1 : 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--directories")) {
         directory_controls();
         for (unsigned index = 0; index < lease_count; ++index) close(leases[index].reader);

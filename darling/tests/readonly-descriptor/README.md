@@ -357,3 +357,37 @@ and [fstatat](https://man7.org/linux/man-pages/man3/fstatat.3p.html), Apple's
 and [fchdir](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fchdir.2.html),
 the pinned public XNU bounds, and the new explicit protocol fields. No external
 implementation code was copied.
+
+## Negotiated enumeration and filesystem metadata
+
+`DIRECTORY_ENUMERATION` is negotiated before the four appended operations.
+The directory adapter carries layout, full-width capacity and destination/base
+addresses in one request; no local copy or caller-reported progress commits a
+cursor. Successful counts must fit the request, the 64KiB operation bound and
+the complete-record alignment. Cookie queries/restores validate reply width and
+exact restore position. Refusals and malformed replies are terminal, with no
+native fallback or retry. Server retains responsibility for kind, issued-cookie
+membership, actual destination ranges, publication ordering and shared position.
+
+The typed statfs adapter captures no native mount information. It validates
+explicit availability, the required logical identity/flags/names, zero absent
+fields, and exact NUL-terminated bounded strings before publishing trusted
+metadata. Public legacy/wide projection and counted output are provided by the
+separately gated wrapper layer.
+
+```sh
+sh darling/tests/readonly-descriptor/run-host.sh /path/to/darlingserver cc enumeration
+```
+
+This mode checks the real adapter and generated declarations with the controlled
+peer in `enumeration-controls.inc`: absent capabilities, layout/count/base-range
+checks, full-width requests, malformed results, cookie validation, all metadata
+availability/name failures, terminal error handling and retained-operand cleanup.
+It does not supply Server-owned memory delivery or qualify a guest runtime. The
+previous directory, regular-read, pipe and native provider modes remain intact.
+
+Provenance: public Apple
+[getdirentries](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/getdirentries.2.html)
+and [statfs](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/statfs.2.html)
+contracts, pinned public ABI widths and the explicit appended protocol. No
+external implementation or restricted source was copied.

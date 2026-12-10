@@ -123,6 +123,7 @@ set(xnu_syscall_bsd_sources
 
 	src/xnu_syscall/bsd/helper/stat/guest_mount.c
 	src/xnu_syscall/bsd/helper/stat/readonly_guest_stat.c
+	src/xnu_syscall/bsd/helper/stat/readonly_guest_statfs.c
 	src/xnu_syscall/bsd/helper/stat/mount_options.c
 
 	src/xnu_syscall/bsd/helper/ioctl/termios.c
@@ -458,6 +459,10 @@ option(DARLING_TEST_PUBLIC_FILE_OPEN "Compile the dormant public open and descri
 option(DARLING_TEST_STARTUP_PIPE_STREAMS "Exercise admitted initial pipe streams in the isolated guest profile" OFF)
 option(DARLING_TEST_PUBLIC_FILE_READ "Exercise counted regular-file reads with admitted initial pipe streams" OFF)
 option(DARLING_TEST_PUBLIC_DIRECTORY "Exercise selected directory descriptions and descriptor-relative paths" OFF)
+option(DARLING_TEST_PUBLIC_ENUMERATION "Exercise selected filesystem metadata and directory enumeration" OFF)
+if(DARLING_TEST_PUBLIC_ENUMERATION AND NOT DARLING_TEST_PUBLIC_DIRECTORY)
+	message(FATAL_ERROR "DARLING_TEST_PUBLIC_ENUMERATION requires the composed public directory profile")
+endif()
 if(DARLING_TEST_PUBLIC_DIRECTORY AND (NOT DARLING_TEST_PUBLIC_FILE_READ OR NOT DARLING_TEST_PUBLIC_FILE_OPEN OR NOT DARLING_TEST_STARTUP_PIPE_STREAMS OR NOT DARLING_TEST_CWD_DISPATCH))
 	message(FATAL_ERROR "DARLING_TEST_PUBLIC_DIRECTORY requires the composed public file-read, open, startup-pipe and cwd profile")
 endif()
@@ -499,6 +504,9 @@ if(DARLING_TEST_PUBLIC_FILE_READ)
 endif()
 if(DARLING_TEST_PUBLIC_DIRECTORY)
 	target_compile_definitions(emulation PRIVATE DARLING_TEST_PUBLIC_DIRECTORY=1)
+endif()
+if(DARLING_TEST_PUBLIC_ENUMERATION)
+	target_compile_definitions(emulation PRIVATE DARLING_TEST_PUBLIC_ENUMERATION=1)
 endif()
 set_target_properties(emulation_dyld PROPERTIES COMPILE_FLAGS "-ffunction-sections -DVARIANT_DYLD")
 add_dependencies(emulation rtsig_h generate_dserver_rpc_wrappers)
@@ -550,6 +558,10 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_HOST_SYSTEM_PROCESSOR STREQ
 		COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/readonly-descriptor/run-host.sh"
 			"${CMAKE_SOURCE_DIR}/src/external/darlingserver" "${HOST_CC}")
 	set_tests_properties(xnu_readonly_descriptor_adapter PROPERTIES TIMEOUT 60 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
+	add_test(NAME xnu_readonly_enumeration_adapter
+		COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/readonly-descriptor/run-host.sh"
+			"${CMAKE_SOURCE_DIR}/src/external/darlingserver" "${HOST_CC}" enumeration)
+	set_tests_properties(xnu_readonly_enumeration_adapter PROPERTIES TIMEOUT 60 FAIL_REGULAR_EXPRESSION "FAIL|BLOCKED")
 	add_test(NAME xnu_readonly_cwd_dispatch
 		COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/readonly-cwd/run-host.py"
 			"${CMAKE_SOURCE_DIR}/src/external/darlingserver" "${HOST_CC}")

@@ -38,6 +38,25 @@ with tempfile.TemporaryDirectory(prefix="darling-readonly-open-") as temporary:
         "#include <stdint.h>\n#include <time.h>\n#define _DARWIN_C_SOURCE 1\n" +
         "".join("#undef " + name + "\n" for name in re.findall(r"^#define (S_[A-Z]+)", mode, re.M)) +
         mode + "\n" + declarations + "\n#endif\n")
+    # Bind the shared emitter to the pinned public directory layouts, rather
+    # than restating its private offset constants in this wrapper fixture.
+    dirent = (xnu / "bsd/sys/dirent.h").read_text()
+    lines = dirent.splitlines()
+    first = next(i for i, line in enumerate(lines) if line.startswith("#define __DARWIN_STRUCT_DIRENTRY "))
+    last = first
+    while lines[last].endswith("\\"):
+        last += 1
+    wide_dirent = "\n".join(lines[first:last + 1])
+    legacy_dirent = re.search(r"^struct dirent \{\n.*?^\};", dirent, re.M | re.S).group(0)
+    legacy_dirent = legacy_dirent.replace("struct dirent", "struct fixture_legacy_dirent")
+    public_dirent = wide_dirent + "\n" + legacy_dirent
+    for source, target in (("__uint64_t", "uint64_t"), ("__uint16_t", "uint16_t"),
+                           ("__uint8_t", "uint8_t"), ("ino_t", "uint32_t")):
+        public_dirent = re.sub(r"\b" + source + r"\b", target, public_dirent)
+    (work / "include/sys/dirent.h").write_text(
+        "#ifndef FIXTURE_DIRENT_H\n#define FIXTURE_DIRENT_H\n#include <stdint.h>\n"
+        "#define __DARWIN_MAXNAMLEN 255\n#define __DARWIN_MAXPATHLEN 1024\n" + public_dirent +
+        "\nstruct fixture_wide_dirent __DARWIN_STRUCT_DIRENTRY;\n#endif\n")
     fcntl_header = (xnu / "bsd/sys/fcntl.h").read_text()
     fcntl_values = re.findall(r"^#define\s+(F_[A-Z0-9_]+)\s+(0x[0-9a-fA-F]+|[0-9]+)\b", fcntl_header, re.M)
     (work / "include/sys/fcntl.h").write_text(
@@ -80,6 +99,7 @@ with tempfile.TemporaryDirectory(prefix="darling-readonly-open-") as temporary:
     sources = [emulation / ("src/xnu_syscall/bsd/" + name) for name in (
         "helper/misc/readonly_guest_file.c", "helper/misc/owned_pipe.c", "impl/fcntl/open.c", "impl/fcntl/openat.c",
         "helper/stat/readonly_guest_stat.c", "impl/stat/fstat.c", "impl/stat/fstatat.c", "impl/fcntl/fcntl.c",
+        "helper/stat/readonly_guest_statfs.c", "impl/stat/statfs.c", "impl/stat/fstatfs.c", "impl/dirent/getdirentries.c",
         "helper/misc/readonly_guest_cwd.c", "helper/misc/common_at.c",
         "impl/unistd/fchdir.c", "impl/bsdthread/pthread_fchdir.c",
         "impl/unistd/read.c", "impl/unistd/pread.c", "impl/unistd/readv.c", "impl/unistd/preadv.c",
@@ -93,9 +113,11 @@ with tempfile.TemporaryDirectory(prefix="darling-readonly-open-") as temporary:
              "-DDARLING_TEST_PATH_STAT_DISPATCH=1"]
     files = candidate + pipes + ["-DDARLING_TEST_PUBLIC_FILE_READ=1"]
     directories = files + ["-DDARLING_TEST_PUBLIC_DIRECTORY=1"]
+    enumeration = directories + ["-DDARLING_TEST_PUBLIC_ENUMERATION=1"]
     for name, defines in (("default", []),
-            ("dyld", ["-DVARIANT_DYLD=1"] + directories), ("candidate", candidate),
-            ("owned-pipes", pipes), ("regular-files", files), ("directories", directories)):
+            ("dyld", ["-DVARIANT_DYLD=1"] + enumeration), ("candidate", candidate),
+            ("owned-pipes", pipes), ("regular-files", files), ("directories", directories),
+            ("enumeration", enumeration)):
         binary = work / name
         print("public open wrapper variant: " + name, flush=True)
         subprocess.run([compiler] + flags + defines + [str(source) for source in sources] +

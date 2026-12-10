@@ -708,6 +708,116 @@ int darling_readonly_seek(const struct darling_readonly_operand* operand,
 	return 0;
 }
 
+long darling_readonly_directory_read_guest(const struct darling_readonly_operand* operand,
+	void* destination, size_t count, void* basep, uint32_t layout)
+{
+	int result = managed_operand(operand);
+	if (result)
+		return result;
+	if ((layout != DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_LEGACY &&
+		layout != DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_WIDE) || !count || count > (size_t)LONG_MAX)
+		return -LINUX_EINVAL;
+	size_t base_size = layout == DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_LEGACY ?
+		sizeof(long) : sizeof(int64_t);
+	if ((uintptr_t)basep > UINTPTR_MAX - (base_size - 1))
+		return -LINUX_EFAULT;
+	/* The retained Server owner checks the actual prepared output range, not
+	 * the entire requested capacity. EOF never inspects the record buffer. */
+	result = probe_required_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_ENUMERATION);
+	if (result)
+		return result;
+	uint64_t actual = 0;
+	result = dserver_rpc_readonly_filesystem_directory_read(operand->fd,
+		(uint64_t)(uintptr_t)destination, (uint64_t)count, (uint64_t)(uintptr_t)basep, layout, &actual);
+	if (result)
+		return result < 0 ? result : -LINUX_EBADMSG;
+	unsigned alignment = layout == DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_LEGACY ? 4 : 8;
+	unsigned minimum_record = layout == DSERVER_READONLY_FILESYSTEM_DIRECTORY_LAYOUT_LEGACY ? 12 : 24;
+	if (actual > count || actual > DSERVER_READONLY_FILESYSTEM_DIRECTORY_BATCH_LIMIT ||
+		actual > (uint64_t)LONG_MAX || actual % alignment || (actual && actual < minimum_record))
+		return -LINUX_EBADMSG;
+	return (long)actual;
+}
+
+int darling_readonly_directory_seek(const struct darling_readonly_operand* operand,
+	int64_t displacement, int origin, uint64_t* position)
+{
+	int result = managed_operand(operand);
+	if (result)
+		return result;
+	if (!position)
+		return -LINUX_EFAULT;
+	if ((origin != DSERVER_READONLY_FILESYSTEM_SEEK_BEGIN &&
+		origin != DSERVER_READONLY_FILESYSTEM_SEEK_CURRENT) || displacement < 0 ||
+		(origin == DSERVER_READONLY_FILESYSTEM_SEEK_CURRENT && displacement))
+		return -LINUX_EINVAL;
+	result = probe_required_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_ENUMERATION);
+	if (result)
+		return result;
+	uint64_t selected = 0;
+	result = dserver_rpc_readonly_filesystem_directory_seek(operand->fd, displacement, (uint32_t)origin, &selected);
+	if (result)
+		return result < 0 ? result : -LINUX_EBADMSG;
+	if (selected > INT64_MAX || (origin == DSERVER_READONLY_FILESYSTEM_SEEK_BEGIN && selected != (uint64_t)displacement))
+		return -LINUX_EBADMSG;
+	*position = selected;
+	return 0;
+}
+
+int darling_readonly_statfs_path(const char* path, size_t length,
+	struct darling_recorded_statfs* output)
+{
+	if (!output)
+		return -LINUX_EFAULT;
+	int result = node_path_arguments(path, length);
+	if (result)
+		return result;
+	result = probe_required_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_ENUMERATION);
+	if (result)
+		return result;
+	struct darling_recorded_statfs value = {0};
+	result = dserver_rpc_readonly_filesystem_statfs_path((uint32_t)length, (const uint8_t*)path,
+		sizeof(value.type_name), sizeof(value.mount_name), sizeof(value.source_name),
+		&value.present, &value.block_size, &value.io_size, &value.blocks, &value.free_blocks,
+		&value.available_blocks, &value.files, &value.free_files, &value.fsid0, &value.fsid1,
+		&value.owner, &value.filesystem_type, &value.flags, &value.subtype,
+		&value.type_name_length, value.type_name, &value.mount_name_length, value.mount_name,
+		&value.source_name_length, value.source_name);
+	if (result)
+		return result < 0 ? result : -LINUX_EBADMSG;
+	if (!darling_recorded_statfs_valid_transport(&value))
+		return -LINUX_EBADMSG;
+	memcpy(output, &value, sizeof(value));
+	return 0;
+}
+
+int darling_readonly_statfs_descriptor(const struct darling_readonly_operand* operand,
+	struct darling_recorded_statfs* output)
+{
+	int result = managed_operand(operand);
+	if (result)
+		return result;
+	if (!output)
+		return -LINUX_EFAULT;
+	result = probe_required_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_ENUMERATION);
+	if (result)
+		return result;
+	struct darling_recorded_statfs value = {0};
+	result = dserver_rpc_readonly_filesystem_statfs_descriptor(operand->fd,
+		sizeof(value.type_name), sizeof(value.mount_name), sizeof(value.source_name),
+		&value.present, &value.block_size, &value.io_size, &value.blocks, &value.free_blocks,
+		&value.available_blocks, &value.files, &value.free_files, &value.fsid0, &value.fsid1,
+		&value.owner, &value.filesystem_type, &value.flags, &value.subtype,
+		&value.type_name_length, value.type_name, &value.mount_name_length, value.mount_name,
+		&value.source_name_length, value.source_name);
+	if (result)
+		return result < 0 ? result : -LINUX_EBADMSG;
+	if (!darling_recorded_statfs_valid_transport(&value))
+		return -LINUX_EBADMSG;
+	memcpy(output, &value, sizeof(value));
+	return 0;
+}
+
 int darling_readonly_describe(const struct darling_readonly_operand* operand,
 	struct darling_readonly_description* description)
 {

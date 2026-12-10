@@ -198,8 +198,15 @@ static long long descriptor_seek_bsd(int fd, long long offset, int origin,
 		return errno_linux_to_bsd(error);
 	long long result;
 	if (kind == DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY) {
+#if defined(DARLING_TEST_PUBLIC_ENUMERATION) && !defined(VARIANT_DYLD)
+		uint64_t position = 0;
+		error = darling_readonly_directory_seek(&operand, offset, origin, &position);
+		result = error ? errno_linux_to_bsd(error) : position > LLONG_MAX ?
+			errno_linux_to_bsd(-LINUX_EOVERFLOW) : (long long)position;
+#else
 		/* Directory enumeration and its shared cursor are a separate contract. */
 		result = errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+#endif
 	} else if (operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED) {
 		uint64_t position = 0;
 		error = darling_readonly_seek(&operand, offset, origin, &position);

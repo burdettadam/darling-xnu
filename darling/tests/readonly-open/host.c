@@ -31,6 +31,10 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/fcntl.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/fstat.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/fstatat.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/stat/statfs.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/stat/fstatfs.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/dirent/getdirentries.h>
+#include <sys/dirent.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/fchdir.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/pthread_fchdir.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/read.h>
@@ -361,13 +365,13 @@ static int regular_index(int fd)
     return -1;
 }
 
-static struct { uint64_t device, inode; } owned_pipes[4];
+static struct { uint64_t device, inode; } owned_pipes[8];
 static unsigned owned_pipe_count;
 #if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
 static void register_pipe(int fd)
 {
     struct linux_stat status;
-    if (syscall(SYS_fstat, fd, &status) || owned_pipe_count == 4) abort();
+    if (syscall(SYS_fstat, fd, &status) || owned_pipe_count == sizeof(owned_pipes) / sizeof(owned_pipes[0])) abort();
     owned_pipes[owned_pipe_count].device = status.st_dev;
     owned_pipes[owned_pipe_count++].inode = status.st_ino;
 }
@@ -896,8 +900,13 @@ static void directory_controls(void)
         sys_preadv_nocancel(alias, &vector, 1, 0) == bsd(-EISDIR) &&
         guest_read_calls == reads && guest_vector_calls == vectors && bytes[0] == 0x5a,
         "all regular read families reject directory kind without a regular data operation");
+#if defined(DARLING_TEST_PUBLIC_ENUMERATION)
+    check(sys_lseek(alias, 0, SEEK_SET) == 0 && sys_write_nocancel(alias, "x", 1) == bsd(-EBADF),
+        "enumeration enables directory rewind without admitting byte writes");
+#else
     check(sys_lseek(alias, 0, SEEK_SET) == bsd(-EOPNOTSUPP) && sys_write_nocancel(alias, "x", 1) == bsd(-EBADF),
         "directory leases acquire neither a fabricated enumeration cursor nor write access");
+#endif
     check(sys_dup2(alias, file) == file && fcntl(file, F_GETFD) == 0 &&
         sys_fstat64(file, &wide) == 0 && S_ISDIR(wide.st_mode),
         "directory dup2 replaces a regular descriptor and clears the destination CLOEXEC flag");
@@ -907,6 +916,8 @@ static void directory_controls(void)
     close(pipe_ends[0]); close(pipe_ends[1]);
 }
 #endif
+
+#include "enumeration-controls.inc"
 
 int main(void)
 {
@@ -921,6 +932,9 @@ int main(void)
     regular_file_controls(native);
 #if defined(DARLING_TEST_PUBLIC_DIRECTORY)
     directory_controls();
+#if defined(DARLING_TEST_PUBLIC_ENUMERATION)
+    enumeration_controls();
+#endif
 #endif
 #endif
 #elif defined(DARLING_TEST_PUBLIC_FILE_OPEN) && !defined(VARIANT_DYLD)
@@ -1037,6 +1051,7 @@ int main(void)
 #endif
     namespace_route = DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE;
     native_parity(native);
+    native_enumeration_controls(native);
     struct stat native_at;
     darling_stat64_t native_at64;
     check(sys_fstatat(-1, "/dev/null", &native_at, 0) == 0 && S_ISCHR(native_at.st_mode) &&

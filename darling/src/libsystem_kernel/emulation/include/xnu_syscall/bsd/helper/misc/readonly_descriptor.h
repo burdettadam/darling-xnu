@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <darlingserver/readonly-filesystem-protocol.h>
 #include <darlingserver/recorded-regular-stat.h>
+#include <darlingserver/recorded-statfs.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -161,6 +162,24 @@ long darling_readonly_readv_guest(const struct darling_readonly_operand* operand
 	const struct iovec* vectors, size_t vector_count, uint32_t operation, int64_t offset);
 int darling_readonly_seek(const struct darling_readonly_operand* operand,
 	int64_t displacement, int origin, uint64_t* offset);
+/* Selected immutable-directory delivery is one Server-owned operation. The
+ * complete record batch precedes basep; both counted writes must succeed
+ * before the shared cursor advances. Errors are terminal, are never replayed,
+ * and do not promise to undo bytes already written. The current negotiated
+ * owner admits x86_64 only, with an eight-byte position in both layouts.
+ * No optional wide EOF footer is written. */
+long darling_readonly_directory_read_guest(const struct darling_readonly_operand* operand,
+	void* destination, size_t count, void* basep, uint32_t layout);
+int darling_readonly_directory_seek(const struct darling_readonly_operand* operand,
+	int64_t displacement, int origin, uint64_t* position);
+/* Trusted typed volume metadata for an already selected namespace or held
+ * description. Guest paths are captured by the public wrapper. All strings
+ * include their NUL, with zero trailing storage; malformed replies leave the
+ * output unchanged. These operations do not touch the directory cursor. */
+int darling_readonly_statfs_path(const char* path, size_t length,
+	struct darling_recorded_statfs* output);
+int darling_readonly_statfs_descriptor(const struct darling_readonly_operand* operand,
+	struct darling_recorded_statfs* output);
 /* Obtain a trusted private projection tuple from one admitted lease.
  * No guest copyout, public stat wrapper, cursor change or native fallback. */
 int darling_readonly_regular_stat(const struct darling_readonly_operand* operand,

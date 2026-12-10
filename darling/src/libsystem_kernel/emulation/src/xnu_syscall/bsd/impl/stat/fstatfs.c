@@ -14,6 +14,9 @@
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/stat/guest_mount.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/stat/linux_statfs.h>
+#if defined(DARLING_TEST_PUBLIC_ENUMERATION) && !defined(VARIANT_DYLD)
+#include <darling/emulation/xnu_syscall/bsd/helper/stat/readonly_guest_statfs.h>
+#endif
 
 extern char *strtok_r(char *str, const char *delim, char **saveptr);
 extern __SIZE_TYPE__ strlcpy(char* dst, const char* src, __SIZE_TYPE__ size);
@@ -21,11 +24,13 @@ extern __SIZE_TYPE__ strlen(const char* str);
 extern int strncmp(const char* s1, const char* s2, __SIZE_TYPE__ len);
 extern int sprintf(char *str, const char *format, ...);
 
-long sys_fstatfs(int fd, struct bsd_statfs* buf)
+static long native_fstatfs64(int fd, struct bsd_statfs64* buf);
+
+static long native_fstatfs(int fd, struct bsd_statfs* buf)
 {
 	// the legacy structure (every architecture has one, with the long fields of its own width)
 	struct bsd_statfs64 wide;
-	long ret = sys_fstatfs64(fd, &wide);
+	long ret = native_fstatfs64(fd, &wide);
 
 	if (ret < 0)
 		return ret;
@@ -33,7 +38,7 @@ long sys_fstatfs(int fd, struct bsd_statfs* buf)
 	return 0;
 }
 
-long sys_fstatfs64(int fd, struct bsd_statfs64* buf)
+static long native_fstatfs64(int fd, struct bsd_statfs64* buf)
 {
 	int ret;
 	struct linux_statfs64 lbuf;
@@ -55,4 +60,22 @@ long sys_fstatfs64(int fd, struct bsd_statfs64* buf)
 	path[ret] = '\0';
 
 	return guest_mount_describe(path, buf);
+}
+
+long sys_fstatfs(int fd, struct bsd_statfs* buf)
+{
+#if defined(DARLING_TEST_PUBLIC_ENUMERATION) && !defined(VARIANT_DYLD)
+	return darling_readonly_fstatfs_dispatch_bsd(fd, buf, native_fstatfs);
+#else
+	return native_fstatfs(fd, buf);
+#endif
+}
+
+long sys_fstatfs64(int fd, struct bsd_statfs64* buf)
+{
+#if defined(DARLING_TEST_PUBLIC_ENUMERATION) && !defined(VARIANT_DYLD)
+	return darling_readonly_fstatfs64_dispatch_bsd(fd, buf, native_fstatfs64);
+#else
+	return native_fstatfs64(fd, buf);
+#endif
 }

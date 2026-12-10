@@ -10,9 +10,10 @@ An optional second argument selects the host C compiler. CMake registers this
 as `xnu_readonly_open_wrappers` on Linux x86_64.
 
 The runner compiles the actual `open`/`openat`, `fstat`/`fstat64`, `fcntl`,
-`dup`/`dup2`, `close`, `lseek`, and scalar/vector read/write wrapper bodies. It checks
+`dup`/`dup2`, `close`, `lseek`, scalar/vector read/write, directory enumeration,
+and filesystem-metadata wrapper bodies. It checks
 default, dyld, public-open, startup-owned-pipe, composed regular-read, and
-selected-directory builds. Native operations use owned host descriptors;
+selected-directory and selected-enumeration builds. Native operations use owned host descriptors;
 the transport, pathname preparation, and counted memory interfaces are explicit
 fixture seams. Public stat layouts and fcntl constants come from the pinned XNU
 headers, shared with the recorded-stat runner. This is a wrapper contract test,
@@ -168,3 +169,49 @@ and [fstatat](https://man7.org/linux/man-pages/man3/fstatat.3p.html), Apple's
 [fchdir](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fchdir.2.html)
 and [fcntl](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fcntl.2.html),
 and pinned XNU ABI declarations. No external implementation was copied.
+
+## Selected enumeration and filesystem metadata
+
+`DARLING_TEST_PUBLIC_ENUMERATION` defaults to `OFF` and requires the composed
+directory profile. Legacy/default/dyld callbacks remain native. In a selected
+namespace, retained regular or directory objects report the authority's volume
+through both `statfs` and `fstatfs` layouts. Names identify the logical recorded
+volume, flags report read-only, and unavailable capacity, ownership and type
+fields use the documented all-ones/-1 sentinel. Reserved storage is zeroed;
+legacy narrowing is checked before counted output. Pipes do not gain a native
+backing-filesystem metadata route. The global secure-kernel answer is unchanged.
+
+`getdirentries` retains its unsigned-32 count and native-long base pointer.
+`getdirentries64` uses a full `size_t` count and signed-64 base pointer. The
+selected initial owner is x86_64 only. Each operation returns complete records
+in the selected public layout and a starting block cookie. The Server owns the
+shared directory cursor, stable record selection, emission and counted delivery.
+It writes the complete batch before basep and commits only after both outputs
+succeed. A short or failed write returns EFAULT without advancing; already
+written bytes may remain. Larger requests may return a bounded 64KiB batch.
+EOF leaves the record buffer untouched but writes basep; zero capacity is
+EINVAL. The optional wide EOF footer remains untouched.
+
+Directory seek supports restoring zero or an issued cookie and querying the
+current position with SEEK_CUR/0. The older directory profile continues to
+refuse seek. Ordinary directory byte reads still return EISDIR and writes still
+return EBADF. Aliases use the existing retained description and slot machinery.
+No mutable enumeration, arbitrary import, managed exec, full-table replacement
+dup2 parity or production activation is added.
+
+The wrapper fixture binds encoded field offsets and widths to the pinned
+`bsd/sys/dirent.h`, exercises both statfs projections and counted output, checks
+large wide syscall inputs, and retains the native callback controls in every
+profile. Authority, cursor publication and memory-owner behavior are validated
+separately in Server; actual libc opendir/readdir acceptance remains a hosted
+integration gate. The actual cwd/stat hook is also compiled with the enumeration
+profile by `../recorded-stat/run-cwd-probe-host.py`.
+
+Provenance: Apple's public
+[getdirentries](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/getdirentries.2.html),
+[statfs](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/statfs.2.html),
+and [directory](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/directory.3.html)
+contracts, pinned XNU public declarations, and the existing libc layering. The
+explicit whole-batch publication rule does not claim undocumented Apple fault
+ordering. No external implementation code, restricted material or new dependency
+was used.
