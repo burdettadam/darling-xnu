@@ -11,6 +11,7 @@
 
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
+#include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/conversion/fcntl/open.h>
 #include <darling/emulation/conversion/fcntl/fcntl.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
@@ -171,6 +172,23 @@ static void retire_exec_checkout(const dserver_exec_transition_t* transition)
 	// A failed transport cannot replace the original exec error; the listener
 	// has already been notified and remains the asynchronous fallback.
 	(void)dserver_rpc_exec_cancel(transition->process_identity, transition->attempt);
+}
+
+static int capture_standard_descriptors(int descriptors[3], uint32_t flags[3]) {
+	int selected[3];
+	uint32_t selected_flags[3];
+	for (int slot = 0; slot < 3; ++slot) {
+		int native_flags;
+		do { native_flags = LINUX_SYSCALL(__NR_fcntl, slot, LINUX_F_GETFD, 0); }
+		while (native_flags == -LINUX_EINTR);
+		if (native_flags < 0 && native_flags != -LINUX_EBADF) return native_flags;
+		selected[slot] = native_flags < 0 ? -1 : slot;
+		selected_flags[slot] = native_flags >= 0 && (native_flags & FD_CLOEXEC) ?
+			DSERVER_EXEC_STANDARD_CLOEXEC : 0;
+	}
+	memcpy(descriptors, selected, sizeof(selected));
+	memcpy(flags, selected_flags, sizeof(selected_flags));
+	return 0;
 }
 
 long sys_execve(const char* fname, const char** argvp, const char** envp)
@@ -547,9 +565,15 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 	if (selected_exec) {
 		char runtime_root[DSERVER_EXEC_STARTUP_ROOT_CAPACITY];
 		uint32_t version = 0, disposition = 0, root_length = 0;
-		ret = dserver_rpc_exec_startup(exec_transition.process_identity, exec_transition.attempt,
-			fd, environment_fd, dserver_exec_startup_bind, sizeof(runtime_root),
-			&version, &disposition, &root_length, (uint8_t*)runtime_root);
+		int standard[3];
+		uint32_t standard_flags[3];
+		ret = capture_standard_descriptors(standard, standard_flags);
+		if (ret == 0)
+			ret = dserver_rpc_exec_startup(exec_transition.process_identity, exec_transition.attempt,
+				fd, environment_fd, standard[0], standard[1], standard[2],
+				standard_flags[0], standard_flags[1], standard_flags[2],
+				dserver_exec_startup_bind, sizeof(runtime_root),
+				&version, &disposition, &root_length, (uint8_t*)runtime_root);
 		if (ret < 0 || version != DSERVER_EXEC_STARTUP_CONTRACT_VERSION ||
 			disposition != dserver_exec_startup_ordinary_restore ||
 			root_length != selected_root_length || root_length >= sizeof(runtime_root) ||
