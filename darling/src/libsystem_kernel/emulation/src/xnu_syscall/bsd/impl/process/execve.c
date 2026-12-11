@@ -174,6 +174,23 @@ static void retire_exec_checkout(const dserver_exec_transition_t* transition)
 	(void)dserver_rpc_exec_cancel(transition->process_identity, transition->attempt);
 }
 
+// Private exec carriers must not become the caller's standard descriptors when
+// open/pipe/SCM_RIGHTS allocates a previously closed slot. This consumes only an
+// owned descriptor; a failed duplication leaves it available for caller cleanup.
+static int relocate_exec_descriptor(int* descriptor) {
+	if (*descriptor >= 3)
+		return 0;
+	int replacement;
+	do {
+		replacement = LINUX_SYSCALL(__NR_fcntl, *descriptor, LINUX_F_DUPFD_CLOEXEC, 3);
+	} while (replacement == -LINUX_EINTR);
+	if (replacement < 0)
+		return replacement;
+	close_internal(*descriptor);
+	*descriptor = replacement;
+	return 0;
+}
+
 static int capture_standard_descriptors(int descriptors[3], uint32_t flags[3]) {
 	int selected[3];
 	uint32_t selected_flags[3];
@@ -243,6 +260,11 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 		ret = darling_readonly_prepare_exec(vc.path, (size_t)path_length, &fd, &image_size);
 		if (ret < 0)
 			return errno_linux_to_bsd(ret);
+		ret = relocate_exec_descriptor(&fd);
+		if (ret < 0) {
+			close_internal(fd);
+			return errno_linux_to_bsd(ret);
+		}
 		// Preparation admits only the ordinary, direct thin x86_64 image.
 		// Carry its sealed source through the existing loader handoff; neither
 		// pathname expansion nor a public descriptor read may reopen it.
@@ -297,6 +319,11 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 		fd = sys_open_nocancel(fname, BSD_O_RDONLY, 0);
 		if (fd < 0)
 			return fd;
+		ret = relocate_exec_descriptor(&fd);
+		if (ret < 0) {
+			close_internal(fd);
+			return errno_linux_to_bsd(ret);
+		}
 
 		ret = sys_read_nocancel(fd, shebang, sizeof(shebang));
 		if (ret < 0) {
@@ -521,8 +548,19 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 		if (fd >= 0) close_internal(fd);
 		return errno_linux_to_bsd(ret);
 	}
+	for (size_t endpoint = 0; endpoint < 2; ++endpoint) {
+		ret = relocate_exec_descriptor(&dserver_execve_pipe[endpoint]);
+		if (ret < 0) {
+			close_internal(dserver_execve_pipe[0]);
+			close_internal(dserver_execve_pipe[1]);
+			if (fd >= 0) close_internal(fd);
+			return errno_linux_to_bsd(ret);
+		}
+	}
 	if (selected_exec) {
 		ret = darling_exec_environment_capture(guest_environment, &environment_fd);
+		if (ret == 0)
+			ret = relocate_exec_descriptor(&environment_fd);
 		if (ret < 0 || !dserver_exec_environment_format(
 			mldr_environment_env + sizeof(DSERVER_EXEC_ENVIRONMENT_ENV_PREFIX) - 1,
 			sizeof(mldr_environment_env) - (sizeof(DSERVER_EXEC_ENVIRONMENT_ENV_PREFIX) - 1),
@@ -626,7 +664,7 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 			if (ret < 0)
 				goto exec_failed;
 			if (ret & FD_CLOEXEC) {
-				ret = LINUX_SYSCALL(__NR_fcntl, lifetime_pipe, LINUX_F_DUPFD, 0);
+				ret = LINUX_SYSCALL(__NR_fcntl, lifetime_pipe, LINUX_F_DUPFD, 3);
 				if (ret < 0)
 					goto exec_failed;
 				owned_lifetime_pipe = ret;
