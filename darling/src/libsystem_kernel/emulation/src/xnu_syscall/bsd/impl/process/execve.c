@@ -603,6 +603,8 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 	if (selected_exec) {
 		char runtime_root[DSERVER_EXEC_STARTUP_ROOT_CAPACITY];
 		uint32_t version = 0, disposition = 0, root_length = 0;
+		uint32_t plan_kind = 0, plan_mask = 0;
+		int plan[3] = {-1, -1, -1};
 		int standard[3];
 		uint32_t standard_flags[3];
 		ret = capture_standard_descriptors(standard, standard_flags);
@@ -611,8 +613,20 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 				fd, environment_fd, standard[0], standard[1], standard[2],
 				standard_flags[0], standard_flags[1], standard_flags[2],
 				dserver_exec_startup_bind, sizeof(runtime_root),
-				&version, &disposition, &root_length, (uint8_t*)runtime_root);
+				&version, &disposition, &root_length, (uint8_t*)runtime_root,
+				&plan_kind, &plan_mask, &plan[0], &plan[1], &plan[2]);
+		// Bind never changes the predecessor's standard slots. Only the
+		// post-exec loader may receive an owned native disposition plan.
+		bool unexpected_plan = plan_kind != dserver_exec_standard_plan_none || plan_mask ||
+			plan[0] != -1 || plan[1] != -1 || plan[2] != -1;
+		for (unsigned slot = 0; slot < 3; ++slot) {
+			if (plan[slot] < 0) continue;
+			for (unsigned later = slot + 1; later < 3; ++later)
+				if (plan[later] == plan[slot]) plan[later] = -1;
+			close_internal(plan[slot]);
+		}
 		if (ret < 0 || version != DSERVER_EXEC_STARTUP_CONTRACT_VERSION ||
+			unexpected_plan ||
 			disposition != dserver_exec_startup_ordinary_restore ||
 			root_length != selected_root_length || root_length >= sizeof(runtime_root) ||
 			!dserver_exec_startup_root_valid((const uint8_t*)runtime_root, root_length) ||
