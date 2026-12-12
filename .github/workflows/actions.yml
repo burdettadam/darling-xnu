@@ -8,6 +8,7 @@ on:
 
 jobs:
   full_regression:
+    if: github.repository == 'darlinghq/darling-xnu'
     runs-on: ubuntu-latest
     steps:
       - name: Run Shared Action
