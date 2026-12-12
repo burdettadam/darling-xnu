@@ -16,13 +16,16 @@ ln -s "$here/../../../bsd/sys/errno.h" "$work/darwin-errno/sys/errno.h"
 python3 "$server/scripts/generate-rpc-wrappers.py" \
     "$work/generated/darlingserver/rpc.h" "$work/rpc-internal.h" \
     "$work/rpc.c" darlingserver/rpc.h
-set -- -D_GNU_SOURCE -std=gnu11 -Wall -Wextra -g -O1 \
+# Only new public constants missing from Linux's fcntl.h are imported.
+awk '$1 == "#define" && ($2 == "O_DP_AUTHENTICATE" || $2 == "AUTH_OPEN_NOAUTHFD") { print }' \
+    "$here/../../../bsd/sys/fcntl.h" > "$work/darwin-open-extra.h"
+set -- -D_GNU_SOURCE -std=gnu11 -Wall -Wextra -g -O1 -include "$work/darwin-open-extra.h" \
     -I"$work/include" -I"$here/../ownership-inputs/include" \
     -isystem "$work/generated" -isystem "$server/include"
 if [ "${SHARED_PATH_SANITIZE:-0}" = 1 ]; then
     set -- "$@" -fsanitize=address,undefined -fno-omit-frame-pointer
 fi
-"$compiler" "$@" -isystem "$work/darwin-errno" -D__DARWIN_UNIX03=1 \
+"$compiler" "$@" -isystem "$work/darwin-errno" -D__DARWIN_UNIX03=1 -D__DARWIN_C_LEVEL=200809L \
     -Wno-override-init -Wno-sign-compare \
     -c "$emulation/src/conversion/errno.c" -o "$work/errno.o"
 for source in unistd/faccessat unistd/access unistd/fchmodat fcntl/openat; do

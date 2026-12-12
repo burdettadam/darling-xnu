@@ -1,4 +1,5 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/process/execve.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/process/execve_classic.h>
 
 #include <stdint.h>
 #include <stddef.h>
@@ -10,6 +11,7 @@
 #include <mach-o/fat.h>
 
 #include <darling/emulation/common/base.h>
+#include <darling/emulation/common/linux_abi.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/conversion/fcntl/open.h>
@@ -34,6 +36,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
 #define LINUX_SC_PAGESIZE 30
 #endif
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/binpref.h>
 
 #include <darlingserver/rpc.h>
 #include <darlingserver/exec-transition.h>
@@ -230,6 +233,8 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 	bool is_script = false;
 	bool is_macho = false;
 	bool selected_exec = false;
+	bool is_classic = false;
+	const char* classic_argvp[3];
 	char shebang[256];
 	// referenced from the new environment until the execve below, so they
 	// must not be scoped to the block that fills them in
@@ -239,6 +244,7 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 	char mldr_image_env[sizeof(DSERVER_EXEC_IMAGE_ENV_PREFIX) + DSERVER_EXEC_IMAGE_TEXT_SIZE] = DSERVER_EXEC_IMAGE_ENV_PREFIX;
 	char mldr_environment_env[sizeof(DSERVER_EXEC_ENVIRONMENT_ENV_PREFIX) + DSERVER_EXEC_ENVIRONMENT_TEXT_SIZE] = DSERVER_EXEC_ENVIRONMENT_ENV_PREFIX;
 	char android_ld_env[3 * 4096] = { '\0' };
+	char mldr_bprefs_env[64] = { '\0' };
 	size_t selected_root_length = 0;
 
 #if defined(DARLING_TEST_PUBLIC_PATH_QUERIES) && !defined(VARIANT_DYLD)
@@ -331,26 +337,53 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 			return ret;
 		}
 
-		if (ret < 4) {
-			close_internal(fd);
-			return -ENOEXEC;
+		if (ret >= 4) {
+			uint32_t magic = *(uint32_t*)shebang;
+			is_macho = magic == MH_MAGIC || magic == MH_CIGAM || magic == MH_MAGIC_64 || magic == MH_CIGAM_64 || magic == FAT_MAGIC || magic == FAT_CIGAM;
 		}
 
-		//if (ret >= 4)
-		{
-			is_script = shebang[0] == '#' && shebang[1] == '!';
-			if (!is_script)
-			{
-				if (istext(shebang[0]) && istext(shebang[1]) && istext(shebang[2]) && istext(shebang[3]))
-				{
-					strcpy(shebang, "#!/bin/sh\n");
-					is_script = true;
-				}
+		// Preserve upstream's classic-app launcher on the native route. The
+		// selected managed route above only admits its direct thin image.
+		if (!is_macho && execve_classic_candidate((const uint8_t*)shebang, ret)) {
+			struct vchroot_expand_args launcher = { .flags = VCHROOT_FOLLOW, .dfd = get_perthread_wd() };
+			strcpy(launcher.path, EXECVE_CLASSIC_LAUNCHER);
+			int launcher_fd = vchroot_expand(&launcher) < 0 ? -1 :
+				sys_open_nocancel(EXECVE_CLASSIC_LAUNCHER, BSD_O_RDONLY, 0);
+			if (launcher_fd >= 0) {
+				is_classic = execve_classic_app(fd, vc.dfd, vc.path, fname,
+					(const uint8_t*)shebang, ret) != 0;
+				if (is_classic) {
+					int relocated = relocate_exec_descriptor(&launcher_fd);
+					if (relocated < 0) {
+						close_internal(launcher_fd);
+						close_internal(fd);
+						return errno_linux_to_bsd(relocated);
+					}
+					close_internal(fd);
+					fd = launcher_fd;
+					classic_argvp[0] = argvp[0] ? argvp[0] : fname;
+					classic_argvp[1] = fname;
+					classic_argvp[2] = NULL;
+					argvp = classic_argvp;
+					strcpy(vc.path, launcher.path);
+					is_macho = true;
+				} else close_internal(launcher_fd);
 			}
 		}
 
-		uint32_t magic = *(uint32_t*)shebang;
-		is_macho = magic == MH_MAGIC || magic == MH_CIGAM || magic == MH_MAGIC_64 || magic == MH_CIGAM_64 || magic == FAT_MAGIC || magic == FAT_CIGAM;
+		if (!is_classic && ret < 4) {
+			close_internal(fd);
+			return -ENOEXEC;
+		}
+		if (!is_classic) {
+			is_script = shebang[0] == '#' && shebang[1] == '!';
+			if (!is_script && istext(shebang[0]) && istext(shebang[1]) &&
+				istext(shebang[2]) && istext(shebang[3])) {
+				strcpy(shebang, "#!/bin/sh\n");
+				is_script = true;
+			}
+		}
+
 		// Only a direct Mach-O image carries this exact classified object through
 		// checkout and native exec. Scripts continue to load their interpreter.
 		if (!is_macho || is_script) {
@@ -466,13 +499,21 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 		int add_android_ld = selected_exec ? 0 :
 			android_ld_library_path(android_ld_env, sizeof(android_ld_env), mldr_path, envp);
 
+		// A caller that gave no architecture preferences of its own (posix_spawn does, and then the entry is
+		// there already) starts the program with the exec affinity of this process
+		cpu_type_t affinity_prefs[BINPREF_COUNT];
+		int add_bprefs = !selected_exec && env_value(envp, "__mldr_bprefs") == NULL && exec_affinity_prefs(affinity_prefs);
+		if (add_bprefs)
+			__simple_snprintf(mldr_bprefs_env, sizeof(mldr_bprefs_env) - 1, "__mldr_bprefs=%x,%x,%x,%x",
+				affinity_prefs[0], affinity_prefs[1], affinity_prefs[2], affinity_prefs[3]);
+
 		// count original env vars (handling NULL envp safely)
 		if (!selected_exec && envp) {
 			while (envp[len]) len++;
 		}
 
 		const int new_env_count = (have_nofile_env ? 4 : 3) + add_android_ld +
-			(fd >= 0) + 2 * selected_exec;
+			(fd >= 0) + 2 * selected_exec + add_bprefs;
 
 		// allocate a new envp and env0, env1 (+1 for trailing NULL)
 		modenvp = (const char**)__builtin_alloca(sizeof(void*) * (len + new_env_count + 1));
@@ -505,6 +546,8 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 			// environment never becomes native dynamic-loader input.
 			modenvp[env_idx++] = mldr_environment_env;
 		}
+		if (add_bprefs)
+			modenvp[env_idx++] = mldr_bprefs_env;
 
 		// append original env vars
 		if (envp) {
@@ -692,6 +735,30 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 	// Ordinary guest variables are restored from the admitted sealed carrier.
 	if (!selected_exec)
 		_xtrace_execve_inject(&envp);
+
+#ifdef LINUX_ABI_GUEST_BIG_ENDIAN
+	// The kernel reads the argument and environment vectors, arrays of pointers: it gets little-endian copies
+	if (argvp != NULL)
+	{
+		int count = 0;
+		while (argvp[count])
+			count++;
+		const char** copy = (const char**) __builtin_alloca(sizeof(void*) * (count + 1));
+		memcpy(copy, argvp, sizeof(void*) * (count + 1));
+		linux_le32_array(copy, count + 1);
+		argvp = copy;
+	}
+	if (envp != NULL)
+	{
+		int count = 0;
+		while (envp[count])
+			count++;
+		const char** copy = (const char**) __builtin_alloca(sizeof(void*) * (count + 1));
+		memcpy(copy, envp, sizeof(void*) * (count + 1));
+		linux_le32_array(copy, count + 1);
+		envp = copy;
+	}
+#endif
 
 	ret = LINUX_SYSCALL(__NR_execve, path_to_exec, argvp, envp);
 exec_failed:

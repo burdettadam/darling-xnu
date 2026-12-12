@@ -135,7 +135,7 @@ static unsigned long long dev_linux_to_bsd(unsigned long long value) { return va
                            check=True, timeout=30)
             objects.append(output)
 
-        darwin = ["-isystem", str(work / "darwin-errno"), "-D__DARWIN_UNIX03=1"]
+        darwin = ["-isystem", str(work / "darwin-errno"), "-D__DARWIN_UNIX03=1", "-D__DARWIN_C_LEVEL=200809L"]
         compile_file(work / "errno.c", darwin + ["-Wno-override-init", "-Wno-sign-compare"])
         for source in adapters:
             # The historical lstat body uses strcpy without including its

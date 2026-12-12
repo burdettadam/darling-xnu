@@ -37,6 +37,7 @@
 #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/sysctl_proc.h>
+#include <darling/emulation/xnu_syscall/mach/impl/mach_time.h>
 #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readline.h>
 #include <darling/emulation/conversion/common_at.h>
@@ -228,7 +229,7 @@ static bool parse_smaps_firstline(
 	uint64_t* vst_ino,
 	char* vip_path
 );
-static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer, int32_t bufsize);
+static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer, int32_t bufsize, bool only_vnodes);
 static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsize);
 static long _proc_pidonfo_uniqinfo(int32_t pid, void* buffer, int32_t bufsize);
 static long _proc_pidinfo_tbsdinfo(int32_t pid, void* buffer, int32_t bufsize);
@@ -249,7 +250,12 @@ long _proc_pidinfo(int32_t pid, uint32_t flavor, uint64_t arg, void* buffer, int
 		// Usage example: https://github.com/fhunleth/android_external_lsof/blob/master/dialects/darwin/libproc/dproc.c
 		case PROC_PIDREGIONPATHINFO:
 		{
-			return _proc_pidinfo_regionpathinfo(pid, arg, buffer, bufsize);
+			return _proc_pidinfo_regionpathinfo(pid, arg, buffer, bufsize, false);
+		}
+		case PROC_PIDREGIONPATHINFO2:
+		{
+			// Darwin's ...INFO2 answers only regions backed by a vnode.
+			return _proc_pidinfo_regionpathinfo(pid, arg, buffer, bufsize, true);
 		}
 		case PROC_PIDT_SHORTBSDINFO:
 		{
@@ -399,7 +405,8 @@ static void _proc_bsdinfo_credentials(struct proc_bsdinfo* info, const dserver_p
 	info->pbi_gid = credentials->effective_gid;
 	info->pbi_rgid = credentials->real_gid;
 	info->pbi_svgid = credentials->saved_gid;
-	info->pbi_flags = (info->pbi_flags & ~P_LP64) | (credentials->is_64_bit ? P_LP64 : 0);
+	info->pbi_flags = (info->pbi_flags & ~PROC_FLAG_LP64) |
+		(credentials->is_64_bit ? PROC_FLAG_LP64 : 0);
 }
 
 static long _proc_pidinfo_tbsdinfo(int32_t pid, void* buffer, int32_t bufsize)
@@ -609,7 +616,7 @@ static long _proc_pidinfo_regionpath_setup(int32_t pid, struct rdline_buffer* bu
 	return fd;
 };
 
-static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer, int32_t bufsize)
+static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer, int32_t bufsize, bool only_vnodes)
 {
 	struct rdline_buffer buf;
 	int fd;
@@ -644,7 +651,14 @@ static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer
 				my_rpi.prp_vip.vip_path
 			))
 			{
-				if (arg >= my_rpi.prp_prinfo.pri_address && arg < (my_rpi.prp_prinfo.pri_address + my_rpi.prp_prinfo.pri_size))
+				if (only_vnodes)
+				{
+					// PROC_PIDREGIONPATHINFO2 answers the first region backed by a vnode (one that has
+					// a path) that ends above the address: the one containing it, or else the next one.
+					if (arg < (my_rpi.prp_prinfo.pri_address + my_rpi.prp_prinfo.pri_size) && my_rpi.prp_vip.vip_path[0] == '/')
+						foundRegion = true;
+				}
+				else if (arg >= my_rpi.prp_prinfo.pri_address && arg < (my_rpi.prp_prinfo.pri_address + my_rpi.prp_prinfo.pri_size))
 				{
 					foundRegion = true;
 				}
@@ -662,8 +676,16 @@ static long _proc_pidinfo_regionpathinfo(int32_t pid, uint64_t arg, void* buffer
 		// TODO: Provide information in struct vinfo_stat
 	}
 
+	if (!foundRegion && only_vnodes)
+	{
+		// Darwin answers EINVAL when no vnode-backed region ends above the address
+		// (observed on macOS 26.7.3 and 10.14.4); PROC_PIDREGIONPATHINFO keeps ESRCH.
+		return -EINVAL;
+	}
+
 	memcpy(buffer, &my_rpi, sizeof(my_rpi));
-	return foundRegion ? 1 : -ESRCH;
+	// proc_pidinfo returns the number of bytes it filled in
+	return foundRegion ? (long) sizeof(my_rpi) : -ESRCH;
 }
 
 static long _proc_pidinfo_regionpath(int32_t pid, uint64_t arg, void* buffer, int32_t buffer_size) {
@@ -1856,8 +1878,9 @@ static long _proc_pidinfo_pidrusage(int32_t pid, uint32_t flavor, void* buffer, 
 	if (page_size <= 0)
 		page_size = 4096;
 
-	ri->ri_user_time = (utime * 1000000000ULL) / ticks_per_sec;
-	ri->ri_system_time = (stime * 1000000000ULL) / ticks_per_sec;
+	// in mach absolute time units, like on Apple silicon: callers convert with mach_timebase_info
+	ri->ri_user_time = darling_ns_to_mach((utime * 1000000000ULL) / ticks_per_sec);
+	ri->ri_system_time = darling_ns_to_mach((stime * 1000000000ULL) / ticks_per_sec);
 	ri->ri_pageins = majflt;
 	ri->ri_resident_size = rss * page_size;
 	ri->ri_phys_footprint = rss * page_size;

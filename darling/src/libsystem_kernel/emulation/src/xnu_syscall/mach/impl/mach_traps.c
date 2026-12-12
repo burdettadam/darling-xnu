@@ -19,6 +19,8 @@
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/xnu_syscall/mach/impl/mach_sq.h>
+#include <darling/emulation/xnu_syscall/mach/impl/mach_time.h>
+#include <darling/emulation/xnu_syscall/mach/impl/mach_msg_order.h>
 
 #include <darlingserver/rpc.h>
 #include <darlingserver/rpc-supplement.h>
@@ -118,7 +120,7 @@ static int ool_free_collect(const mach_msg_header_t* msg, mach_msg_size_t send_s
 #endif
 }
 
-mach_msg_return_t mach_msg_overwrite_trap_impl(
+mach_msg_return_t mach_msg_overwrite_aux_trap_impl(
 				mach_msg_header_t *msg,
 				mach_msg_option_t option,
 				mach_msg_size_t send_size,
@@ -127,13 +129,13 @@ mach_msg_return_t mach_msg_overwrite_trap_impl(
 				mach_msg_timeout_t timeout,
 				mach_port_name_t notify,
 				mach_msg_header_t *rcv_msg,
-				mach_msg_size_t rcv_limit)
+				const struct darling_mach_msg_auxiliary *auxiliary)
 {
 	int code;
 	mach_msg_return_t result;
 
 	// simple messages to this task's own ports in shared-queue mode
-	if (mach_sq_msg(msg, option, send_size, rcv_size, rcv_name, timeout, rcv_msg, &result))
+	if (!auxiliary && mach_sq_msg(msg, option, send_size, rcv_size, rcv_name, timeout, rcv_msg, &result))
 		return result;
 
 retry:
@@ -141,8 +143,44 @@ retry:
 		struct ool_free_range ool[OOL_FREE_MAX];
 		int nool = (option & MACH_SEND_MSG) ? ool_free_collect(msg, send_size, ool) : 0;
 
-		code = dserver_rpc_mach_msg_overwrite(msg, nool > 0 ? (option | DSERVER_MACH_SEND_CLIENT_FREES_OOL) : option,
-			send_size, rcv_size, rcv_name, timeout, notify, rcv_msg);
+#ifdef LINUX_ABI_GUEST_BIG_ENDIAN
+		if (option & MACH_SEND_MSG)
+			mach_msg_order_send(msg, send_size);
+#endif
+
+		mach_msg_option_t rpc_options = nool > 0 ? (option | DSERVER_MACH_SEND_CLIENT_FREES_OOL) : option;
+		if (auxiliary) {
+			code = dserver_rpc_mach_msg_overwrite_aux(msg, rpc_options, send_size, rcv_size, rcv_name, timeout, notify,
+				rcv_msg, auxiliary->send, auxiliary->send_size, auxiliary->receive, auxiliary->receive_size,
+				auxiliary->receive_vector);
+		} else {
+			code = dserver_rpc_mach_msg_overwrite(msg, rpc_options, send_size, rcv_size, rcv_name, timeout, notify, rcv_msg);
+		}
+
+#ifdef LINUX_ABI_GUEST_BIG_ENDIAN
+		// what is in the buffers now: the message sent, unless a message (or with MACH_RCV_LARGE, the header of one
+		// too large) was received into the same buffer
+		{
+			mach_msg_header_t* const rcv_buffer = rcv_msg ? rcv_msg : msg;
+			const mach_msg_return_t mr = (code >= 0) ? (code & ~DSERVER_MACH_MSG_OOL_COPIED_IN) : MACH_MSG_SUCCESS;
+			const bool received = (option & MACH_RCV_MSG) && code >= 0 && mr == MACH_MSG_SUCCESS;
+			const bool too_large = (option & MACH_RCV_MSG) && (option & MACH_RCV_LARGE) && code >= 0 && mr == MACH_RCV_TOO_LARGE;
+			if ((option & MACH_SEND_MSG) && !((received || too_large) && rcv_buffer == msg))
+				mach_msg_order_unsend(msg, send_size);
+			if (received)
+				mach_msg_order_received(rcv_buffer, rcv_size);
+			else if (too_large)
+				mach_msg_order_header(rcv_buffer);
+			if (auxiliary && auxiliary->receive_size && (option & MACH_RCV_MSG) &&
+			    (received || mr == MACH_RCV_TOO_LARGE)) {
+				uint32_t header[2];
+				size_t size = too_large ? sizeof(header[0]) : sizeof(header);
+				__builtin_memcpy(header, auxiliary->receive, size);
+				linux_le32_array(header, size / sizeof(header[0]));
+				__builtin_memcpy(auxiliary->receive, header, size);
+			}
+		}
+#endif
 
 		// copied in (a send's restart only comes after its copyin): XNU has removed the memory by now
 		if (nool > 0 && ((code >= 0 && (code & DSERVER_MACH_MSG_OOL_COPIED_IN)) || code == -DSERVER_RPC_RESTART))
@@ -183,6 +221,15 @@ retry:
 	return code;
 }
 
+mach_msg_return_t mach_msg_overwrite_trap_impl(mach_msg_header_t *msg, mach_msg_option_t option,
+	mach_msg_size_t send_size, mach_msg_size_t rcv_size, mach_port_name_t rcv_name,
+	mach_msg_timeout_t timeout, mach_port_name_t notify, mach_msg_header_t *rcv_msg,
+	mach_msg_size_t rcv_limit)
+{
+	return mach_msg_overwrite_aux_trap_impl(msg, option, send_size, rcv_size, rcv_name, timeout,
+		notify, rcv_msg, NULL);
+}
+
 kern_return_t semaphore_signal_trap_impl(
 				mach_port_name_t signal_name)
 {
@@ -217,22 +264,21 @@ kern_return_t semaphore_signal_thread_trap_impl(
 	return KERN_FAILURE;
 }
 
-extern uint64_t mach_absolute_time(void);
-
 #define SEMAPHORE_NSEC_PER_SEC 1000000000ull
 
 // The four semaphore wait traps share this. The server answers -DSERVER_RPC_RESTART when one of Darling's own
 // interrupts of the thread (a suspension, or a call the server makes the thread perform) ended the wait;
 // in XNU, these don't end the wait, so wait again. The semaphore of a *_signal variant has been signaled by
-// then, so only the wait is made again, and a timed wait keeps its original deadline (mach_absolute_time()
-// counts nanoseconds in Darling). Test: tests/mach-semaphore-thread-suspend.c in the main tree.
+// then, so only the wait is made again, and a timed wait keeps its original deadline (darling_monotonic_ns()
+// counts nanoseconds, which mach_absolute_time() does not on arm64).
+// Test: tests/mach-semaphore-thread-suspend.c in the main tree.
 static kern_return_t semaphore_wait_common(const char* name, mach_port_name_t wait_name, mach_port_name_t signal_name,
 		bool timed, unsigned int sec, clock_res_t nsec)
 {
 	uint64_t deadline = 0;
 
 	if (timed) {
-		deadline = mach_absolute_time() + (uint64_t)sec * SEMAPHORE_NSEC_PER_SEC + (uint32_t)nsec;
+		deadline = darling_monotonic_ns() + (uint64_t)sec * SEMAPHORE_NSEC_PER_SEC + (uint32_t)nsec;
 	}
 
 	for (;;) {
@@ -251,7 +297,7 @@ static kern_return_t semaphore_wait_common(const char* name, mach_port_name_t wa
 		if (code == -DSERVER_RPC_RESTART) {
 			signal_name = MACH_PORT_NULL;
 			if (timed) {
-				uint64_t now = mach_absolute_time();
+				uint64_t now = darling_monotonic_ns();
 				if (now >= deadline) {
 					return KERN_OPERATION_TIMED_OUT;
 				}
@@ -263,7 +309,8 @@ static kern_return_t semaphore_wait_common(const char* name, mach_port_name_t wa
 		}
 
 		if (code < 0) {
-			if (code == -LINUX_EINTR) {
+			// the server is gone (the container is shutting down)
+			if (code == -LINUX_EINTR || code == -LINUX_ECONNREFUSED) {
 				return KERN_ABORTED;
 			}
 			__simple_printf("%s failed (internally): %d\n", name, code);
@@ -395,6 +442,46 @@ kern_return_t _kernelrpc_mach_vm_protect_trap_impl(
 	if (target != 0 && target != mach_task_self())
 		return MACH_SEND_INVALID_DEST;
 
+	/* XNU vm_map_protect semantics for the maximum protection
+	 * (see mman.c). set_maximum used to be ignored: the requested value was
+	 * applied as the current protection and no maximum was kept. */
+	// Off unless DARLING_ENFORCE_MAX_PROTECTION is set (see mman.c): then behave as before the table existed.
+	const bool enforce = __darling_maxprot_enabled() != 0;
+	if (enforce && set_maximum) {
+		// VM_PROT_COPY is ignored when setting the maximum, and bits that are no protection are
+		// refused (observed on macOS 26.7.3 and 10.14.4).
+		if (new_protection & ~(VM_PROT_ALL | VM_PROT_COPY))
+			return KERN_INVALID_ARGUMENT;
+		if (size == 0)
+			return KERN_SUCCESS;
+		if (__darling_maxprot_lower(address, size, new_protection & VM_PROT_ALL) != 0)
+			return KERN_PROTECTION_FAILURE;
+		/* the current protection is lowered to fit the new maximum */
+		__darling_maxprot_clamp_current(address, size, new_protection & VM_PROT_ALL);
+		return KERN_SUCCESS;
+	}
+
+	/* VM_PROT_COPY asks for a private copy, so the range's maximum becomes
+	 * everything again and the new protection may exceed the old maximum. The
+	 * cap is dropped before the change (mprotect itself enforces the cap), but
+	 * saved first and restored if the change fails, so a failed request keeps
+	 * its cap. A plain request must stay within the maximum.
+	 * (This does not make the mapping copy-on-write the way XNU does; without
+	 * that, VM_PROT_COPY on a read-only shared mapping still differs.) */
+	bool copy = enforce && (new_protection & VM_PROT_COPY) != 0;
+	struct dc_maxprot_save saved_entries[8];
+	int saved_count = 0; /* >=0: entries in saved_entries; -1: too many, use saved_max */
+	int saved_max = 0;
+	if (copy) {
+		saved_count = __darling_maxprot_save(address, size, saved_entries,
+		    (int)(sizeof(saved_entries) / sizeof(saved_entries[0])));
+		if (saved_count < 0)
+			saved_max = __darling_maxprot_get(address, size); /* >8 caps: fall back to the intersection */
+		__darling_maxprot_forget(address, size);
+	} else if (enforce && !__darling_maxprot_allows(address, size, new_protection & VM_PROT_ALL)) {
+		return KERN_PROTECTION_FAILURE;
+	}
+
 	if (new_protection & VM_PROT_READ)
 		prot |= PROT_READ;
 	if (new_protection & VM_PROT_WRITE)
@@ -403,8 +490,17 @@ kern_return_t _kernelrpc_mach_vm_protect_trap_impl(
 		prot |= PROT_EXEC;
 
 	ret = mprotect((void*)address, size, prot);
-	if (ret == -1)
+	if (ret == -1) {
+		if (copy) {
+			/* restore each subrange's original cap, so a failed COPY leaves
+			 * the table exactly as it was */
+			if (saved_count >= 0)
+				__darling_maxprot_load(saved_entries, saved_count);
+			else
+				__darling_maxprot_record(address, size, saved_max);
+		}
 		return KERN_FAILURE;
+	}
 
 	return KERN_SUCCESS;
 }
@@ -418,9 +514,9 @@ kern_return_t _kernelrpc_mach_vm_map_trap_impl(
 				vm_prot_t cur_protection
 )
 {
-	// We cannot allocate memory in other processes
+	// like XNU's trap, which maps only into the caller: MACH_SEND_INVALID_DEST sends libsyscall to the MIG path
 	if (target != 0 && target != mach_task_self())
-		return KERN_FAILURE;
+		return MACH_SEND_INVALID_DEST;
 
 	void* addr;
 	int prot = 0;
@@ -740,6 +836,12 @@ kern_return_t _kernelrpc_mach_port_get_attributes_impl(
 {
 	int code = dserver_rpc_mach_port_get_attributes(target, name, flavor, port_info_out, port_info_outCnt);
 
+#ifdef LINUX_ABI_GUEST_BIG_ENDIAN
+	// the server stores the integers of the port information in its own byte order
+	if (code == KERN_SUCCESS && port_info_outCnt != NULL)
+		linux_le32_array(port_info_out, *port_info_outCnt);
+#endif
+
 	if (code < 0) {
 		__simple_printf("mach_port_get_attributes failed (internally): %d\n", code);
 		__simple_abort();
@@ -866,6 +968,28 @@ kern_return_t syscall_thread_switch_impl(
 	return KERN_SUCCESS;
 }
 
+kern_return_t host_create_mach_voucher_trap_impl(mach_port_name_t host, mach_voucher_attr_raw_recipe_array_t recipes,
+	int recipes_size, mach_port_name_t *voucher)
+{
+	int code = dserver_rpc_host_create_mach_voucher(host, recipes, recipes_size, voucher);
+	if (code < 0) {
+		__simple_printf("host_create_mach_voucher failed (internally): %d\n", code);
+		__simple_abort();
+	}
+	return code;
+}
+
+kern_return_t mach_voucher_extract_attr_recipe_trap_impl(mach_port_name_t voucher, mach_voucher_attr_key_t key,
+	mach_voucher_attr_raw_recipe_t recipe, mach_msg_type_number_t *recipe_size)
+{
+	int code = dserver_rpc_mach_voucher_extract_attr_recipe(voucher, key, recipe, recipe_size);
+	if (code < 0) {
+		__simple_printf("mach_voucher_extract_attr_recipe failed (internally): %d\n", code);
+		__simple_abort();
+	}
+	return code;
+}
+
 mach_port_name_t task_self_trap_impl(void)
 {
 	unsigned int port_name;
@@ -959,7 +1083,7 @@ kern_return_t mk_timer_destroy_impl(mach_port_name_t name)
 
 kern_return_t mk_timer_arm_impl(mach_port_name_t name, uint64_t expire_time)
 {
-	int code = dserver_rpc_mk_timer_arm(name, expire_time);
+	int code = dserver_rpc_mk_timer_arm(name, darling_mach_to_ns(expire_time));
 
 	if (code < 0) {
 		__simple_printf("mk_timer_arm failed (internally): %d\n", code);
@@ -972,6 +1096,9 @@ kern_return_t mk_timer_arm_impl(mach_port_name_t name, uint64_t expire_time)
 kern_return_t mk_timer_cancel_impl(mach_port_name_t name, uint64_t *result_time)
 {
 	int code = dserver_rpc_mk_timer_cancel(name, result_time);
+
+	if (code == KERN_SUCCESS && result_time != NULL)
+		*result_time = darling_ns_to_mach(*result_time);
 
 	if (code < 0) {
 		__simple_printf("mk_timer_cancel failed (internally): %d\n", code);

@@ -8,15 +8,12 @@
 
 extern struct elf_calls* _elfcalls;
 
-#if defined(__aarch64__)
-// On ARM64 the loader states how large its table is (see elfcalls_size.h), and
-// members past that size are not used: a loader built without a member leaves
-// whatever follows its table in that slot.
+// The loader states how large its table is (see elfcalls_size.h). Newly
+// appended callbacks are never read beyond its advertised table.
 extern size_t _elfcalls_size;
 
 #define ELFCALLS_HAS_FIELD(field) (_elfcalls && \
 	_elfcalls_size >= __builtin_offsetof(struct elf_calls, field) + sizeof(_elfcalls->field))
-#endif
 
 struct elf_calls* elfcalls(void)
 {
@@ -48,6 +45,25 @@ long native_sysconf(int name)
 		return _elfcalls->sysconf(name);
 	return -1;
 }
+
+#if defined(__aarch64__)
+bool __darling_guest_arm64_hwcaps(uint64_t caps[2])
+{
+#if defined(DARLING_ELFCALLS_HAS_ARM64_GUEST_HWCAP)
+	if (!_elfcalls || _elfcalls_size < sizeof(struct arm64_elf_calls))
+		return false;
+	const struct arm64_elf_calls* calls = (const struct arm64_elf_calls*)_elfcalls;
+	if (!calls->guest_hwcap)
+		return false;
+	caps[0] = ELFCALL(calls, guest_hwcap)(0);
+	caps[1] = ELFCALL(calls, guest_hwcap)(1);
+	return true;
+#else
+	(void)caps;
+	return false;
+#endif
+}
+#endif
 
 int native_fork(void)
 {
@@ -134,3 +150,27 @@ int __dserver_process_lifetime_pipe_refresh(void) {
 void __dserver_close_process_lifetime_pipe(int fd) {
 	return elfcalls()->dserver_close_process_lifetime_pipe(fd);
 };
+
+#if defined(__i386__)
+__attribute__((visibility("hidden")))
+long __linux_syscall_kernel(long a1, long a2, long a3, long a4, long a5, long a6, int nr);
+
+// linux_syscall() comes here for rt_sigaction, rt_sigprocmask and sigaltstack. A loader that runs
+// this code in the processor's compatibility mode inside a 64-bit process installs the handlers
+// itself (see linux_signal_syscall in elfcalls.h); otherwise they go to the kernel.
+__attribute__((visibility("hidden")))
+long __linux_signal_syscall(long a1, long a2, long a3, long a4, long a5, long a6, int nr)
+{
+	if (ELFCALLS_HAS_FIELD(linux_signal_syscall) && _elfcalls->linux_signal_syscall)
+		return _elfcalls->linux_signal_syscall(nr, a1, a2, a3, a4);
+	return __linux_syscall_kernel(a1, a2, a3, a4, a5, a6, nr);
+}
+#endif
+
+int __darling_free_host_block(void* ptr) {
+	if (!ELFCALLS_HAS_FIELD(free_host_block))
+		return 0;
+	if (!_elfcalls || !_elfcalls->free_host_block)
+		return 0;
+	return ELFCALL(_elfcalls, free_host_block)(ptr);
+}

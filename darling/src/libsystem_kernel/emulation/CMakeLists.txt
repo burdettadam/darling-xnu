@@ -34,6 +34,8 @@ include_directories(
 	${CMAKE_CURRENT_BINARY_DIR}/src/other
 	${CMAKE_BINARY_DIR}/src/external/darlingserver/include
 	${CMAKE_SOURCE_DIR}/src/external/darlingserver/include
+	# pef/macbinary.h, the MacBinary rules of LaunchCFMApp (execve_classic.c)
+	${CMAKE_SOURCE_DIR}/src/libpef/include
 )
 
 mig(src/other/signal/mach_exc.defs)
@@ -52,10 +54,12 @@ set(common_sources
 	src/common/base.c
 	src/common/simple.c
 	src/common/user_memory.c
+	src/common/linux_abi.c
 )
 
 set(conversion_sources
 	src/conversion/fcntl/open.c
+	src/conversion/iovec.c
 	src/conversion/network/cmsg.c
 	src/conversion/network/duct.c
 	src/conversion/network/getsockopt.c
@@ -106,6 +110,14 @@ set(linux_premigration_sources
 	src/linux_premigration/ext/uname.c
 	src/linux_premigration/misc/ioctl.c
 	src/linux_premigration/resources/dserver-rpc-defs.c
+	src/linux_premigration/signal/arm64_insn_emu.c
+	src/linux_premigration/signal/arm64_insn_table.c
+	src/linux_premigration/signal/arm64_insn_table_crypto.c
+	src/linux_premigration/signal/arm64_insn_table_fp.c
+	src/linux_premigration/signal/arm64_insn_table_fp16.c
+	src/linux_premigration/signal/arm64_insn_table_lse.c
+	src/linux_premigration/signal/arm64_insn_table_misc.c
+	src/linux_premigration/signal/arm64_insn_table_simd.c
 	src/linux_premigration/signal/sig_restorer.S
 	src/linux_premigration/signal/sigexc.c
 	src/linux_premigration/elfcalls_wrapper.c
@@ -125,6 +137,8 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/helper/stat/readonly_guest_stat.c
 	src/xnu_syscall/bsd/helper/stat/readonly_guest_statfs.c
 	src/xnu_syscall/bsd/helper/stat/mount_options.c
+	src/xnu_syscall/bsd/helper/xattr/appledouble.c
+	src/xnu_syscall/bsd/helper/xattr/xattr_store.c
 
 	src/xnu_syscall/bsd/helper/ioctl/termios.c
 	src/xnu_syscall/bsd/helper/ioctl/filio.c
@@ -133,6 +147,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/helper/misc/readline.c
 	src/xnu_syscall/bsd/helper/misc/fdpath.c
 	src/xnu_syscall/bsd/helper/misc/fstore_passthrough.c
+	src/xnu_syscall/bsd/helper/misc/binpref.c
 	src/xnu_syscall/bsd/helper/misc/nofile_limit.c
 	src/xnu_syscall/bsd/helper/misc/ownership.c
 	src/xnu_syscall/bsd/helper/misc/file_metadata.c
@@ -156,6 +171,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/helper/misc/sysctl_unspec.c
 	src/xnu_syscall/bsd/helper/misc/sysctl_vm.c
 	src/xnu_syscall/bsd/helper/network/duct.c
+	src/xnu_syscall/bsd/helper/network/kernel_control.c
 	src/xnu_syscall/bsd/helper/network/nosigpipe.c
 	src/xnu_syscall/bsd/helper/network/sockopt_extra.c
 
@@ -210,6 +226,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/impl/misc/iopolicysys.c
 	src/xnu_syscall/bsd/impl/misc/kdebug_trace.c
 	src/xnu_syscall/bsd/impl/misc/mac_syscall.c
+	src/xnu_syscall/bsd/impl/misc/os_fault_with_payload.c
 	src/xnu_syscall/bsd/impl/misc/proc_info.c
 	src/xnu_syscall/bsd/impl/misc/ptrace.c
 	src/xnu_syscall/bsd/impl/misc/reboot.c
@@ -237,12 +254,14 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/impl/network/sendmsg.c
 	src/xnu_syscall/bsd/impl/network/sendfile.c
 	src/xnu_syscall/bsd/impl/network/msg_x.c
+	src/xnu_syscall/bsd/impl/network/necp.c
 	src/xnu_syscall/bsd/impl/network/sendto.c
 	src/xnu_syscall/bsd/impl/network/setsockopt.c
 	src/xnu_syscall/bsd/impl/network/shutdown.c
 	src/xnu_syscall/bsd/impl/network/socket.c
 	src/xnu_syscall/bsd/impl/network/socketpair.c
 	src/xnu_syscall/bsd/impl/process/execve.c
+	src/xnu_syscall/bsd/impl/process/execve_classic.c
 	src/xnu_syscall/bsd/impl/process/fork.c
 	src/xnu_syscall/bsd/impl/process/getpriority.c
 	src/xnu_syscall/bsd/impl/process/posix_spawn.c
@@ -413,6 +432,7 @@ set(xnu_syscall_mach_sources
 
 	src/xnu_syscall/mach/impl/mach_time.c
 	src/xnu_syscall/mach/impl/mach_traps.c
+	src/xnu_syscall/mach/impl/mach_msg_order.c
 	src/xnu_syscall/mach/impl/mach_sq.c
 	${CMAKE_SOURCE_DIR}/src/external/darlingserver/sq/mach-sq.c
 )
@@ -446,6 +466,20 @@ set_source_files_properties(src/legacy_path/signal/sigexc.c PROPERTIES OBJECT_DE
 set_source_files_properties(${CMAKE_BINARY_DIR}/src/external/darlingserver/src/rpc.c PROPERTIES
 	GENERATED TRUE
 	COMPILE_FLAGS "-include ${CMAKE_CURRENT_SOURCE_DIR}/include/linux_premigration/resources/dserver-rpc-defs.h"
+)
+
+# The arm64 instruction emulation runs in the SIGILL handler, possibly before libsystem_c, which provides the
+# stack protector's guard and failure handler, is initialized: keep it independent of them.
+set_source_files_properties(
+	src/linux_premigration/signal/arm64_insn_emu.c
+	src/linux_premigration/signal/arm64_insn_table.c
+	src/linux_premigration/signal/arm64_insn_table_crypto.c
+	src/linux_premigration/signal/arm64_insn_table_fp.c
+	src/linux_premigration/signal/arm64_insn_table_fp16.c
+	src/linux_premigration/signal/arm64_insn_table_lse.c
+	src/linux_premigration/signal/arm64_insn_table_misc.c
+	src/linux_premigration/signal/arm64_insn_table_simd.c
+	PROPERTIES COMPILE_OPTIONS "-fno-stack-protector"
 )
 
 include_directories(
@@ -631,3 +665,25 @@ set_tests_properties(xnu_process_info_credentials PROPERTIES TIMEOUT 60)
 
 make_fat(emulation)
 make_fat(emulation_dyld)
+
+# The ppc slice (opt-in, see cmake/darling_ppc.cmake) runs under mldr's ppc backend and speaks the i386 Linux ABI in
+# little-endian to it (include/common/linux_abi.h).
+if (DARLING_PPC)
+	set(MIG_MULTIARCH ppc)
+	mig(src/other/signal/mach_exc.defs)
+	unset(MIG_MULTIARCH)
+
+	set(PPC_OBJECT_SOURCES_emulation ${emulation_sources})
+	list(REMOVE_ITEM PPC_OBJECT_SOURCES_emulation ${CMAKE_CURRENT_BINARY_DIR}/src/other/signal/mach_excUser.c)
+	list(APPEND PPC_OBJECT_SOURCES_emulation
+		${CMAKE_CURRENT_BINARY_DIR}/src/other/signal/mach_exc-ppc-User.c
+		# libsimple_darling, whose locks the layer uses
+		${CMAKE_SOURCE_DIR}/src/libsimple/src/lock.c)
+	set(PPC_OBJECT_OPTIONS_emulation -fvisibility=hidden -fno-builtin -std=gnu99 -DLIBSIMPLE_DARLING=1
+		-I${CMAKE_SOURCE_DIR}/src/libsimple/include)
+	darling_ppc_object_library(emulation)
+	# The variant dyld links (system_kernel_static): the same sources, with the -DVARIANT_DYLD of emulation_dyld
+	set(PPC_OBJECT_SOURCES_emulation_dyld ${PPC_OBJECT_SOURCES_emulation})
+	set(PPC_OBJECT_OPTIONS_emulation_dyld ${PPC_OBJECT_OPTIONS_emulation} -ffunction-sections -DVARIANT_DYLD)
+	darling_ppc_object_library(emulation_dyld)
+endif ()

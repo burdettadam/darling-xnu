@@ -669,9 +669,12 @@ out:
 }
 #endif
 
-// Symbolic links followed in one lookup. macOS fails the 32nd (MAXSYMLINKS in <sys/param.h> is 32; a chain of 31 links
-// resolves and one of 32 gives ELOOP, observed on macOS 26.7.3).
-static const int MAX_SYMLINK_DEPTH = 31;
+// Symbolic links followed in one lookup, counted over the whole path (nested or not, the links in the directories
+// leading to it included). macOS follows 32 (MAXSYMLINKS in <sys/param.h>) and fails the 33rd with ELOOP: black-box
+// observation on macOS 26.7.3 and Mac OS X 10.14.4, where a path through a link to "." resolves when it goes through
+// it 32 times from /private/tmp, or 31 times from /tmp (itself a link), and gives ELOOP one time more.
+// Test: darling/tests/vchroot-eloop.c.
+static const int MAX_SYMLINKS_FOLLOWED = 32;
 
 struct context
 {
@@ -681,6 +684,7 @@ struct context
 	char current_path[4096];
 	int current_path_len;
 
+	int symlinks_followed;
 	int symlink_depth;
 	bool unknown_component;
 	bool follow;
@@ -766,8 +770,10 @@ static void init_vchroot_path(void)
 // inside the prefix, the kernel would not). The fast path only answers paths that exist, and leaves everything else to
 // the walk: "..", /proc, a nested /Volumes/SystemRoot, a result inside the prefix's /proc or /Volumes/SystemRoot
 // mounts, and every error, including a missing component (the walk's case-insensitive lookup) and a dangling link.
-// It differs from the walk in one way: the kernel follows up to 40 symbolic links in a row where the walk gives up
-// after 31 (as macOS does). Nothing is cached, so nothing goes stale.
+// It differs from the walk in one way: the kernel follows up to 40 symbolic links in one lookup where the walk, as
+// macOS, gives up after 32, so a path that follows 33 to 40 links translates here. A path of more than 40 links fails
+// in the kernel and goes to the walk, which gives ELOOP. Following links here keeps the paths that go through one
+// (/etc, /tmp, a framework's Resources) on the fast path. Nothing is cached, so nothing goes stale.
 // struct linux_stat has the stat64 layout on i386, which only __NR_fstat64 fills
 #if defined(__NR_fstat64)
 #define VCH_NR_FSTAT __NR_fstat64
@@ -1077,6 +1083,7 @@ static int vchroot_expand_internal(struct vchroot_expand_args* args, bool allow_
 	ctxt.unknown_component = false;
 	ctxt.symlink_depth = 0;
 	ctxt.long_links = NULL;
+	ctxt.symlinks_followed = 0;
 	ctxt.current_root = prefix_path;
 	ctxt.current_root_len = prefix_path_len;
 	ctxt.follow = !!(args->flags & VCHROOT_FOLLOW);
@@ -1210,7 +1217,7 @@ static int vchroot_expand_internal(struct vchroot_expand_args* args, bool allow_
 out:
 	if (ctxt.long_links)
 		LINUX_SYSCALL(__NR_munmap, ctxt.long_links,
-			(MAX_SYMLINK_DEPTH + 1) * sizeof(ctxt.current_path));
+			(MAX_SYMLINKS_FOLLOWED + 1) * sizeof(ctxt.current_path));
 	if (ctxt.pending_fd >= 0)
 		LINUX_SYSCALL(__NR_close, ctxt.pending_fd);
 	if (ctxt.current_fd >= 0)
@@ -1303,7 +1310,7 @@ static int vchroot_readlink(struct context* ctxt, char* small, unsigned int capa
 		// rather than multiplying 4 KiB stack frames or depending on malloc.
 		if (!ctxt->long_links)
 		{
-			const unsigned int size = (MAX_SYMLINK_DEPTH + 1) * sizeof(ctxt->current_path);
+			const unsigned int size = (MAX_SYMLINKS_FOLLOWED + 1) * sizeof(ctxt->current_path);
 #ifdef __NR_mmap2
 			long memory = LINUX_SYSCALL(__NR_mmap2, 0, size, 3, 0x22, -1, 0);
 #else
@@ -1337,9 +1344,6 @@ static int vchroot_readlink(struct context* ctxt, char* small, unsigned int capa
 
 static int vchroot_run(const char* input_path, struct context* ctxt)
 {
-	if (ctxt->symlink_depth > MAX_SYMLINK_DEPTH)
-		return -LINUX_ELOOP;
-
 	if (*input_path == '/')
 	{
 		strcpy(ctxt->current_path, ctxt->current_root);
@@ -1622,7 +1626,8 @@ after_icase:;
 							const bool orig_follow = ctxt->follow;
 
 							ctxt->follow = true;
-							ctxt->symlink_depth++;
+							if (++ctxt->symlinks_followed > MAX_SYMLINKS_FOLLOWED)
+								return -LINUX_ELOOP;
 
 							// resolve absolute symlinks within the prefix
 							//
@@ -1648,9 +1653,10 @@ after_icase:;
 								ctxt->current_root_len = prefix_path_len;
 							}
 
+							++ctxt->symlink_depth;
 							rv = vchroot_run(link, ctxt);
+							--ctxt->symlink_depth;
 
-							ctxt->symlink_depth--;
 							ctxt->follow = orig_follow;
 
 							if (rv != 0)
@@ -1708,6 +1714,8 @@ static bool next_component(const char* from, const char** end)
 	return *from;
 }
 
+static bool vch_top_linked(const char* top, size_t len);
+
 int vchroot_fdpath(struct vchroot_fdpath_args* args)
 {
 #ifndef TEST
@@ -1744,6 +1752,12 @@ int vchroot_fdpath(struct vchroot_fdpath_args* args)
 			return -LINUX_ENAMETOOLONG;
 		strcpy(args->path, guest_path);
 	}
+	else if (link[0] == '/' && vch_top_linked(link + 1, strcspn(link + 1, "/")))
+	{
+		if (args->maxlen < (unsigned int) rv + 1)
+			return -LINUX_ENAMETOOLONG;
+		memcpy(args->path, link, rv + 1);
+	}
 	else
 	{
 		if (args->maxlen < sizeof(EXIT_PATH) + rv)
@@ -1756,6 +1770,29 @@ int vchroot_fdpath(struct vchroot_fdpath_args* args)
 	return 0;
 }
 
+// whether the prefix's own /TOP (LEN bytes) is a link to /Volumes/SystemRoot/TOP, which names the host's /TOP
+// (a prefix can link each top-level host dir the macOS root lacks, /home, /srv, ...): then a host path
+// under it is the same path in the prefix. A program whose working directory is the host's /home/me/src sees
+// /home/me/src (as the paths it was given name it), not /Volumes/SystemRoot/home/me/src, which SwiftLint's
+// excluded paths (from a /home/... config path) never matched.
+static bool vch_top_linked(const char* top, size_t len)
+{
+	char link[4096], target[sizeof(EXIT_PATH) + 256];
+	if (len == 0 || len > 255 || prefix_path_len + 1 + len >= sizeof(link))
+		return false;
+	memcpy(link, prefix_path, prefix_path_len);
+	link[prefix_path_len] = '/';
+	memcpy(link + prefix_path_len + 1, top, len);
+	link[prefix_path_len + 1 + len] = '\0';
+#if defined(__NR_readlink)
+	int n = LINUX_SYSCALL(__NR_readlink, link, target, sizeof(target));
+#else
+	int n = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, link, target, sizeof(target));
+#endif
+	return n == (int) (sizeof(EXIT_PATH) + len) && memcmp(target, EXIT_PATH, sizeof(EXIT_PATH) - 1) == 0
+		&& target[sizeof(EXIT_PATH) - 1] == '/' && memcmp(target + sizeof(EXIT_PATH), top, len) == 0;
+}
+
 int vchroot_unexpand(struct vchroot_unexpand_args* args)
 {
 	if (memcmp(args->path, prefix_path, prefix_path_len) == 0)
@@ -1766,6 +1803,8 @@ int vchroot_unexpand(struct vchroot_unexpand_args* args)
 		if (args->path[0] == '\0')
 			strcpy(args->path, "/");
 	}
+	else if (args->path[0] == '/' && vch_top_linked(args->path + 1, strcspn(args->path + 1, "/")))
+		;
 	else
 	{
 		int bytes = strlen(args->path) + 1;

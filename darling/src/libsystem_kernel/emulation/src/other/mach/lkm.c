@@ -15,6 +15,7 @@
 #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
 #include <darling/emulation/linux_premigration/ext/sys/linux_time.h>
 #include <darling/emulation/xnu_syscall/machdep/impl/tls.h>
+#include <darling/emulation/xnu_syscall/mach/impl/mach_time.h>
 
 #include <elfcalls.h>
 
@@ -25,7 +26,6 @@ extern int sys_kill(int, int);
 extern int sys_getrlimit(int, struct rlimit*);
 extern int sys_dup2(int, int);
 extern int sys_fcntl(int, int, int);
-extern _libkernel_functions_t _libkernel_functions;
 
 VISIBLE
 struct elf_calls* _elfcalls;
@@ -58,7 +58,8 @@ void mach_driver_init(const char** applep)
 	}
 #endif
 
-#ifdef VARIANT_DYLD
+	// mldr supplies the interface in the Apple vector for both initializers.
+	// Apple libSystem does not register Darling's dyld callbacks.
 	if (applep != NULL)
 	{
 		int i;
@@ -72,16 +73,16 @@ void mach_driver_init(const char** applep)
 			}
 		}
 	}
-#else
-	// ask for elfcalls already set up by dyld
+#ifndef VARIANT_DYLD
+	// Retain the registered loader callback for native Darling libSystem.
 	void* (*p2)(void) = NULL;
-	if (_libkernel_functions && _libkernel_functions->dyld_func_lookup) {
-		_libkernel_functions->dyld_func_lookup("__dyld_get_elfcalls", (void**)&p2);
+	if (!_elfcalls && _darling_libkernel_functions && _darling_libkernel_functions->dyld_func_lookup) {
+		_darling_libkernel_functions->dyld_func_lookup("__dyld_get_elfcalls", (void**)&p2);
 		if (p2) {
 			_elfcalls = p2();
 			size_t (*get_size)(void) = NULL;
 			_elfcalls_size = 0;
-			_libkernel_functions->dyld_func_lookup("__dyld_get_elfcalls_size", (void**)&get_size);
+			_darling_libkernel_functions->dyld_func_lookup("__dyld_get_elfcalls_size", (void**)&get_size);
 			if (_elfcalls && get_size)
 				_elfcalls_size = get_size();
 		}
@@ -94,8 +95,8 @@ void mach_driver_init(const char** applep)
 		// table; otherwise the main thread falls back to the shared zero TSD page, and libpthread
 		// adopts a pthread structure with thread_id 0 (breaking mutex ownership checks).
 		void* (*dyld_get_tsd_base)(void) = NULL;
-		if (_libkernel_functions && _libkernel_functions->dyld_func_lookup)
-			_libkernel_functions->dyld_func_lookup("__dyld_get_tsd_base", (void**)&dyld_get_tsd_base);
+		if (_darling_libkernel_functions && _darling_libkernel_functions->dyld_func_lookup)
+			_darling_libkernel_functions->dyld_func_lookup("__dyld_get_tsd_base", (void**)&dyld_get_tsd_base);
 		if (dyld_get_tsd_base && !sys_thread_has_tsd_base()) {
 			void* base = dyld_get_tsd_base();
 			if (base != NULL)
@@ -184,14 +185,17 @@ size_t elfcalls_get_size(void) {
 
 VISIBLE
 const char* elfcalls_get_selected_runtime_root(void) {
+	// The contract tag distinguishes this callback from older architecture
+	// extensions (notably ARM64's guest_hwcap) at the same common-table tail.
 	if (!_elfcalls || _elfcalls_size < offsetof(struct elf_calls, selected_runtime_root) +
-		sizeof(_elfcalls->selected_runtime_root) || !_elfcalls->selected_runtime_root)
+		sizeof(_elfcalls->selected_runtime_root) ||
+		_elfcalls->selected_runtime_root_contract != MLDR_SELECTED_RUNTIME_ROOT_CONTRACT ||
+		!_elfcalls->selected_runtime_root)
 		return NULL;
 	return ELFCALL(_elfcalls, selected_runtime_root)();
 }
 
-VISIBLE
-uint64_t mach_absolute_time(void)
+uint64_t darling_monotonic_ns(void)
 {
 	struct timespec ts;
 	uint64_t out;
@@ -202,6 +206,12 @@ uint64_t mach_absolute_time(void)
 	out += ts.tv_sec * NSEC_PER_SEC;
 	
 	return out;
+}
+
+VISIBLE
+uint64_t mach_absolute_time(void)
+{
+	return darling_ns_to_mach(darling_monotonic_ns());
 }
 
 VISIBLE

@@ -85,7 +85,7 @@ void mutation_release_root(void) { vch_prefix_fd_reset(); }
             objects.append(output)
 
         darwin = ["-U_GNU_SOURCE", "-D_DEFAULT_SOURCE", "-isystem", str(work / "darwin-errno"),
-                  "-D__DARWIN_UNIX03=1"]
+                  "-D__DARWIN_UNIX03=1", "-D__DARWIN_C_LEVEL=200809L"]
         sources = ["impl/unistd/" + name for name in ("chmod", "fchmodat", "chflags", "fchflags")]
         sources += ["impl/xattr/" + name for name in ("setattrlist", "setattrlistat", "fsetattrlist")]
         if not args.baseline or "file_metadata.h" in read(prefix + "src/xnu_syscall/bsd/impl/unistd/fchmodat.c"):

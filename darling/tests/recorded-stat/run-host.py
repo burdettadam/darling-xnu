@@ -45,7 +45,7 @@ with tempfile.TemporaryDirectory(prefix="darling-recorded-stat-") as temp:
              "-I" + str(server / "include"), "-I" + str(here.parent / "ownership-inputs/include")]
     errno_object = work / "errno.o"
     subprocess.run([compiler] + flags + ["-isystem", str(work / "darwin-errno"),
-                   "-D__DARWIN_UNIX03=1", "-Wno-override-init", "-Wno-sign-compare",
+                   "-D__DARWIN_UNIX03=1", "-D__DARWIN_C_LEVEL=200809L", "-Wno-override-init", "-Wno-sign-compare",
                    "-c", str(emulation / "src/conversion/errno.c"), "-o", str(errno_object)], check=True)
     (work / "generated/darlingserver").mkdir(parents=True)
     subprocess.run([sys.executable, str(server / "scripts/generate-rpc-wrappers.py"),

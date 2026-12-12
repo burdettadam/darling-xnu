@@ -118,6 +118,10 @@ void nosigpipe_close(int fd) { }
 void nosigpipe_dup(int from, int to) { }
 int nosigpipe_get(int fd) { return 0; }
 long nosigpipe_set(int fd, int on) { return 0; }
+/* No kqueue objects are installed in these descriptor-authority controls. */
+int kqueue_close(int fd) { return 0; }
+void kqueue_closed_fd(int fd) { }
+void kqueue_dup(int from, int to) { }
 void select_fd_closed(int fd) { }
 void sockopt_extra_closed(int fd) { }
 long __real_ioctl(int fd, int command, void* argument) { return -ENOTTY; }
@@ -946,6 +950,11 @@ int main(void)
         final_policy == DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT && (fcntl(file, F_GETFD) & FD_CLOEXEC),
         "public open captures once and publishes an owned CLOEXEC alias");
     unsigned before = opens;
+    unsigned native_before = native_calls;
+    check(sys_openat_dprotected_np(-100, "/authenticated", BSD_O_RDONLY, 0,
+        O_DP_AUTHENTICATE, 0, AUTH_OPEN_NOAUTHFD) == bsd(-EOPNOTSUPP) &&
+        opens == before && native_calls == native_before,
+        "managed authenticated open refuses before native descriptor checks or fallback");
     check(sys_openat_nocancel(123, "relative", BSD_O_CLOEXEC, 0) == bsd(-EOPNOTSUPP) && opens == before,
         "relative numeric directory input remains unsupported");
     int absolute = (int)sys_openat_nocancel(-55, "/absolute", BSD_O_CLOEXEC, 0);

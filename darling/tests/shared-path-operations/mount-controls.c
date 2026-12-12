@@ -14,11 +14,11 @@ static const char* wanted_path;
 
 // Deliberately supplies no mount authority. This controls only the existing
 // path-description boundary; native statfs and device data must come from fd.
-long guest_mount_describe(const char* path, struct bsd_statfs64* output)
+long guest_mount_describe(const char* path, unsigned long long fsid, struct bsd_statfs64* output)
 {
     if (strcmp(path, wanted_path) != 0) abort();
     ++describes;
-    output->f_fsid = 0x12345678deadbeefULL;
+    output->f_fsid = fsid;
     return describe_error;
 }
 
@@ -48,8 +48,8 @@ int shared_path_mount_controls(void)
     CHECK(actual.f_type == native.f_type && actual.f_bsize == native.f_bsize &&
         (unsigned long long)actual.f_blocks == native.f_blocks,
         "native filesystem fields come from the held descriptor");
-    CHECK(actual.f_fsid == (0x1234567800000000ULL | (unsigned int)object.st_dev),
-        "held object device replaces path-derived low fsid without changing its high half");
+    CHECK(actual.f_fsid == (unsigned int)object.st_dev,
+        "held object device supplies the upstream-consistent filesystem ID");
     describe_error = -EIO;
     CHECK(guest_mount_statfs_fd(fd, path, &actual) == -EIO && describes == 2,
         "mount-description failure is propagated");

@@ -29,11 +29,13 @@ if [ "$profile" = exec-prepare ]; then
     "$work/test"
     exit
 fi
-"$compiler" "$@" \
+# Path-query and exec-preparation entry points have separate controls. Keep
+# only entry points reached by this descriptor fixture, as for exec-prepare.
+"$compiler" "$@" -ffunction-sections -fdata-sections \
     "$emulation/src/common/user_memory.c" \
     "$emulation/src/xnu_syscall/bsd/helper/misc/readonly_descriptor.c" \
     "$emulation/src/xnu_syscall/bsd/helper/misc/readonly_guest_open.c" \
-    "$here/host.c" -o "$work/test"
+    "$here/host.c" -Wl,--gc-sections -o "$work/test"
 if [ "$profile" = owned-pipe ]; then
     "$work/test" --owned-pipe
 elif [ "$profile" = guest-read ]; then

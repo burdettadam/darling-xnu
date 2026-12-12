@@ -26,7 +26,7 @@ fi
 # Keep strict diagnostics for the adapters and test. The unchanged errno table
 # has duplicate alias initializers and a signed comparison on native compilers.
 # Use this checkout's public Darwin errno constants, not the Linux host values.
-"$compiler" "$@" -isystem "$work/darwin-errno" -D__DARWIN_UNIX03=1 \
+"$compiler" "$@" -isystem "$work/darwin-errno" -D__DARWIN_UNIX03=1 -D__DARWIN_C_LEVEL=200809L \
     -Wno-override-init -Wno-sign-compare \
     -c "$emulation/src/conversion/errno.c" -o "$work/errno.o"
 # The existing initgroups adapter ignores gmuid; compile it unchanged with only

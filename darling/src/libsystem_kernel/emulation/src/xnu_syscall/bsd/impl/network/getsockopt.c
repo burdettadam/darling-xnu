@@ -1,5 +1,8 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/network/getsockopt.h>
 
+#include <sys/socket.h>
+#include <sys/sys_domain.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/kernel_control.h>
 #include <stddef.h>
 #include <sys/errno.h>
 
@@ -17,6 +20,12 @@ extern void* memcpy(void*, const void*, __SIZE_TYPE__);
 long sys_getsockopt(int fd, int level, int optname, void* optval, int* optlen)
 {
 	int ret, linux_level, linux_optname;
+
+	if (level == SYSPROTO_CONTROL) {
+		ret = kernel_control_getsockopt(fd, optname, optval, optlen);
+		if (ret != -ENOTTY)
+			return ret;
+	}
 
 	if (level == BSD_SOL_SOCKET && optname == BSD_SO_NOSIGPIPE)
 	{
@@ -38,6 +47,19 @@ long sys_getsockopt(int fd, int level, int optname, void* optval, int* optlen)
 		return 0;
 	}
 
+	// bind() made this IPv6 socket IPv6-only underneath, after an IPv4 bind took the port
+	// (see bind.c). Darwin still answers IPV6_V6ONLY = 0, so do we.
+	if (level == XNU_IPPROTO_IPV6 && optname == BSD_IPV6_V6ONLY && sockopt_extra_v6only_hidden(fd))
+	{
+		int zero = 0;
+		if (!optval || !optlen || *optlen < 0)
+			return -EINVAL;
+		if (*optlen > (int)sizeof(zero))
+			*optlen = sizeof(zero);
+		memcpy(optval, &zero, *optlen);
+		return 0;
+	}
+
 	// XNU keeps these options itself; Linux has no equivalent with the same numbering or scale.
 	if (level == BSD_SOL_SOCKET && (optname == BSD_SO_TRAFFIC_CLASS ||
 		optname == BSD_SO_RECV_TRAFFIC_CLASS || optname == BSD_SO_NET_SERVICE_TYPE))
@@ -55,8 +77,7 @@ long sys_getsockopt(int fd, int level, int optname, void* optval, int* optlen)
 		return ret;
 
 #ifdef __NR_socketcall
-	ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_GETSOCKOPT,
-			((long[6]) { fd, linux_level, linux_optname, optval, optlen, 0 }));
+	ret = LINUX_SOCKETCALL(LINUX_SYS_GETSOCKOPT, fd, linux_level, linux_optname, optval, optlen, 0);
 #else
 	ret = LINUX_SYSCALL(__NR_getsockopt, fd, linux_level, linux_optname,
 			optval, optlen);
@@ -68,7 +89,13 @@ long sys_getsockopt(int fd, int level, int optname, void* optval, int* optlen)
 	{
 		if (level == BSD_SOL_SOCKET)
 		{
-			if (optname == BSD_SO_LINGER_TICKS)
+			if (optname == BSD_SO_TYPE && optval && optlen && *optlen == sizeof(int) &&
+				*(int *)optval == SOCK_SEQPACKET) {
+				uint32_t unit;
+				if (kernel_control_query(fd, &unit) == 0)
+					*(int *)optval = SOCK_DGRAM;
+			}
+			else if (optname == BSD_SO_LINGER_TICKS)
 			{
 				struct xnu_linger* l = (struct xnu_linger*) optval;
 				l->l_linger *= LINGER_TICKS_PER_SEC;

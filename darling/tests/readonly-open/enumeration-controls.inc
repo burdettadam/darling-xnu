@@ -8,9 +8,9 @@ _Static_assert(sizeof(((struct fixture_legacy_dirent*)0)->d_ino) == 4, "legacy i
 _Static_assert(sizeof(((struct fixture_wide_dirent*)0)->d_ino) == 8, "wide inode width");
 _Static_assert(sizeof(((struct fixture_wide_dirent*)0)->d_seekoff) == 8, "wide cookie width");
 
-long guest_mount_describe(const char* path, struct bsd_statfs64* output)
+long guest_mount_describe(const char* path, unsigned long long fsid, struct bsd_statfs64* output)
 {
-    output->f_fsid = 91;
+    output->f_fsid = fsid;
     memcpy(output->f_fstypename, "native", 7);
     memcpy(output->f_mntonname, "/native", 8);
     memcpy(output->f_mntfromname, "native-fixture", 15);
@@ -20,7 +20,7 @@ long guest_mount_describe(const char* path, struct bsd_statfs64* output)
 long guest_mount_statfs(const char* path, struct bsd_statfs64* output)
 {
     memset(output, 0, sizeof(*output)); output->f_bsize = 4096;
-    return guest_mount_describe(path, output);
+    return guest_mount_describe(path, 91, output);
 }
 
 static void native_enumeration_controls(int native)
@@ -28,8 +28,11 @@ static void native_enumeration_controls(int native)
     struct bsd_statfs legacy;
     struct bsd_statfs64 wide;
     unsigned retained = acquisitions;
+    struct linux_stat native_status;
+    if (syscall(SYS_fstat, native, &native_status)) abort();
     check(sys_fstatfs(native, &legacy) == 0 && sys_fstatfs64(native, &wide) == 0 &&
-        legacy.f_fsid == 91 && wide.f_fsid == 91 && acquisitions == retained,
+        legacy.f_fsid == (unsigned int)native_status.st_dev &&
+        wide.f_fsid == (unsigned int)native_status.st_dev && acquisitions == retained,
         "Legacy descriptor statfs layouts retain the original native callback without capture");
     check(sys_statfs("/native", &legacy) == 0 && sys_statfs64("/native", &wide) == 0 &&
         !strcmp(legacy.f_mntonname, "/native") && !strcmp(wide.f_mntonname, "/native"),

@@ -17,7 +17,7 @@ set -- -D_GNU_SOURCE -std=gnu11 -Wall -Wextra -g -O1 \
 if [ "${GETATTRLIST_METADATA_SANITIZE:-0}" = 1 ]; then
     set -- "$@" -fsanitize=address,undefined -fno-omit-frame-pointer
 fi
-"$compiler" "$@" -isystem "$work/darwin-errno" -D__DARWIN_UNIX03=1 \
+"$compiler" "$@" -isystem "$work/darwin-errno" -D__DARWIN_UNIX03=1 -D__DARWIN_C_LEVEL=200809L \
     -Wno-override-init -Wno-sign-compare \
     -c "$emulation/src/conversion/errno.c" -o "$work/errno.o"
 # Avoid glibc's GNU statx headers: the production code declares its Linux ABI.
@@ -27,6 +27,17 @@ for source in getattrlist getattrlistat fgetattrlist; do
         -Dvchroot_resolve=observed_resolve \
         -c "$emulation/src/xnu_syscall/bsd/impl/xattr/$source.c" -o "$work/$source.o"
 done
+# The upstream packer reads resource forks through the real native/AppleDouble store.
+for source in xattr_store appledouble; do
+    "$compiler" "$@" -U_GNU_SOURCE -D_DEFAULT_SOURCE -isystem "$work/darwin-errno" \
+        -D__DARWIN_UNIX03=1 -D__DARWIN_C_LEVEL=200809L \
+        -Wno-unused-parameter -Wno-sign-compare \
+        -c "$emulation/src/xnu_syscall/bsd/helper/xattr/$source.c" -o "$work/$source.o"
+done
+# This pure projection has no platform dependencies; compile its production body.
+awk '/^unsigned long long guest_mount_fsid\(/ { active=1 } active { print } active && /^}/ { exit }' \
+    "$emulation/src/xnu_syscall/bsd/helper/stat/guest_mount.c" > "$work/mount-fsid.c"
+"$compiler" "$@" -c "$work/mount-fsid.c" -o "$work/mount-fsid.o"
 "$compiler" "$@" -c "$emulation/src/xnu_syscall/bsd/helper/misc/common_at.c" -o "$work/common_at.o"
 "$compiler" "$@" -Wno-unused-parameter -Wno-sign-compare -Wno-cpp \
     -c "$here/resolver.c" -o "$work/resolver.o"

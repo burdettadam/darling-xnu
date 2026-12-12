@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory(prefix="darling-path-queries-") as name:
     subprocess.run([compiler] + flags + ["-fsyntax-only", str(here / "abi.c")], check=True)
     errno_object = work / "errno.o"
     subprocess.run([compiler] + flags + ["-isystem", str(work / "darwin-errno"),
-        "-D__DARWIN_UNIX03=1", "-Wno-override-init", "-Wno-sign-compare", "-c",
+        "-D__DARWIN_UNIX03=1", "-D__DARWIN_C_LEVEL=200809L", "-Wno-override-init", "-Wno-sign-compare", "-c",
         str(emulation / "src/conversion/errno.c"), "-o", str(errno_object)], check=True)
     sources = [emulation / ("src/" + path) for path in (
         "common/user_memory.c", "xnu_syscall/bsd/helper/misc/readonly_descriptor.c",

@@ -23,7 +23,7 @@ if [ "${OWNERSHIP_INPUTS_SANITIZE:-0}" = 1 ]; then
 fi
 # Each Darwin-returning adapter and the actual errno table use Darwin errors.
 # Native fixture setup and the existing resolver TEST mode use Linux errors.
-"$compiler" "$@" -isystem "$work/darwin-errno" -D__DARWIN_UNIX03=1 \
+"$compiler" "$@" -isystem "$work/darwin-errno" -D__DARWIN_UNIX03=1 -D__DARWIN_C_LEVEL=200809L \
     -Wno-override-init -Wno-sign-compare \
     -c "$emulation/src/conversion/errno.c" -o "$work/errno.o"
 for source in fchown fchownat chown lchown; do

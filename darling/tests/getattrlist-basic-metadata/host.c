@@ -84,6 +84,20 @@ long linux_syscall(long a1, long a2, long a3, long a4, long a5, long a6, int nr)
     return result < 0 ? -errno : result;
 }
 
+/* Only the memory boundary of the production AppleDouble store is native here. */
+void* sys_mmap(void* address, unsigned long length, int protection, int flags, int fd, long long offset)
+{
+    int native_flags = flags & ~0x1000; /* Darwin MAP_ANON */
+    if (flags & 0x1000) native_flags |= MAP_ANONYMOUS;
+    void* result = mmap(address, length, protection, native_flags, fd, offset);
+    return result == MAP_FAILED ? (void*)(intptr_t)errno_linux_to_bsd(-errno) : result;
+}
+
+long sys_munmap(void* address, unsigned long length)
+{
+    return munmap(address, length) < 0 ? errno_linux_to_bsd(-errno) : 0;
+}
+
 long close_internal(int fd)
 {
     if (observation.active && fd == observation.object) ++observation.closes;

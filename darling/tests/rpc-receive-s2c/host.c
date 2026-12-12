@@ -23,6 +23,11 @@ const void* __dserver_socket_address(void);
 int mach_driver_get_fd(void);
 #include <darling/emulation/linux_premigration/resources/dserver-rpc-defs.h>
 
+/* A warm controlled clock selects the production adaptive-spin branch. */
+int __dserver_rpc_spin;
+struct dserver_rpc_spin_state __dserver_rpc_spin_states[DSERVER_RPC_SPIN_SLOTS];
+unsigned int dserver_rpc_spin_now_us(void) { return 0; }
+
 static unsigned memory_calls;
 static int mapped_cloexec = -1;
 static void* mapped;
@@ -161,10 +166,12 @@ int main(void) {
         "truncated descriptor set", "unexpected unmap descriptor", "incomplete S2C header",
         "ordinary receive continuation", "close-on-exec receive continuation", "later receive error"};
     unsigned failed = 0;
+    for (unsigned mode = 0; mode < 2; ++mode) {
     for (unsigned index = 0; index < sizeof(cases) / sizeof(cases[0]); ++index) {
         pid_t child = fork();
         if (child < 0) abort();
         if (child == 0) {
+            __dserver_rpc_spin = mode ? 4 : 0;
             if (index < 5) rejected(index);
             else accepted(index != 5, index != 7);
             _exit(failures ? 1 : 0);
@@ -173,8 +180,9 @@ int main(void) {
         if (waitpid(child, &status, 0) != child) abort();
         bool pass = WIFEXITED(status) && WEXITSTATUS(status) == 0;
         failed += !pass;
-        printf("%s: %s\n", pass ? "PASS" : "FAIL", cases[index]);
+        printf("%s: %s [%s]\n", pass ? "PASS" : "FAIL", cases[index], mode ? "spin" : "sleep");
     }
-    printf("S2C receive: 8 cases, %u failures\n", failed);
+    }
+    printf("S2C receive: 16 cases, %u failures\n", failed);
     return failed ? 1 : 0;
 }

@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory(prefix="darling-readonly-cwd-") as temporary:
              "-I" + str(server / "include"), "-I" + str(here.parent / "ownership-inputs/include")]
     errno_object = work / "errno.o"
     subprocess.run([compiler] + flags + ["-isystem", str(work / "darwin-errno"),
-        "-D__DARWIN_UNIX03=1", "-Wno-override-init", "-Wno-sign-compare", "-c",
+        "-D__DARWIN_UNIX03=1", "-D__DARWIN_C_LEVEL=200809L", "-Wno-override-init", "-Wno-sign-compare", "-c",
         str(emulation / "src/conversion/errno.c"), "-o", str(errno_object)], check=True)
     sources = [emulation / ("src/xnu_syscall/bsd/" + path) for path in (
         "helper/misc/readonly_guest_cwd.c", "impl/unistd/chdir.c", "impl/unistd/fchdir.c",

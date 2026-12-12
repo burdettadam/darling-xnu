@@ -81,7 +81,17 @@ with tempfile.TemporaryDirectory(prefix="darling-readonly-open-") as temporary:
     subprocess.run([sys.executable, str(server / "scripts/generate-rpc-wrappers.py"),
         str(work / "generated/darlingserver/rpc.h"), str(work / "rpc-internal.h"),
         str(work / "rpc.c"), "darlingserver/rpc.h"], check=True)
-    flags = ["-D_GNU_SOURCE", "-Ulinux", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+    # Import the actual Darwin definitions absent from the native fixture's headers.
+    extra = []
+    for relative, names in (("bsd/sys/fcntl.h", {"O_DP_AUTHENTICATE", "AUTH_OPEN_NOAUTHFD"}),
+                            ("bsd/sys/errno.h", {"EAUTH"})):
+        for line in (xnu / relative).read_text().splitlines():
+            fields = line.split()
+            if len(fields) >= 3 and fields[0] == "#define" and fields[1] in names:
+                extra.append(line)
+    extra_header = work / "darwin-open-extra.h"
+    extra_header.write_text("\n".join(extra) + "\n")
+    flags = ["-include", str(extra_header), "-D_GNU_SOURCE", "-Ulinux", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
              # Existing native fcntl pointer conversions predate this candidate.
              "-Wno-error=int-conversion",
              "-Wno-attributes", "-ffunction-sections", "-fdata-sections", "-O1", "-g", "-I" + str(work / "override"),
@@ -94,7 +104,7 @@ with tempfile.TemporaryDirectory(prefix="darling-readonly-open-") as temporary:
             ["-fsyntax-only", str(here / "include-order.c")], check=True)
     errno_object = work / "errno.o"
     subprocess.run([compiler] + flags + ["-isystem", str(work / "darwin-errno"),
-        "-D__DARWIN_UNIX03=1", "-Wno-override-init", "-Wno-sign-compare", "-c",
+        "-D__DARWIN_UNIX03=1", "-D__DARWIN_C_LEVEL=200809L", "-Wno-override-init", "-Wno-sign-compare", "-c",
         str(emulation / "src/conversion/errno.c"), "-o", str(errno_object)], check=True)
     sources = [emulation / ("src/xnu_syscall/bsd/" + name) for name in (
         "helper/misc/readonly_guest_file.c", "helper/misc/owned_pipe.c", "impl/fcntl/open.c", "impl/fcntl/openat.c",
@@ -105,6 +115,12 @@ with tempfile.TemporaryDirectory(prefix="darling-readonly-open-") as temporary:
         "impl/unistd/read.c", "impl/unistd/pread.c", "impl/unistd/readv.c", "impl/unistd/preadv.c",
         "impl/unistd/write.c", "impl/unistd/pwrite.c", "impl/unistd/writev.c", "impl/unistd/pwritev.c",
         "impl/unistd/dup.c", "impl/unistd/dup2.c", "impl/unistd/close.c", "impl/unistd/lseek.c")]
+    mount_source = (emulation / "src/xnu_syscall/bsd/helper/stat/guest_mount.c").read_text()
+    mount_fsid = re.search(r"^unsigned long long guest_mount_fsid\([^\n]+\n\{.*?^\}",
+                           mount_source, re.M | re.S).group(0)
+    mount_fsid_source = work / "mount-fsid.c"
+    mount_fsid_source.write_text(mount_fsid + "\n")
+    sources.append(mount_fsid_source)
     sources.append(emulation / "src/conversion/fcntl/open.c")
     sources += [emulation / ("src/conversion/stat/" + name) for name in ("common.c", "recorded.c")]
     candidate = ["-DDARLING_TEST_PUBLIC_FILE_OPEN=1", "-DDARLING_TEST_CWD_DISPATCH=1",

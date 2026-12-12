@@ -23,8 +23,7 @@ extern void* memset(void* dest, int c, __SIZE_TYPE__ n);
 static long l_getsockopt(int fd, int level, int name, void* value, unsigned int* len)
 {
 #ifdef __NR_socketcall
-	return LINUX_SYSCALL(__NR_socketcall, L_SYS_GETSOCKOPT,
-			((long[6]) { fd, level, name, (long)value, (long)len, 0 }));
+	return LINUX_SOCKETCALL(L_SYS_GETSOCKOPT, fd, level, name, (long)value, (long)len, 0);
 #else
 	return LINUX_SYSCALL(__NR_getsockopt, fd, level, name, value, len);
 #endif
@@ -33,8 +32,7 @@ static long l_getsockopt(int fd, int level, int name, void* value, unsigned int*
 static long l_setsockopt(int fd, int level, int name, const void* value, unsigned int len)
 {
 #ifdef __NR_socketcall
-	return LINUX_SYSCALL(__NR_socketcall, L_SYS_SETSOCKOPT,
-			((long[6]) { fd, level, name, (long)value, len, 0 }));
+	return LINUX_SOCKETCALL(L_SYS_SETSOCKOPT, fd, level, name, (long)value, len, 0);
 #else
 	return LINUX_SYSCALL(__NR_setsockopt, fd, level, name, value, len);
 #endif
@@ -145,7 +143,7 @@ long sockopt_extra_get_tc(int fd, int optname, void* optval, int* optlen)
 }
 
 static unsigned char anyif_flags[EXTRA_FDS / 8], recvif_flags[EXTRA_FDS / 8], recvdst_flags[EXTRA_FDS / 8],
-	pktinfo_user[EXTRA_FDS / 8];
+	pktinfo_user[EXTRA_FDS / 8], v6only_hidden[EXTRA_FDS / 8];
 
 #define BIT(a, fd) ((fd) >= 0 && (fd) < EXTRA_FDS && (((a)[(fd) / 8] & (1 << ((fd) % 8))) != 0))
 
@@ -161,6 +159,8 @@ void sockopt_extra_note_pktinfo(int fd, int on) { setbit_(pktinfo_user, fd, on);
 int sockopt_extra_recvif(int fd) { return BIT(recvif_flags, fd); }
 int sockopt_extra_recvdst(int fd) { return BIT(recvdst_flags, fd); }
 int sockopt_extra_pktinfo_user(int fd) { return BIT(pktinfo_user, fd); }
+void sockopt_extra_note_v6only(int fd) { setbit_(v6only_hidden, fd, 1); }
+int sockopt_extra_v6only_hidden(int fd) { return BIT(v6only_hidden, fd); }
 
 long sockopt_extra_set_flag(int fd, int level, int optname, const void* optval, int optlen)
 {
@@ -208,6 +208,7 @@ void sockopt_extra_closed(int fd)
 	setbit_(recvif_flags, fd, 0);
 	setbit_(recvdst_flags, fd, 0);
 	setbit_(pktinfo_user, fd, 0);
+	setbit_(v6only_hidden, fd, 0);
 	if (fd >= 0 && fd < EXTRA_FDS)
 	{
 		tc_class[fd] = 0;

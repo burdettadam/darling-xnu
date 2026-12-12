@@ -53,6 +53,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/iopolicysys.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/kdebug_trace.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/mac_syscall.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/misc/os_fault_with_payload.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/proc_info.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/ptrace.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/reboot.h>
@@ -80,6 +81,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/network/sendmsg.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/network/sendfile.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/network/msg_x.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/network/necp.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/network/sendto.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/network/setsockopt.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/network/shutdown.h>
@@ -373,8 +375,8 @@ void* __bsd_syscall_table[BSD_SYSCALL_TABLE_SIZE] = {
 	[203] = sys_mlock,
 	[204] = sys_munlock,
 	[216] = sys_open_dprotected_np,
+	[218] = sys_openat_dprotected_np,
 	[217] = sys_statv,
-	[218] = sys_lstatv,
 	[219] = sys_fstatv,
 	[220] = sys_getattrlist,
 	[221] = sys_setattrlist,
@@ -539,6 +541,8 @@ void* __bsd_syscall_table[BSD_SYSCALL_TABLE_SIZE] = {
 	[482] = sys_thread_selfusage,
 	[483] = sys_csrctl,
 	[500] = sys_getentropy,
+	[501] = sys_necp_open,
+	[502] = sys_necp_client_action,
 	[515] = sys_ulock_wait,
 	[516] = sys_ulock_wake,
 	[517] = sys_fclonefileat,
@@ -548,6 +552,7 @@ void* __bsd_syscall_table[BSD_SYSCALL_TABLE_SIZE] = {
 	[524] = sys_setattrlistat,
 	[527] = sys_ntp_adjtime,
 	[528] = sys_ntp_gettime,
+	[529] = sys_os_fault_with_payload,
   [538] = sys_task_inspect_for_pid,
 	[539] = sys_task_read_for_pid,
 	[540] = sys_preadv,

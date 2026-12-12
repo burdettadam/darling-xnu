@@ -241,10 +241,22 @@ int main(void)
 		struct attrlist list = attributes(ATTR_CMN_OBJTYPE, 0);
 		list.bitmapcount = ATTR_BIT_MAP_COUNT - 1;
 		rejected(descriptor, path, fd, list, 0, EINVAL, "invalid bitmap count stays rejected");
-		list = attributes(ATTR_CMN_OBJID, 0);
-		rejected(descriptor, path, fd, list, 0, ENOTSUP, "unimplemented legacy attribute stays rejected");
-		list = attributes(METADATA | ATTR_CMN_DEVID, 0);
-		rejected(descriptor, path, fd, list, 0, ENOTSUP, "other modern attributes stay unsupported in legacy form");
+		// Upstream now supports these fields in the legacy layout too. Verify
+		// concrete native values and packing rather than retaining old refusals.
+		list = attributes(ATTR_CMN_DEVID | ATTR_CMN_OBJID | METADATA, 0);
+		uint32_t identifiers[7] = {0};
+		check(query(descriptor, path, fd, &list, identifiers, sizeof(identifiers), 0) == 0,
+			"legacy device/object identifiers and metadata succeed");
+		check(identifiers[0] == sizeof(identifiers) && identifiers[1] == (uint32_t)st.st_dev,
+			"legacy device ID has the expected position and value");
+		check(identifiers[2] == (uint32_t)st.st_ino && identifiers[3] == 0,
+			"legacy object ID preserves the low file ID and zero generation");
+		check(identifiers[4] == file_value.owner && identifiers[5] == file_value.group &&
+			identifiers[6] == file_value.mode, "legacy metadata follows object IDs");
+		list = attributes(0x00000040U /* ATTR_CMN_OBJPERMANENTID */, 0);
+		rejected(descriptor, path, fd, list, 0, ENOTSUP, "unimplemented permanent object ID stays rejected");
+		list = attributes(METADATA | 0x00000040U, 0);
+		rejected(descriptor, path, fd, list, 0, ENOTSUP, "unsupported ID cannot be hidden by supported metadata");
 		list = attributes(METADATA, 0);
 		rejected(descriptor, path, fd, list, FSOPT_PACK_INVAL_ATTRS, EINVAL,
 			"PACK_INVAL requires returned attributes");

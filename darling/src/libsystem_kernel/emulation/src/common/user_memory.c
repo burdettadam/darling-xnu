@@ -4,13 +4,8 @@
 #include <stdint.h>
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/duct_errno.h>
+#include <darling/emulation/conversion/iovec.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
-
-/* Native iovec layout, independent of guest BSD vector declarations. */
-struct native_memory_vector {
-	void* base;
-	size_t length;
-};
 
 static int memory_range_status(const void* destination, const void* source, size_t count)
 {
@@ -31,12 +26,16 @@ static long copy_memory(void* destination, const void* source, size_t count,
 	if (status < 0 || count == 0)
 		return status;
 
-	struct native_memory_vector local = {
-		to_guest ? (void*)source : destination, count
-	};
-	struct native_memory_vector remote = {
-		to_guest ? destination : (void*)source, count
-	};
+	/* The Linux ABI can differ from the guest's pointer-array byte order. */
+	struct linux_iovec local, remote;
+#ifdef LINUX_ABI_GUEST_BIG_ENDIAN
+	local.iov_base = (unsigned long)(to_guest ? (void*)source : destination);
+	remote.iov_base = (unsigned long)(to_guest ? destination : (void*)source);
+#else
+	local.iov_base = to_guest ? (void*)source : destination;
+	remote.iov_base = to_guest ? destination : (void*)source;
+#endif
+	local.iov_len = remote.iov_len = count;
 	/* Resolve the current native process for each transfer. This common layer
 	 * has no initialization or cached PID that could survive into a fork child. */
 	long pid = LINUX_SYSCALL0(__NR_getpid);

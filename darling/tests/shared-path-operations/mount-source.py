@@ -10,7 +10,7 @@ import sys
 
 
 def function(source, name):
-    match = re.search(r"^(?:static\s+)?(?:long|void|unsigned int)\s+" +
+    match = re.search(r"^(?:static\s+)?(?:long|void|unsigned int|unsigned long long)\s+" +
                       re.escape(name) + r"\s*\(", source, re.M)
     if not match:
         raise ValueError("Missing complete production function: " + name)
@@ -34,5 +34,6 @@ text = """#include <darling/emulation/xnu_syscall/bsd/helper/stat/guest_mount.h>
 """
 text += function(conversion, "statfs_flags_linux_to_bsd")
 text += function(conversion, "statfs_linux_to_bsd64")
+text += function(mount, "guest_mount_fsid")
 text += function(mount, "guest_mount_statfs_fd")
 output.write_text(text)

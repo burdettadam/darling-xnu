@@ -15,6 +15,7 @@
 #include <darling/emulation/common/string.h>
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/read.h>
@@ -41,6 +42,7 @@ enum {
 	_HW_CACHESIZE,
 	_HW_AVAILCPU_COMPAT,
 	_HW_PACKAGES,
+	_HW_CPUFAMILY,
 };
 
 static sysctl_handler(handle_ncpu);
@@ -54,6 +56,7 @@ static sysctl_handler(handle_pagesize);
 static sysctl_handler(handle_cputype);
 static sysctl_handler(handle_cpusubtype);
 static sysctl_handler(handle_cputhreadtype);
+static sysctl_handler(handle_cpufamily);
 static sysctl_handler(handle_cpu64bitcapable);
 static sysctl_handler(handle_machine);
 static sysctl_handler(handle_model);
@@ -191,9 +194,12 @@ static const struct known_sysctl sysctls_hw_optional[] = {
 	{ .oid = -1 }
 };
 #elif defined(__aarch64__)
-/* AT_HWCAP and AT_HWCAP2 from /proc/self/auxv, read once. */
-static int read_hwcaps(unsigned long long caps[2])
+/* On native ARM64, read AT_HWCAP and AT_HWCAP2 from /proc/self/auxv once. */
+static int read_hwcaps(uint64_t caps[2])
 {
+	if (__darling_guest_arm64_hwcaps(caps))
+		return 1;
+
 	/* 0: not read yet, 1: read, -1: unavailable. Threads that find it not
 	 * read yet each read the file; they all get the same values, and the
 	 * release store publishes the values together with the state. */
@@ -248,7 +254,7 @@ static int read_hwcaps(unsigned long long caps[2])
 
 static int hwcap_feature(int bit)
 {
-	unsigned long long caps[2];
+	uint64_t caps[2];
 
 	if (bit == HWCAP_ALWAYS)
 		return 1;
@@ -372,6 +378,7 @@ const struct known_sysctl sysctls_hw[] = {
 	{ .oid = _HW_CPUTYPE, .type = CTLTYPE_INT, .exttype = "", .name = "cputype", .handler = handle_cputype },
 	{ .oid = _HW_CPUSUBTYPE, .type = CTLTYPE_INT, .exttype = "", .name = "cpusubtype", .handler = handle_cpusubtype },
 	{ .oid = _HW_CPUTHREADTYPE, .type = CTLTYPE_INT, .exttype = "", .name = "cputhreadtype", .handler = handle_cputhreadtype },
+	{ .oid = _HW_CPUFAMILY, .type = CTLTYPE_INT, .exttype = "I", .name = "cpufamily", .handler = handle_cpufamily },
 	{ .oid = _HW_64BITCAPABLE, .type = CTLTYPE_INT, .exttype = "", .name = "cpu64bit_capable", .handler = handle_cpu64bitcapable },
 	{ .oid = HW_MACHINE, .type = CTLTYPE_STRING, .exttype = "S", .name = "machine", .handler = handle_machine },
 	{ .oid = HW_MODEL, .type = CTLTYPE_STRING, .exttype = "S", .name = "model", .handler = handle_model },
@@ -535,6 +542,23 @@ sysctl_handler(handle_cputhreadtype)
 {
 	sysctl_handle_size(sizeof(int));
 	*((int*) old) = gethostinfo()->cpu_threadtype;
+	return 0;
+}
+
+sysctl_handler(handle_cpufamily)
+{
+	if (_new)
+		return -EPERM;
+	if (!oldlen)
+		return -EINVAL;
+	sysctl_handle_size(sizeof(int));
+#if defined(__aarch64__) || defined(__arm64__)
+	*((int*) old) = CPUFAMILY_ARM_FIRESTORM_ICESTORM;
+#elif defined(__x86_64__) || defined(__i386__)
+	*((int*) old) = CPUFAMILY_INTEL_SKYLAKE;
+#else
+	*((int*) old) = CPUFAMILY_UNKNOWN;
+#endif
 	return 0;
 }
 

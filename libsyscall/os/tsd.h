@@ -52,7 +52,7 @@
 #include <arm/arch.h>
 #endif
 
-#ifdef DARLING
+#if defined(DARLING) && !defined(__ppc__)
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #endif
 
@@ -75,7 +75,11 @@ __attribute__((always_inline))
 static __inline__ unsigned int
 _os_cpu_number(void)
 {
-#ifdef DARLING
+#if defined(__ppc__)
+	/* 32-bit PowerPC user code has no way to read the CPU number, and a ppc image only ever runs
+	 * emulated, where there is one logical CPU as far as it is concerned. */
+	return 0;
+#elif defined(DARLING)
 #if defined(__x86_64__)
 	// Linux stores (node << 12) | cpu in IA32_TSC_AUX, which RDTSCP returns
 	// without entering the kernel; the vDSO's getcpu() reads it the same way.
@@ -159,12 +163,6 @@ _os_cpu_number(void)
 #if defined(__has_attribute)
 #if __has_attribute(address_space)
 #define OS_GS_RELATIVE  __attribute__((address_space(256)))
-
-#if defined(DARLING) && defined(__i386__) && !defined(__x86_64__)
-#undef OS_GS_RELATIVE
-#define OS_GS_RELATIVE  __attribute__((address_space(257)))
-#endif
-
 #endif
 #endif
 
@@ -250,6 +248,19 @@ _os_tsd_get_base(void)
 #define _os_tsd_get_base()  _os_tsd_get_base()
 #endif /* DARLING && __arm64__ */
 
+#elif defined(__ppc__)
+
+/* The thread-specific data base of a thread is kept in SPRG3, which user mode can read. */
+__attribute__((always_inline, pure))
+static __inline__ void**
+_os_tsd_get_base(void)
+{
+	uintptr_t tsd;
+	__asm__("mfspr %0, 259" : "=r" (tsd));
+	return (void**)tsd;
+}
+#define _os_tsd_get_base()  _os_tsd_get_base()
+
 #else
 #error _os_tsd_get_base not implemented on this architecture
 #endif
@@ -294,13 +305,8 @@ _os_ptr_munge(uintptr_t ptr)
 
 #if defined(__i386__) || defined(__x86_64__)
 
-#if defined(DARLING) && defined(__i386__) && !defined(__x86_64__)
-#define _OS_PTR_MUNGE(_reg) \
-	xor %fs:_OS_TSD_OFFSET(__TSD_PTR_MUNGE), _reg
-#else
 #define _OS_PTR_MUNGE(_reg) \
 	xor %gs:_OS_TSD_OFFSET(__TSD_PTR_MUNGE), _reg
-#endif
 
 #define _OS_PTR_UNMUNGE(_reg) \
 	_OS_PTR_MUNGE(_reg)

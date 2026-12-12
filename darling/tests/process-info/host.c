@@ -183,6 +183,12 @@ static void combinedInfo(void) {
 	CHECK(_proc_pidinfo_tbsdinfo(42, &bsd, sizeof(bsd)) == sizeof(bsd) &&
 		bsdCredentials(&bsd) && bsd.pbi_nfiles == 3,
 		"full BSD info reports the target credentials through its existing short-info route");
+	CHECK((bsd.pbi_flags & PROC_FLAG_LP64) && !(bsd.pbi_flags & PROC_FLAG_INEXIT),
+		"64-bit full BSD info uses the public LP64 flag without marking the process exiting");
+	target.is_64_bit = 0;
+	CHECK(_proc_pidinfo_tbsdinfo(42, &bsd, sizeof(bsd)) == sizeof(bsd) &&
+		!(bsd.pbi_flags & (PROC_FLAG_LP64 | PROC_FLAG_INEXIT)),
+		"32-bit full BSD info clears both public LP64 and exit flags");
 	reset(); replace_after_read = 2;
 	CHECK(_proc_pidinfo_tbsdinfo(42, &bsd, sizeof(bsd)) == -ESRCH,
 		"full BSD info rejects registered replacement during its additional stat read");
@@ -191,6 +197,12 @@ static void combinedInfo(void) {
 	CHECK(_proc_pidinfo_taskallinfo(42, &all, sizeof(all)) == sizeof(all) &&
 		bsdCredentials(&all.pbsd) && all.ptinfo.marker == 73,
 		"combined task/BSD info projects all six target IDs");
+	CHECK((all.pbsd.pbi_flags & PROC_FLAG_LP64) && !(all.pbsd.pbi_flags & PROC_FLAG_INEXIT),
+		"64-bit combined task/BSD info preserves the public LP64 flag without an exit flag");
+	target.is_64_bit = 0;
+	CHECK(_proc_pidinfo_taskallinfo(42, &all, sizeof(all)) == sizeof(all) &&
+		!(all.pbsd.pbi_flags & (PROC_FLAG_LP64 | PROC_FLAG_INEXIT)),
+		"32-bit combined task/BSD info clears both public LP64 and exit flags");
 	reset(); replace_in_task = true;
 	CHECK(_proc_pidinfo_taskallinfo(42, &all, sizeof(all)) == -ESRCH,
 		"combined task/BSD info requires the same registered identity through the final helper");
