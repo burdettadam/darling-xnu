@@ -213,7 +213,7 @@ static long sys_select_common(int nfds, void* rfds, void* wfds, void* efds, stru
 	}
 
 	if (!(nfds > 0 && nfds <= SELECT_FILTER_MAX_FDS && (rfds || wfds)))
-		return sys_pselect_common(nfds, rfds, wfds, efds, (timeout != NULL) ? &ts : NULL, NULL, cancelable);
+		return sys_pselect_common(nfds, rfds, wfds, efds, (timeout != NULL) ? &ts : NULL, NULL, cancelable, false);
 
 	// A second wait gets the rest of the time. The deadline is taken when the first wait returns with nothing but
 	// never-connected sockets, which Linux reports at once, so its start is not measured: that keeps the clock out
@@ -222,16 +222,14 @@ static long sys_select_common(int nfds, void* rfds, void* wfds, void* efds, stru
 	long long deadline = 0;
 
 	// The waits use sets of our own, never the caller's: a watch adds the eventfd to the read set and may raise the
-	// number of descriptors waited on, and the caller's sets may be only as large as nfds needs. The kernel reads and
-	// writes fd_set in unsigned long words; so does the copy back.
+	// number of descriptors waited on. Only copy the caller's Darwin words, even when the native arrays are wider.
 	unsigned long in_r[SELECT_FILTER_MAX_FDS / (8 * sizeof(unsigned long))] = { 0 };
 	unsigned long in_w[SELECT_FILTER_MAX_FDS / (8 * sizeof(unsigned long))] = { 0 };
 	unsigned long in_e[SELECT_FILTER_MAX_FDS / (8 * sizeof(unsigned long))] = { 0 };
 	unsigned long out_r[SELECT_FILTER_MAX_FDS / (8 * sizeof(unsigned long))];
 	unsigned long out_w[SELECT_FILTER_MAX_FDS / (8 * sizeof(unsigned long))];
 	unsigned long out_e[SELECT_FILTER_MAX_FDS / (8 * sizeof(unsigned long))];
-	unsigned long set_bytes = ((nfds + 8 * sizeof(unsigned long) - 1) / (8 * sizeof(unsigned long))) *
-		sizeof(unsigned long);
+	size_t set_bytes = bsd_fd_set_bytes(nfds);
 	int removed[SELECT_WATCH_FDS], nremoved = 0, watch = -1, wake = -1, wait_nfds = nfds;
 	int ret;
 
@@ -247,7 +245,7 @@ static long sys_select_common(int nfds, void* rfds, void* wfds, void* efds, stru
 			out_r[wake / (8 * sizeof(unsigned long))] |= 1UL << (wake % (8 * sizeof(unsigned long)));
 
 		ret = sys_pselect_common(wait_nfds, (rfds || wake >= 0) ? out_r : NULL, wfds ? out_w : NULL,
-				efds ? out_e : NULL, (timeout != NULL) ? &ts : NULL, NULL, cancelable);
+				efds ? out_e : NULL, (timeout != NULL) ? &ts : NULL, NULL, cancelable, true);
 		if (ret > 0 && wake >= 0 && fd_isset(out_r, wake))
 		{
 			// A watched socket was closed: Darwin's select() fails with EBADF.

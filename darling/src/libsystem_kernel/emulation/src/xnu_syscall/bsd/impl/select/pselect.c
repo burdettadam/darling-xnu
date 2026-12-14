@@ -6,6 +6,8 @@
 #include <string.h>
 
 #include <darling/emulation/common/base.h>
+#include <darling/emulation/common/user_memory.h>
+#include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
@@ -36,7 +38,7 @@ static void fd_set_bit(int fd, uint32_t* set)
 long sys_pselect(int nfds, void* rfds, void* wfds, void* efds, const struct bsd_timespec* timeout, const sigset_t* mask)
 {
 	CANCELATION_POINT();
-	return sys_pselect_common(nfds, rfds, wfds, efds, timeout, mask, true);
+	return sys_pselect_common(nfds, rfds, wfds, efds, timeout, mask, true, false);
 }
 
 // The kernel's struct epoll_event: packed on x86_64, and with the i386 layout in the ppc build
@@ -50,6 +52,16 @@ __attribute__((packed))
 #endif
 ;
 LINUX_ABI_END
+
+// Three native sets for waits that outgrow the fixed-size scratch space.
+static long map_wait_sets(size_t stride)
+{
+#ifdef __NR_mmap2
+	return LINUX_SYSCALL(__NR_mmap2, NULL, stride * 3, 3, 0x22, -1, 0);
+#else
+	return LINUX_SYSCALL(__NR_mmap, NULL, stride * 3, 3, 0x22, -1, 0);
+#endif
+}
 
 /* Keep ordinary descriptors in native pselect; epoll supplies PTY wakeups. */
 static long pselect_pty_wait(int nfds, uint32_t* rfds, uint32_t* wfds,
@@ -70,11 +82,7 @@ static long pselect_pty_wait(int nfds, uint32_t* rfds, uint32_t* wfds,
 	size_t set_bytes = ((size_t)limit + 63) / 64 * 8;
 	void* large_sets = NULL;
 	if (ep >= DARLING_SELECT_FD_SETSIZE) {
-#ifdef __NR_mmap2
-		long memory = LINUX_SYSCALL(__NR_mmap2, NULL, set_bytes * 3, 3, 0x22, -1, 0);
-#else
-		long memory = LINUX_SYSCALL(__NR_mmap, NULL, set_bytes * 3, 3, 0x22, -1, 0);
-#endif
+		long memory = map_wait_sets(set_bytes);
 		if ((unsigned long)memory >= (unsigned long)-4095) { result = memory; goto cleanup; }
 		large_sets = (void*)memory;
 	}
@@ -96,7 +104,7 @@ static long pselect_pty_wait(int nfds, uint32_t* rfds, uint32_t* wfds,
 		sigset_bsd_to_linux(mask, &lmask);
 		mask_data[0] = (long)&lmask; mask_data[1] = sizeof(lmask);
 	}
-	size_t bytes = (size_t)((nfds + 31) / 32) * sizeof(uint32_t);
+	size_t bytes = bsd_fd_set_bytes(nfds);
 	for (;;) {
 		uint32_t small_sets[3][DARLING_SELECT_FD_SETSIZE / 32] = {{0}};
 		uint32_t* reads = large_sets ? large_sets : small_sets[0];
@@ -153,12 +161,59 @@ static int is_pty_master(int fd)
 
 long sys_pselect_nocancel(int nfds, void* rfds, void* wfds, void* efds, const struct bsd_timespec* timeout, const sigset_t* mask)
 {
-	return sys_pselect_common(nfds, rfds, wfds, efds, timeout, mask, false);
+	return sys_pselect_common(nfds, rfds, wfds, efds, timeout, mask, false, false);
+}
+
+// Linux rounds each set to whole native words. When the last Darwin
+// word fills only half a native word, keep that padding private. Callers
+// may allocate a separate set immediately after the requested words.
+static long pselect_padded(int nfds, void* rfds, void* wfds, void* efds,
+		struct bsd_timespec* timeout, long* mask, bool cancelable)
+{
+	size_t bytes = bsd_fd_set_bytes(nfds);
+	size_t stride = bytes + sizeof(uint32_t);
+	unsigned long local[3 * DARLING_SELECT_FD_SETSIZE / (8 * sizeof(unsigned long))];
+	void* storage = local;
+	if (stride * 3 > sizeof(local)) {
+		long memory = map_wait_sets(stride);
+		if ((unsigned long)memory >= (unsigned long)-4095) return memory;
+		storage = (void*)memory;
+	}
+
+	long ret;
+	void* guest[] = {rfds, wfds, efds};
+	void* native[3] = {NULL};
+	for (int i = 0; i < 3; ++i) {
+		if (!guest[i]) continue;
+		char* set = (char*)storage + i * stride;
+		long copied = darling_copyin_counted(set, guest[i], bytes);
+		if (copied != (long)bytes) {
+			ret = copied < 0 ? copied : -LINUX_EFAULT;
+			goto cleanup;
+		}
+		memset(set + bytes, 0, stride - bytes);
+		native[i] = set;
+	}
+	ret = LINUX_SYSCALL_C(cancelable, __NR_pselect6, nfds, native[0], native[1],
+			native[2], timeout, mask);
+	if (ret < 0) goto cleanup;
+	for (int i = 0; i < 3; ++i) {
+		if (!guest[i]) continue;
+		long copied = darling_copyout_counted(guest[i], native[i], bytes);
+		if (copied != (long)bytes) {
+			ret = copied < 0 ? copied : -LINUX_EFAULT;
+			break;
+		}
+	}
+cleanup:
+	if (storage != local) LINUX_SYSCALL(__NR_munmap, storage, stride * 3);
+	return ret;
 }
 
 // shared with select(), which goes through it
 __attribute__((visibility("hidden")))
-long sys_pselect_common(int nfds, void* rfds, void* wfds, void* efds, const struct bsd_timespec* timeout, const sigset_t* mask, bool cancelable)
+long sys_pselect_common(int nfds, void* rfds, void* wfds, void* efds, const struct bsd_timespec* timeout,
+		const sigset_t* mask, bool cancelable, bool native_storage)
 {
 	// QUIRK: a pseudo-terminal master is reported in exceptfds once its
 	// slave side has been closed (also when it is readable with read()
@@ -179,7 +234,7 @@ long sys_pselect_common(int nfds, void* rfds, void* wfds, void* efds, const stru
 		if (has_tty) return pselect_pty_wait(nfds, rfds, wfds, efds, timeout, mask, tty, cancelable);
 	}
 	int ret;
-	struct linux_timespec { long tv_sec; long tv_nsec; } lts;
+	struct bsd_timespec lts;
 	long data[2];
 	linux_sigset_t lmask;
 	if (timeout != NULL)
@@ -195,9 +250,12 @@ long sys_pselect_common(int nfds, void* rfds, void* wfds, void* efds, const stru
 		data[1] = sizeof(lmask);
 	}
 
-	ret = LINUX_SYSCALL_C(cancelable, __NR_pselect6, nfds, rfds, wfds, efds,
-			(timeout != NULL) ? &lts : NULL,
-			(mask != NULL) ? data : NULL);
+	if (!native_storage && (rfds || wfds || efds) && bsd_fd_set_bytes(nfds) % sizeof(unsigned long))
+		ret = pselect_padded(nfds, rfds, wfds, efds,
+				timeout ? &lts : NULL, mask ? data : NULL, cancelable);
+	else
+		ret = LINUX_SYSCALL_C(cancelable, __NR_pselect6, nfds, rfds, wfds, efds,
+				timeout ? &lts : NULL, mask ? data : NULL);
 
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
