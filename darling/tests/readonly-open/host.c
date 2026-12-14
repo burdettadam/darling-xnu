@@ -19,6 +19,7 @@
 #include <_libkernel_init.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/common_at.h>
+#include <darling/emulation/common/bsdthread/per_thread_wd.h>
 #include <darling/emulation/conversion/fcntl/open.h>
 #include <darling/emulation/conversion/fcntl/fcntl.h>
 #include <darling/emulation/conversion/stat/common.h>
@@ -31,6 +32,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/fcntl.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/fstat.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/fstatat.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/misc/fsctl.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/statfs.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/fstatfs.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/dirent/getdirentries.h>
@@ -90,8 +92,11 @@ static void check(int okay, const char* label)
     if (!okay) { ++failures; fprintf(stderr, "FAIL: %s\n", label); }
 }
 static long bsd(int error) { return errno_linux_to_bsd(error); }
-void* _pthread_getspecific_direct(unsigned long key) { return NULL; }
-void _pthread_setspecific_direct(unsigned long key, void* value) { }
+static void* thread_wd;
+void* _pthread_getspecific_direct(unsigned long key)
+{ return key == __PTK_DARLING_PERTHREAD_WD_FD ? thread_wd : NULL; }
+void _pthread_setspecific_direct(unsigned long key, void* value)
+{ if (key == __PTK_DARLING_PERTHREAD_WD_FD) thread_wd = value; }
 long native_sysconf(int name) { return name == 30 ? 4096 : -1; }
 int pthread_testcancel_presyscall(void) { return cancellation; }
 long linux_syscall(long a, long b, long c, long d, long e, long f, int number)
@@ -130,6 +135,8 @@ void __simple_kprintf(const char* format, ...) { abort(); }
 void __simple_abort(void) { abort(); }
 int __simple_sprintf(char* output, const char* format, ...)
 { va_list args; va_start(args, format); int count = vsprintf(output, format, args); va_end(args); return count; }
+int __simple_snprintf(char* output, size_t size, const char* format, ...)
+{ va_list args; va_start(args, format); int count = vsnprintf(output, size, format, args); va_end(args); return count; }
 int dserver_rpc_console_open(int* output) { return -EOPNOTSUPP; }
 int dserver_rpc_cs_verify_image(int fd, uint64_t start, uint32_t* status, uint32_t* flags,
     uint64_t* limit, uint32_t* page, bool* library) { return -EOPNOTSUPP; }
@@ -858,18 +865,44 @@ static void directory_controls(void)
     check(sys_fstatat64(BSD_AT_FDCWD, "child", &wide, 0) == 0 && node_at_stats == before &&
         sys_fstatat64(alias, "child", &wide, BSD_AT_REMOVEDIR) == bsd(-EINVAL) && node_at_stats == before,
         "AT_FDCWD uses effective cwd and invalid stat flags do not reach descriptor-relative transport");
+    before = node_at_opens;
+    set_perthread_wd(file);
+    int plain = (int)sys_open("child", 0, 0);
+    int plain_nc = (int)sys_open_nocancel("child", 0, 0);
+    int current = (int)sys_openat_nocancel(BSD_AT_FDCWD, "child", 0, 0);
+    check(sys_fsctl("child", 0, NULL, 0) == bsd(-ENOTDIR),
+        "fsctl retains explicit thread descriptor errors during its metadata check");
+    set_perthread_wd(LINUX_AT_FDCWD);
+    check(sys_fsctl("child", 0, NULL, 0) == bsd(-ENOTTY),
+        "fsctl checks the implicit cwd path before refusing an unsupported command");
+    check(plain >= 0 && plain_nc >= 0 && current >= 0 && node_at_opens == before,
+        "plain open and Darwin AT_FDCWD use managed cwd even with a native thread descriptor");
+    if (plain >= 0) sys_close_nocancel(plain);
+    if (plain_nc >= 0) sys_close_nocancel(plain_nc);
+    if (current >= 0) sys_close_nocancel(current);
     int pipe_ends[2]; if (pipe2(pipe_ends, O_CLOEXEC)) abort();
     register_pipe(pipe_ends[0]);
     int closed = dup(alias); if (closed < 0 || close(closed)) abort();
     check(sys_openat_nocancel(closed, "child", 0, 0) == bsd(-EBADF) &&
         sys_fstatat64(closed, "child", &wide, 0) == bsd(-EBADF), "closed relative anchors fail before a selected lookup");
-    for (unsigned index = 0; index < 3; ++index) {
-        int anchor = index == 0 ? -1 : index == 1 ? file : pipe_ends[0];
-        long expected = bsd(index == 0 ? -EBADF : -ENOTDIR);
-        check(sys_openat_nocancel(anchor, "child", 0, 0) == expected &&
-            sys_fstatat(anchor, "child", &narrow, 0) == expected &&
-            sys_fstatat64(anchor, "child", &wide, 0) == expected && sys_fchdir(anchor) == expected,
-            "invalid and admitted non-directory anchors retain EBADF and ENOTDIR distinctions");
+    int anchors[] = { -1, LINUX_AT_FDCWD, file, pipe_ends[0] };
+    for (unsigned index = 0; index < sizeof(anchors) / sizeof(anchors[0]); ++index) {
+        int anchor = anchors[index];
+        long expected = bsd(anchor < 0 ? -EBADF : -ENOTDIR);
+        before = opens;
+        int invalid = (int)sys_openat_nocancel(anchor, "child", 0, 0);
+        check(invalid == expected && opens == before, "relative openat refuses invalid and non-directory anchors");
+        if (invalid >= 0) sys_close_nocancel(invalid);
+        unsigned char saved[sizeof(narrow)], saved64[sizeof(wide)];
+        memset(&narrow, 0x5a, sizeof(narrow));
+        memset(&wide, 0x5a, sizeof(wide));
+        memcpy(saved, &narrow, sizeof(narrow));
+        memcpy(saved64, &wide, sizeof(wide));
+        check(sys_fstatat(anchor, "child", &narrow, 0) == expected && !memcmp(saved, &narrow, sizeof(narrow)),
+            "relative fstatat preserves output on descriptor failure");
+        check(sys_fstatat64(anchor, "child", &wide, 0) == expected && !memcmp(saved64, &wide, sizeof(wide)),
+            "relative fstatat64 preserves output on descriptor failure");
+        check(sys_fchdir(anchor) == expected, "fchdir distinguishes invalid and non-directory anchors");
         before = node_at_opens;
         int absolute = (int)sys_openat_nocancel(anchor, "/regular", 0, 0);
         check(absolute >= 0 && node_at_opens == before &&
@@ -955,7 +988,8 @@ int main(void)
         O_DP_AUTHENTICATE, 0, AUTH_OPEN_NOAUTHFD) == bsd(-EOPNOTSUPP) &&
         opens == before && native_calls == native_before,
         "managed authenticated open refuses before native descriptor checks or fallback");
-    check(sys_openat_nocancel(123, "relative", BSD_O_CLOEXEC, 0) == bsd(-EOPNOTSUPP) && opens == before,
+    check(sys_openat_nocancel(123, "relative", BSD_O_CLOEXEC, 0) == bsd(-EOPNOTSUPP) &&
+        sys_openat_nocancel(LINUX_AT_FDCWD, "relative", BSD_O_CLOEXEC, 0) == bsd(-EOPNOTSUPP) && opens == before,
         "relative numeric directory input remains unsupported");
     int absolute = (int)sys_openat_nocancel(-55, "/absolute", BSD_O_CLOEXEC, 0);
     check(absolute >= 0 && !strcmp(captured_path, "/absolute"), "absolute openat ignores its directory input");
@@ -1060,6 +1094,14 @@ int main(void)
 #endif
     namespace_route = DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE;
     native_parity(native);
+    int base = open("/dev", O_RDONLY | O_DIRECTORY);
+    if (base < 0) abort();
+    set_perthread_wd(base);
+    int relative = (int)sys_open_nocancel("null", 0, 0);
+    set_perthread_wd(LINUX_AT_FDCWD);
+    check(relative >= 0, "native plain open resolves against the per-thread working directory");
+    if (relative >= 0) sys_close_nocancel(relative);
+    close(base);
     native_enumeration_controls(native);
     struct stat native_at;
     darling_stat64_t native_at64;

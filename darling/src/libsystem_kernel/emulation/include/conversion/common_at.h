@@ -28,4 +28,10 @@ int atflags_bsd_to_linux(int flags);
 
 int atfd(int fd);
 
+// Classify a captured guest path before any native descriptor translation.
+static inline int bsd_at_uses_dirfd(int directory, const char* path)
+{
+	return path[0] != '/' && directory != BSD_AT_FDCWD;
+}
+
 #endif // _COMMON_AT_H

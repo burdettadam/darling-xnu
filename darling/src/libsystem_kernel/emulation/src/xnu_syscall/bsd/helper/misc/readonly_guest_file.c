@@ -161,7 +161,7 @@ long darling_readonly_open_dispatch_bsd(int directory, const char* path, size_t 
 		(flags & ~allowed_flags))
 		return errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
 #if !defined(DARLING_TEST_PUBLIC_DIRECTORY) || defined(VARIANT_DYLD)
-	if (captured[0] != '/' && directory != BSD_AT_FDCWD && directory != LINUX_AT_FDCWD)
+	if (bsd_at_uses_dirfd(directory, captured))
 		return errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
 #endif
 	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
@@ -171,7 +171,7 @@ long darling_readonly_open_dispatch_bsd(int directory, const char* path, size_t 
 		DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW;
 	uint32_t options = ((flags & BSD_O_DIRECTORY) ? DSERVER_READONLY_FILESYSTEM_OPEN_DIRECTORY : 0) |
 		((flags & BSD_O_NONBLOCK) ? DSERVER_READONLY_FILESYSTEM_OPEN_NONBLOCK : 0);
-	if (captured[0] == '/' || directory == BSD_AT_FDCWD || directory == LINUX_AT_FDCWD)
+	if (!bsd_at_uses_dirfd(directory, captured))
 		error = darling_readonly_open_node_path(captured, (size_t)length, policy, options, &operand, &metadata);
 	else
 		error = darling_readonly_open_node_at(directory, captured, (size_t)length, policy, options, &operand, &metadata);

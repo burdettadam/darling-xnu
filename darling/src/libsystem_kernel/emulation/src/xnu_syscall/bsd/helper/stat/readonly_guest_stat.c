@@ -167,7 +167,7 @@ static int select_at_path(int directory, const char* path, size_t native_page_si
 		return -LINUX_EINVAL;
 	uint32_t policy = (flags & BSD_AT_SYMLINK_NOFOLLOW) ? DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN :
 		DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW;
-	if (captured[0] == '/' || directory == BSD_AT_FDCWD || directory == LINUX_AT_FDCWD) {
+	if (!bsd_at_uses_dirfd(directory, captured)) {
 		result = darling_readonly_path_stat_cwd(captured, (size_t)length, policy, route, values);
 		return result ? result : *route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED ? 0 : -LINUX_EBADMSG;
 	}

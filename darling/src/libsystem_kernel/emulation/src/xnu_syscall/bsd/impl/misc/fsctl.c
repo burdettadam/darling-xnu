@@ -3,6 +3,7 @@
 #include <sys/errno.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/fcntl.h>
@@ -25,7 +26,6 @@
 
 #define F_GETFD_COMMAND 1
 #define FSOPT_NOFOLLOW 0x00000001 // bsd/sys/attr.h
-#define BSD_AT_SYMLINK_NOFOLLOW 0x0020
 // _IOWR('A', 21, uint32_t) of bsd/sys/fsctl.h
 #define FSIOC_FD_ONLY_OPEN_ONCE 0xC0044115UL
 
@@ -198,7 +198,12 @@ long sys_fsctl(const char* path, unsigned long cmd, void* data, unsigned int opt
 	// darling_stat64_t is an incomplete type in the emulation headers (<sys/stat.h> cannot be included here), and the result
 	// is not needed: a buffer larger than the BSD struct stat (144 bytes) receives it
 	char info[256] __attribute__((aligned(8)));
-	long error = sys_fstatat64(get_perthread_wd(), path, (darling_stat64_t*) info, (options & FSOPT_NOFOLLOW) ? BSD_AT_SYMLINK_NOFOLLOW : 0);
+	// Translate only the implicit cwd marker. Keep an explicit thread descriptor
+	// subject to the same lookup checks as before.
+	int directory = get_perthread_wd();
+	if (directory == LINUX_AT_FDCWD)
+		directory = BSD_AT_FDCWD;
+	long error = sys_fstatat64(directory, path, (darling_stat64_t*) info, (options & FSOPT_NOFOLLOW) ? BSD_AT_SYMLINK_NOFOLLOW : 0);
 	if (error < 0)
 		return error;
 

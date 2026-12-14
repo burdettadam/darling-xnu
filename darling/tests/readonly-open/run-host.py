@@ -110,7 +110,7 @@ with tempfile.TemporaryDirectory(prefix="darling-readonly-open-") as temporary:
         "helper/misc/readonly_guest_file.c", "helper/misc/owned_pipe.c", "impl/fcntl/open.c", "impl/fcntl/openat.c",
         "helper/stat/readonly_guest_stat.c", "impl/stat/fstat.c", "impl/stat/fstatat.c", "impl/fcntl/fcntl.c",
         "helper/stat/readonly_guest_statfs.c", "impl/stat/statfs.c", "impl/stat/fstatfs.c", "impl/dirent/getdirentries.c",
-        "helper/misc/readonly_guest_cwd.c", "helper/misc/common_at.c",
+        "helper/misc/readonly_guest_cwd.c", "helper/misc/common_at.c", "impl/misc/fsctl.c",
         "impl/unistd/fchdir.c", "impl/bsdthread/pthread_fchdir.c",
         "impl/unistd/read.c", "impl/unistd/pread.c", "impl/unistd/readv.c", "impl/unistd/preadv.c",
         "impl/unistd/write.c", "impl/unistd/pwrite.c", "impl/unistd/writev.c", "impl/unistd/pwritev.c",

@@ -21,11 +21,6 @@ static long select_path(const char* path, size_t page_size,
 	return length;
 }
 
-static int directory_relative(int directory, const char* path)
-{
-	return path[0] != '/' && directory != BSD_AT_FDCWD;
-}
-
 long darling_readonly_readlink_dispatch_bsd(int directory, const char* path, size_t page_size,
 	char* output, size_t count, darling_native_readlinkat_bsd_fn native_readlink)
 {
@@ -37,7 +32,7 @@ long darling_readonly_readlink_dispatch_bsd(int directory, const char* path, siz
 	if (route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE)
 		return native_readlink ? native_readlink(directory, captured, output, count) :
 			errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
-	long result = directory_relative(directory, captured) ?
+	long result = bsd_at_uses_dirfd(directory, captured) ?
 		darling_readonly_readlink_at_guest(directory, captured, (size_t)length, output, count) :
 		darling_readonly_readlink_path_guest(captured, (size_t)length, output, count);
 	return result < 0 ? errno_linux_to_bsd(result) : result;
@@ -60,7 +55,7 @@ long darling_readonly_access_dispatch_bsd(int directory, const char* path, size_
 		DSERVER_READONLY_FILESYSTEM_CREDENTIAL_REAL;
 	uint32_t policy = flags & BSD_AT_SYMLINK_NOFOLLOW ? DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN :
 		DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW;
-	int result = directory_relative(directory, captured) ?
+	int result = bsd_at_uses_dirfd(directory, captured) ?
 		darling_readonly_access_at(directory, captured, (size_t)length, (uint32_t)mode, basis, policy) :
 		darling_readonly_access_path(captured, (size_t)length, (uint32_t)mode, basis, policy);
 	return errno_linux_to_bsd(result);

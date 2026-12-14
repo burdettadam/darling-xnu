@@ -144,9 +144,18 @@ Existing profiles retain their previous flag, classification and refusal rules.
 Relative numeric `openat` and both `fstatat` layouts use the caller descriptor
 as one mandatory SCM_RIGHTS input, without a preliminary duplicate that would
 consume the lowest free result slot. Absolute paths ignore that descriptor;
-AT_FDCWD uses the existing effective cwd. Both `fstat` layouts consume typed
+Darwin `AT_FDCWD` uses the existing effective cwd. Both `fstat` layouts consume typed
 authoritative metadata. Process/thread `fchdir` use retained directory
 descriptions, while the existing `pthread_fchdir(-1)` clears the thread override.
+
+The public contract comes from `bsd/sys/fcntl.h` and the relative descriptor
+errors in `bsd/man/man2/open.2` and `bsd/man/man2/stat.2`. Darwin defines
+`AT_FDCWD` as `-2`. For a relative guest path, `-100` is an invalid descriptor.
+The directory controls check `EBADF`, untouched stat outputs, absolute paths
+and both plain open variants with a native thread descriptor installed. The
+earlier open-only profile still refuses numeric relative anchors as unsupported.
+Native plain open resolves the thread directory in `atfd`. An unsupported
+`fsctl` request exercises its metadata lookup without changing the file.
 Valid nondirectory anchors return ENOTDIR and invalid slots return EBADF.
 
 Directory `F_GETPATH` accepts an authority-owned absolute path of at most
