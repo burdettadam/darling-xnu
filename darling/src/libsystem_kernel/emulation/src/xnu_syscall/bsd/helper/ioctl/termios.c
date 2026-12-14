@@ -573,14 +573,14 @@ static void oflag_bsd_to_linux(unsigned long b, unsigned int* l)
 
 static void cflag_linux_to_bsd(unsigned int l, unsigned long* b)
 {
-	if (l & LINUX_CSIZE)
-		*b |= BSD_CSIZE;
-	if (l & LINUX_CS6)
-		*b |= BSD_CS6;
-	if (l & LINUX_CS7)
-		*b |= BSD_CS7;
-	if (l & LINUX_CS8)
-		*b |= BSD_CS8;
+	// CSIZE selects one character width. CS8 contains both CS6 and CS7 bits.
+	switch (l & LINUX_CSIZE)
+	{
+		case LINUX_CS5: *b |= BSD_CS5; break;
+		case LINUX_CS6: *b |= BSD_CS6; break;
+		case LINUX_CS7: *b |= BSD_CS7; break;
+		case LINUX_CS8: *b |= BSD_CS8; break;
+	}
 	if (l & LINUX_CSTOPB)
 		*b |= BSD_CSTOPB;
 	if (l & LINUX_CREAD)
@@ -597,14 +597,13 @@ static void cflag_linux_to_bsd(unsigned int l, unsigned long* b)
 
 static void cflag_bsd_to_linux(unsigned long b, unsigned int* l)
 {
-	if (b & BSD_CSIZE)
-		*l |= LINUX_CSIZE;
-	if (b & BSD_CS6)
-		*l |= LINUX_CS6;
-	if (b & BSD_CS7)
-		*l |= LINUX_CS7;
-	if (b & BSD_CS8)
-		*l |= LINUX_CS8;
+	switch (b & BSD_CSIZE)
+	{
+		case BSD_CS5: *l |= LINUX_CS5; break;
+		case BSD_CS6: *l |= LINUX_CS6; break;
+		case BSD_CS7: *l |= LINUX_CS7; break;
+		case BSD_CS8: *l |= LINUX_CS8; break;
+	}
 	if (b & BSD_CSTOPB)
 		*l |= LINUX_CSTOPB;
 	if (b & BSD_CREAD)
