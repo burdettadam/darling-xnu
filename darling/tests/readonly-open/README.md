@@ -89,6 +89,12 @@ parent's lock. After unlock, only the lock type may change to `F_UNLCK`.
 The setter commands take an input record. Only the query copies a result
 back. The wrapper build treats pointer conversion diagnostics as errors.
 
+The region checks use the current file position above 8 GiB without
+allocating file data. A child verifies the absolute range via Linux,
+tries an overlapping and an adjacent lock, then a fresh child retries
+after a whole-file unlock. Managed regular files reject lock operations
+without a native call.
+
 ## Separate startup pipe profile
 
 `DARLING_TEST_STARTUP_PIPE_STREAMS` also defaults to `OFF`. It requires the

@@ -680,6 +680,43 @@ static void native_sync_flags(int fd)
     }
 }
 
+// lockf uses SEEK_CUR. Check the kernel's absolute range independently
+// so a matching truncation in the setter and the query cannot pass.
+static int region_observed(int fd, off_t start, int held)
+{
+    pid_t owner = getpid(), child = fork();
+    if (child < 0) abort();
+    if (child == 0) {
+        struct flock query = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = start, .l_len = 5 };
+        if (fcntl(fd, F_GETLK, &query) != 0) _exit(1);
+        if (held && (query.l_type != F_WRLCK || query.l_pid != owner ||
+            query.l_start != start || query.l_len != 5)) _exit(2);
+        if (!held && query.l_type != F_UNLCK) _exit(3);
+        struct bsd_flock request = { .l_type = 3 /* Darwin F_WRLCK */, .l_whence = SEEK_CUR, .l_len = 5 };
+        if (sys_fcntl(fd, 8 /* Darwin F_SETLK */, (long)&request) != (held ? bsd(-EAGAIN) : 0))
+            _exit(4);
+        request.l_start = 5;
+        _exit(sys_fcntl(fd, 8, (long)&request) == 0 ? 0 : 5);
+    }
+    return child_passed(child);
+}
+
+static void native_region_locks(int fd)
+{
+    const off_t start = (1LL << 33) + 7;
+    off_t saved = sys_lseek(fd, 0, SEEK_CUR);
+    struct bsd_flock lock = { .l_type = 3 /* Darwin F_WRLCK */, .l_whence = SEEK_CUR, .l_len = 5 };
+    check(saved >= 0 && sys_lseek(fd, start, SEEK_SET) == start &&
+        sys_fcntl(fd, 9 /* Darwin F_SETLKW */, (long)&lock) == 0 && region_observed(fd, start, 1),
+        "a high-offset lock blocks an overlapping request and leaves the next region available");
+    lock.l_type = 2 /* Darwin F_UNLCK */;
+    lock.l_len = 0;
+    check(sys_lseek(fd, 0, SEEK_SET) == 0 && sys_fcntl(fd, 8, (long)&lock) == 0 &&
+        sys_lseek(fd, start, SEEK_SET) == start && region_observed(fd, start, 0),
+        "unlock from the beginning releases the high region for retry");
+    check(sys_lseek(fd, saved, SEEK_SET) == saved, "restore the fixture's original offset");
+}
+
 static void native_parity(int fd)
 {
     unsigned before = acquisitions;
@@ -870,6 +907,12 @@ static void regular_file_controls(int native)
     int file = (int)sys_open_nocancel("regular", BSD_O_RDONLY, 0);
     check(file >= 0 && fcntl(file, F_GETFD) == 0,
         "plain read-only open publishes an alias without silently retaining CLOEXEC");
+    struct bsd_flock lock = { .l_type = 3 /* Darwin F_WRLCK */, .l_whence = SEEK_CUR, .l_len = 5 };
+    unsigned calls = native_calls;
+    check(sys_fcntl(file, 7 /* Darwin F_GETLK */, (long)&lock) == bsd(-EOPNOTSUPP) &&
+        sys_fcntl(file, 8 /* Darwin F_SETLK */, (long)&lock) == bsd(-EOPNOTSUPP) &&
+        sys_fcntl(file, 9 /* Darwin F_SETLKW */, (long)&lock) == bsd(-EOPNOTSUPP) &&
+        native_calls == calls, "managed record locks remain unsupported without native fallback");
     int separate = (int)sys_openat_nocancel(-17, "/regular", BSD_O_CLOEXEC | BSD_O_NOFOLLOW, 0);
     check(separate >= 0 && fcntl(separate, F_GETFD) == FD_CLOEXEC &&
         final_policy == DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT,
@@ -1293,6 +1336,7 @@ int main(int argc, char** argv)
 #endif
     namespace_route = DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE;
     native_parity(native);
+    native_region_locks(native);
     native_sync_flags(native);
     native_async_flags();
     native_pipe_creation();
