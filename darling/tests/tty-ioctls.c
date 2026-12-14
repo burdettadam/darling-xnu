@@ -9,6 +9,7 @@
 // The expectations follow isatty(3), tcdrain(3), tcgetattr(3) and tty(4). No display is needed.
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,6 +38,41 @@ static void check_noncanonical_values(int fd, struct termios settings)
 			observed.c_cc[VTIME] == cases[i][1] && observed.c_cc[VEOL] == _POSIX_VDISABLE,
 			"noncanonical MIN and TIME retain numeric values alongside disabled VEOL");
 	}
+}
+
+static void check_flush_queues(int master, int slave, struct termios settings)
+{
+	// tty(4) defines a zero mask as both queues. pty(4) reports each
+	// flushed direction to the master when packet mode is enabled.
+	const int masks[] = { FWRITE, FREAD, FREAD | FWRITE, 0 };
+	settings.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+	settings.c_cc[VMIN] = 1;
+	settings.c_cc[VTIME] = 0;
+	int packets = 1;
+	CHECK(tcsetattr(slave, TCSAFLUSH, &settings) == 0, "prepare noncanonical input for flush");
+	CHECK(ioctl(master, TIOCPKT, &packets) == 0, "enable PTY flush notifications");
+	for (size_t i = 0; i < sizeof(masks) / sizeof(masks[0]); ++i) {
+		int mask = masks[i];
+		int queues = mask ? mask : (FREAD | FWRITE);
+		int expected = ((queues & FREAD) ? TIOCPKT_FLUSHREAD : 0) |
+			((queues & FWRITE) ? TIOCPKT_FLUSHWRITE : 0);
+		struct pollfd input = { .fd = slave, .events = POLLIN };
+		struct pollfd status = { .fd = master, .events = POLLIN };
+		unsigned char byte;
+		CHECK(write(master, "q", 1) == 1 && poll(&input, 1, 1000) == 1,
+			"slave has queued input before flush");
+		CHECK(ioctl(slave, TIOCFLUSH, &mask) == 0, "flush selected terminal queues");
+		CHECK(poll(&status, 1, 1000) == 1 && read(master, &byte, 1) == 1 &&
+			(byte & (TIOCPKT_FLUSHREAD | TIOCPKT_FLUSHWRITE)) == expected,
+			"packet reports the selected flush directions");
+		if (queues & FREAD)
+			CHECK(poll(&input, 1, 0) == 0, "input flush discards the pending byte");
+		else
+			CHECK(poll(&input, 1, 0) == 1 && read(slave, &byte, 1) == 1 && byte == 'q',
+				"output-only flush preserves the pending input byte");
+	}
+	packets = 0;
+	CHECK(ioctl(master, TIOCPKT, &packets) == 0, "disable PTY flush notifications");
 }
 
 int main(void)
@@ -95,6 +131,7 @@ int main(void)
 	CHECK(tcsetattr(slave, TCSAFLUSH, &t) == 0, "tcsetattr(TCSAFLUSH)");
 	CHECK(tcgetattr(slave, &u) == 0 && !(u.c_lflag & ECHO), "ECHO is off after TCSAFLUSH");
 	check_noncanonical_values(slave, orig);
+	check_flush_queues(master, slave, orig);
 	CHECK(tcsetattr(slave, TCSANOW, &orig) == 0, "tcsetattr restores the original settings");
 
 	// TIOCGETA on a non-terminal fails and leaves the caller's buffer alone

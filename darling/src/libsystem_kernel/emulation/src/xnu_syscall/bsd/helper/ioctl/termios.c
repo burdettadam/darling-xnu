@@ -35,7 +35,7 @@ static void cflag_speed_bsd_to_linux(unsigned long ispeed, unsigned long ospeed,
 static void sgflag_linux_to_bsd(const struct linux_termios* tos, short* sgflags);
 static void sgflag_bsd_to_linux(const short sgflags, struct linux_termios* tos);
 
-int handle_termios(int fd, unsigned int cmd, void* arg, int* retval)
+int handle_termios(int fd, int cmd, void* arg, int* retval)
 {
 	switch (cmd)
 	{
@@ -307,13 +307,14 @@ int handle_termios(int fd, unsigned int cmd, void* arg, int* retval)
 		}
 		case BSD_TIOCFLUSH:
 		{
-			int queue;
-			switch (*((int*) arg))
+			uintptr_t queue;
+			switch (*(const int*)arg)
 			{
 				case BSD_FREAD:
 					queue = LINUX_TCIFLUSH; break;
 				case BSD_FWRITE:
 					queue = LINUX_TCOFLUSH; break;
+				case 0: // tty(4) specifies both queues for a zero mask.
 				case (BSD_FREAD | BSD_FWRITE):
 					queue = LINUX_TCIOFLUSH; break;
 				default:
@@ -321,7 +322,8 @@ int handle_termios(int fd, unsigned int cmd, void* arg, int* retval)
 					return IOCTL_HANDLED;
 			}
 
-			*retval = __real_ioctl(fd, LINUX_TCFLSH, queue);
+			// Linux TCFLSH takes the selector by value.
+			*retval = __real_ioctl(fd, LINUX_TCFLSH, (void*)queue);
 			return IOCTL_HANDLED;
 		}
 		case BSD_TIOCDRAIN:
