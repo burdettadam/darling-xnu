@@ -12,6 +12,9 @@
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/conversion/fcntl/open.h>
 
+extern int strcmp(const char* left, const char* right);
+extern void* memcpy(void* dest, const void* src, size_t count);
+
 #define LINUX_SC_PAGESIZE 30
 
 enum {
