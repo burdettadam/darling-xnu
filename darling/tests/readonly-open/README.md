@@ -232,7 +232,16 @@ The test creates a private directory, opens a child through a symlink,
 renames the current directory and puts another directory at its old name.
 It checks that the physical path names the held object both immediately
 and after returning by descriptor. Each stage checks PATH_MAX, exact
-and one-byte-short buffers. The test removes its temporary entries.
+and one-byte-short buffers.
+
+The last stage creates a nested directory whose physical path fills
+the same `PATH_MAX` buffer sudo uses, including the terminator. Renaming
+the leaf to add one byte must make that lookup fail with `ERANGE`.
+Retrying with one extra byte must recover the complete path. This
+exercises libc's directory walk when the fixed-size descriptor path
+no longer fits. Setup and teardown use relative operations on held
+directories. Start in a short scratch path with space for the hierarchy.
+The test removes its temporary entries.
 This requires native writable storage and runs separately from the
 read-only wrapper profiles. A host run exercises the host libc. A Darwin
 link alone gives no evidence of guest execution.
