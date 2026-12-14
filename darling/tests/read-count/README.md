@@ -34,6 +34,12 @@ This change does not activate the dormant descriptor adapter, replace native
 read dispatch or alter the paused RPC acknowledgment call site. Guest provider,
 public managed filesystem semantics and unchanged sudo remain unqualified.
 
+The same native recorder checks conditional pointer arguments shared with
+pselect6. Casting just the condition leaves a pointer where the syscall
+helper expects a native word. Both dispatch modes must evaluate each
+argument once and pass the selected pointer or zero. This check exercises
+argument packing without making a blocking call.
+
 ## Provenance
 
 The public [Apple read/pread manual](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/read.2.html)

@@ -7,6 +7,7 @@
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/bsd_syscall_table.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/syscall.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/read.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/pread.h>
@@ -145,6 +146,21 @@ int main(void)
         check(result == 17 && bpf_calls == 1 && bpf_count == large &&
             native_calls == !handled && (handled || (size_t)arguments[2] == large),
             "BPF hook sees the complete count without changing native fallback");
+    }
+    // pselect6 passes optional pointers through the same argument packer.
+    // The cast to the native word must cover the entire conditional.
+    long timeout[2] = {0}, mask[2] = {0};
+    for (int mode = 0; mode < 2; ++mode) {
+        reset();
+        native_result = 0;
+        int choices = 0;
+        LINUX_SYSCALL_C(mode, __NR_pselect6, 1, &buffer, mode ? &buffer : NULL,
+            NULL, ++choices && mode ? timeout : NULL, mode ? NULL : mask);
+        check(native_calls == 1 && cancelable_calls == mode && choices == 1 &&
+            native_number == __NR_pselect6 && arguments[1] == (long)&buffer &&
+            arguments[2] == (mode ? (long)&buffer : 0) && arguments[3] == 0 &&
+            arguments[4] == (mode ? (long)timeout : 0) && arguments[5] == (mode ? 0 : (long)mask),
+            "conditional wait arguments retain pointer width and dispatch exactly once");
     }
     printf("read-count: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
