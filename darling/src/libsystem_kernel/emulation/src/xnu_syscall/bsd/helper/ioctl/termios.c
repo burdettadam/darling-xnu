@@ -537,8 +537,14 @@ static void oflag_linux_to_bsd(unsigned int l, unsigned long* b)
 		*b |= BSD_ONOCR;
 	if (l & LINUX_ONLRET)
 		*b |= BSD_ONLRET;
-	if (l & LINUX_XTABS)
-		*b |= BSD_OXTABS;
+	// Linux encodes expansion as the full delay field. Darwin uses a
+	// separate OXTABS bit, so neither partial delay implies expansion.
+	switch (l & LINUX_TABDLY)
+	{
+		case LINUX_TAB1:  *b |= BSD_TAB1; break;
+		case LINUX_TAB2:  *b |= BSD_TAB2; break;
+		case LINUX_XTABS: *b |= BSD_OXTABS; break;
+	}
 	//if (l & LINUX_ONOEOT)
 	//	*b |= BSD_ONOEOT;
 }
@@ -557,6 +563,10 @@ static void oflag_bsd_to_linux(unsigned long b, unsigned int* l)
 		*l |= LINUX_ONLRET;
 	if (b & BSD_OXTABS)
 		*l |= LINUX_XTABS;
+	else if ((b & BSD_TABDLY) == BSD_TAB1)
+		*l |= LINUX_TAB1;
+	else if ((b & BSD_TABDLY) == BSD_TAB2)
+		*l |= LINUX_TAB2;
 	//if (b & BSD_ONOEOT)
 	//	*l |= LINUX_ONOEOT;
 }

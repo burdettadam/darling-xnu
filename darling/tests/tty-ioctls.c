@@ -106,18 +106,22 @@ static void check_soft_settings(int fd, struct termios settings)
 static void check_output_flags(int fd, struct termios settings)
 {
 	const tcflag_t flags[] = { OCRNL, ONOCR, ONLRET };
-	const tcflag_t mask = OPOST | ONLCR | OXTABS | OCRNL | ONOCR | ONLRET;
+	const tcflag_t tabs[] = { TAB0, TAB1, TAB2, TAB3 };
+	const tcflag_t mask = OPOST | ONLCR | TABDLY | OCRNL | ONOCR | ONLRET;
 	const size_t count = sizeof(flags) / sizeof(flags[0]);
 	for (unsigned int i = 0; i < (1u << count); ++i) {
 		struct termios observed;
-		settings.c_oflag = OPOST | OXTABS;
+		settings.c_oflag = OPOST;
 		for (size_t bit = 0; bit < count; ++bit) {
 			if (i & (1u << bit))
 				settings.c_oflag |= flags[bit];
 		}
-		CHECK(tcsetattr(fd, TCSANOW, &settings) == 0, "set CR and NL output flags");
-		CHECK(tcgetattr(fd, &observed) == 0 && (observed.c_oflag & mask) == settings.c_oflag,
-			"CR and NL output flags round trip independently of tab expansion");
+		for (size_t j = 0; j < sizeof(tabs) / sizeof(tabs[0]); ++j) {
+			settings.c_oflag = (settings.c_oflag & ~(tcflag_t)TABDLY) | tabs[j];
+			CHECK(tcsetattr(fd, TCSANOW, &settings) == 0, "set tab, CR and NL output flags");
+			CHECK(tcgetattr(fd, &observed) == 0 && (observed.c_oflag & mask) == settings.c_oflag,
+				"tab delays and expansion round trip independently of CR and NL flags");
+		}
 	}
 }
 

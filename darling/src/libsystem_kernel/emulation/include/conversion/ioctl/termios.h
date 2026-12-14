@@ -167,6 +167,9 @@ enum {
 #define BSD_OCRNL           0x00000010
 #define BSD_ONOCR           0x00000020
 #define BSD_ONLRET          0x00000040
+#define BSD_TABDLY          0x00000c04
+#define   BSD_TAB1          0x00000400
+#define   BSD_TAB2          0x00000800
 
 #define BSD_CIGNORE         0x00000001
 #define BSD_CSIZE           0x00000300
@@ -323,7 +326,10 @@ enum {
 #define   LINUX_VT0   0000000
 #define   LINUX_VT1   0040000
 
-#define LINUX_XTABS  0014000
+#define LINUX_TABDLY  0014000
+#define   LINUX_TAB1  0004000
+#define   LINUX_TAB2  0010000
+#define   LINUX_XTABS 0014000
 
 /* c_cflag bit meaning */
 #define LINUX_CSIZE   0000060
