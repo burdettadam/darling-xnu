@@ -37,10 +37,64 @@ static void check(int cmd, struct bsd_termios *settings, unsigned long expected,
 	int get = cmd == (int)BSD_TIOCGETA;
 	unsigned long actual = get ? settings->c_cflag : native.c_cflag;
 	if (actual != expected || reads != (get || soft) || writes != !get) {
-		fprintf(stderr, "cmd=%#x soft=%d expected=%#lx got=%#lx reads=%d writes=%d\n",
-			(unsigned)cmd, soft, expected, actual, reads, writes);
+		if (failures < 4)
+			fprintf(stderr, "cmd=%#x soft=%d expected=%#lx got=%#lx reads=%d writes=%d\n",
+				(unsigned)cmd, soft, expected, actual, reads, writes);
 		failures++;
 	}
+}
+
+// Compare against Linux's kernel encodings, independently of the adapter.
+static const struct {
+	unsigned int code;
+	unsigned long baud;
+} rates[] = {
+	{ B0, 0 }, { B50, 50 }, { B75, 75 }, { B110, 110 }, { B134, 134 },
+	{ B150, 150 }, { B200, 200 }, { B300, 300 }, { B600, 600 },
+	{ B1200, 1200 }, { B1800, 1800 }, { B2400, 2400 }, { B4800, 4800 },
+	{ B9600, 9600 }, { B19200, 19200 }, { B38400, 38400 },
+	{ B57600, 57600 }, { B115200, 115200 }, { B230400, 230400 },
+	{ B460800, 460800 }, { B500000, 500000 }, { B576000, 576000 },
+	{ B921600, 921600 }, { B1000000, 1000000 }, { B1152000, 1152000 },
+	{ B1500000, 1500000 }, { B2000000, 2000000 }, { B2500000, 2500000 },
+	{ B3000000, 3000000 }, { B3500000, 3500000 }, { B4000000, 4000000 },
+};
+
+static void check_speeds(void)
+{
+	const unsigned count = sizeof(rates) / sizeof(rates[0]);
+	expected_request = LINUX_TCSETS;
+	for (unsigned i = 0; i < count; i++) {
+		for (unsigned j = 0; j < count; j++) {
+			unsigned int flags = CREAD | CS8 | rates[i].code | (rates[j].code << IBSHIFT);
+			struct bsd_termios settings = {0};
+			native.c_cflag = flags;
+			check(BSD_TIOCGETA, &settings, BSD_CREAD | BSD_CS8, 0);
+			unsigned long input = rates[j].code == B0 ? rates[i].baud : rates[j].baud;
+			if (settings.c_ospeed != rates[i].baud || settings.c_ispeed != input) {
+				if (!failures)
+					fprintf(stderr, "expected speeds %lu/%lu got %lu/%lu\n",
+						rates[i].baud, input, settings.c_ospeed, settings.c_ispeed);
+				failures++;
+			}
+			// Zero input follows output. Equal speeds use one code on write.
+			settings.c_ospeed = rates[i].baud;
+			settings.c_ispeed = rates[j].baud;
+			native.c_cflag = 0;
+			check(BSD_TIOCSETA, &settings, i == j ? flags & ~CIBAUD : flags, 0);
+			native.c_cflag = flags;
+			settings.c_cflag = BSD_CIGNORE;
+			settings.c_ospeed = settings.c_ispeed = 0;
+			check(BSD_TIOCSETA, &settings, flags, 1);
+		}
+	}
+
+	// Darwin also names four rates without exact Linux TCSETS codes.
+	struct bsd_termios settings = { .c_ospeed = 7200, .c_ispeed = 76800 };
+	check(BSD_TIOCSETA, &settings, B4800 | (B57600 << IBSHIFT), 0);
+	settings.c_ospeed = 14400;
+	settings.c_ispeed = 28800;
+	check(BSD_TIOCSETA, &settings, B9600, 0);
 }
 
 int main(void)
@@ -67,5 +121,8 @@ int main(void)
 		}
 	}
 	printf("terminal width checks=%d failures=%d\n", checks, failures);
+	int before = checks;
+	check_speeds();
+	printf("terminal speed checks=%d total failures=%d\n", checks - before, failures);
 	return failures != 0;
 }

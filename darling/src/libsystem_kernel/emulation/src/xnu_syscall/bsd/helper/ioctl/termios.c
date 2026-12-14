@@ -697,110 +697,80 @@ static void lflag_bsd_to_linux(unsigned long b, unsigned int* l)
 		*l |= LINUX_EXTPROC;
 }
 
+// Darwin stores numeric speeds, including rates without a named BSD
+// constant. Keep a single mapping for fixed Linux input and output codes.
+static const struct {
+	unsigned int code;
+	unsigned long baud;
+} terminal_speeds[] = {
+	{ LINUX_B0, BSD_B0 },
+	{ LINUX_B50, BSD_B50 },
+	{ LINUX_B75, BSD_B75 },
+	{ LINUX_B110, BSD_B110 },
+	{ LINUX_B134, BSD_B134 },
+	{ LINUX_B150, BSD_B150 },
+	{ LINUX_B200, BSD_B200 },
+	{ LINUX_B300, BSD_B300 },
+	{ LINUX_B600, BSD_B600 },
+	{ LINUX_B1200, BSD_B1200 },
+	{ LINUX_B1800, BSD_B1800 },
+	{ LINUX_B2400, BSD_B2400 },
+	{ LINUX_B4800, BSD_B4800 },
+	{ LINUX_B9600, BSD_B9600 },
+	{ LINUX_B19200, BSD_B19200 },
+	{ LINUX_B38400, BSD_B38400 },
+	{ LINUX_B57600, BSD_B57600 },
+	{ LINUX_B115200, BSD_B115200 },
+	{ LINUX_B230400, BSD_B230400 },
+	{ LINUX_B460800, 460800 },
+	{ LINUX_B500000, 500000 },
+	{ LINUX_B576000, 576000 },
+	{ LINUX_B921600, 921600 },
+	{ LINUX_B1000000, 1000000 },
+	{ LINUX_B1152000, 1152000 },
+	{ LINUX_B1500000, 1500000 },
+	{ LINUX_B2000000, 2000000 },
+	{ LINUX_B2500000, 2500000 },
+	{ LINUX_B3000000, 3000000 },
+	{ LINUX_B3500000, 3500000 },
+	{ LINUX_B4000000, 4000000 },
+};
+
 static void speed_linux_to_bsd(unsigned int l, unsigned long* b)
 {
-	unsigned long bspeed;
-
-	switch (l)
+	for (size_t i = 0; i < sizeof(terminal_speeds) / sizeof(terminal_speeds[0]); ++i)
 	{
-		case LINUX_B0:
-			bspeed = BSD_B0; break;
-		case LINUX_B50:
-			bspeed = BSD_B50; break;
-		case LINUX_B75:
-			bspeed = BSD_B75; break;
-		case LINUX_B110:
-			bspeed = BSD_B110; break;
-		case LINUX_B134:
-			bspeed = BSD_B134; break;
-		case LINUX_B150:
-			bspeed = BSD_B150; break;
-		case LINUX_B200:
-			bspeed = BSD_B200; break;
-		case LINUX_B300:
-			bspeed = BSD_B300; break;
-		case LINUX_B600:
-			bspeed = BSD_B600; break;
-		case LINUX_B1200:
-			bspeed = BSD_B1200; break;
-		case LINUX_B1800:
-			bspeed = BSD_B1800; break;
-		case LINUX_B2400:
-			bspeed = BSD_B2400; break;
-		case LINUX_B4800:
-			bspeed = BSD_B4800; break;
-		case LINUX_B9600:
-			bspeed = BSD_B9600; break;
-		case LINUX_B19200:
-			bspeed = BSD_B19200; break;
-		case LINUX_B38400:
-			bspeed = BSD_B38400; break;
-		case LINUX_B57600:
-			bspeed = BSD_B57600; break;
-		case LINUX_B115200:
-			bspeed = BSD_B115200; break;
-		case LINUX_B230400:
-			bspeed = BSD_B230400; break;
-		default:
-			bspeed = 0;
+		if (terminal_speeds[i].code == l)
+		{
+			*b = terminal_speeds[i].baud;
+			return;
+		}
 	}
-
-	*b = bspeed;
+	*b = BSD_B0;
 }
 
-static void speed_bsd_to_linux(unsigned long b,	unsigned int* l)
+static void speed_bsd_to_linux(unsigned long b, unsigned int* l)
 {
-	unsigned int lspeed;
-
+	// Preserve the existing approximations for rates without a Linux code.
 	switch (b)
 	{
-		case BSD_B0:
-			lspeed = LINUX_B0; break;
-		case BSD_B50:
-			lspeed = LINUX_B50; break;
-		case BSD_B75:
-			lspeed = LINUX_B75; break;
-		case BSD_B110:
-			lspeed = LINUX_B110; break;
-		case BSD_B134:
-			lspeed = LINUX_B134; break;
-		case BSD_B150:
-			lspeed = LINUX_B150; break;
-		case BSD_B200:
-			lspeed = LINUX_B200; break;
-		case BSD_B300:
-			lspeed = LINUX_B300; break;
-		case BSD_B600:
-			lspeed = LINUX_B600; break;
-		case BSD_B1200:
-			lspeed = LINUX_B1200; break;
-		case BSD_B1800:
-			lspeed = LINUX_B1800; break;
-		case BSD_B2400:
-			lspeed = LINUX_B2400; break;
-		case BSD_B4800:
 		case BSD_B7200:
-			lspeed = LINUX_B4800; break;
-		case BSD_B28800:
+			b = BSD_B4800; break;
 		case BSD_B14400:
-		case BSD_B9600:
-			lspeed = LINUX_B9600; break;
-		case BSD_B19200:
-			lspeed = LINUX_B19200; break;
-		case BSD_B38400:
-			lspeed = LINUX_B38400; break;
+		case BSD_B28800:
+			b = BSD_B9600; break;
 		case BSD_B76800:
-		case BSD_B57600:
-			lspeed = LINUX_B57600; break;
-		case BSD_B115200:
-			lspeed = LINUX_B115200; break;
-		case BSD_B230400:
-			lspeed = LINUX_B230400; break;
-		default:
-			lspeed = 0;
+			b = BSD_B57600; break;
 	}
-
-	*l = lspeed;
+	for (size_t i = 0; i < sizeof(terminal_speeds) / sizeof(terminal_speeds[0]); ++i)
+	{
+		if (terminal_speeds[i].baud == b)
+		{
+			*l = terminal_speeds[i].code;
+			return;
+		}
+	}
+	*l = LINUX_B0;
 }
 
 // Linux provides TIOCGETP only on some architectures
