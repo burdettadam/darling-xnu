@@ -158,7 +158,12 @@ Native plain open resolves the thread directory in `atfd`. An unsupported
 `fsctl` request exercises its metadata lookup without changing the file.
 Valid nondirectory anchors return ENOTDIR and invalid slots return EBADF.
 
-Directory `F_GETPATH` accepts an authority-owned absolute path of at most
+Directory `F_GETPATH` and `F_GETPATH_NOFIRMLINK` share the same lookup.
+The pinned `bsd/sys/fcntl.h` and `bsd/man/man2/fcntl.2` define the latter
+as the path without firmlinks. Neither the native guest path projection
+nor the recorded directory graph has a separate firmlink layer. Both
+commands use the original descriptor and route checks. The selected
+directory lookup accepts an authority-owned absolute path of at most
 MAXPATHLEN bytes including NUL. The adapter validates the complete reply before
 counted copyout. Output faults return EFAULT and may leave a copied prefix;
 authority/format refusal leaves output untouched. Regular-file and pipe

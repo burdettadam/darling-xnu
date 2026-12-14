@@ -26,6 +26,7 @@
 #include <darling/emulation/common/guarded/table.h>
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/fdpath.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_guest_file.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/openat.h>
@@ -142,7 +143,16 @@ int dserver_rpc_cs_verify_image(int fd, uint64_t start, uint32_t* status, uint32
     uint64_t* limit, uint32_t* page, bool* library) { return -EOPNOTSUPP; }
 uint32_t cs_own_policy(void) { return 0; }
 long darling_fstore_passthrough(int fd, unsigned long command, void* data) { return bsd(-EOPNOTSUPP); }
-long fdpath(int fd, void* output, unsigned long maximum) { return -EOPNOTSUPP; }
+static unsigned native_path_calls;
+static int native_path_fd = -1;
+int fdpath(int fd, char* output, size_t maximum)
+{
+    ++native_path_calls;
+    if (fd < 0 || fd != native_path_fd || maximum != 1024) return -EOPNOTSUPP;
+    if (!output) return -EFAULT;
+    memcpy(output, "/native", sizeof("/native"));
+    return 0;
+}
 long sys_getuid(void) { return 1000; }
 long sys_getgid(void) { return 1000; }
 long sys_sendto(int fd, const void* memory, unsigned long length, int flags, const void* address, int size)
@@ -559,6 +569,17 @@ static int parent_lock_observed(int fd)
 static void native_parity(int fd)
 {
     unsigned before = acquisitions;
+    char path[1024];
+    native_path_fd = fd;
+    unsigned paths = native_path_calls;
+    memset(path, 0x5a, sizeof(path));
+    check(sys_fcntl_nocancel(fd, F_GETPATH, (long)path) == 0 && !strcmp(path, "/native"),
+        "native F_GETPATH uses the original descriptor and public capacity");
+    memset(path, 0x5a, sizeof(path));
+    check(sys_fcntl(fd, F_GETPATH_NOFIRMLINK, (long)path) == 0 && !strcmp(path, "/native") &&
+        native_path_calls == paths + 2 && path[sizeof("/native")] == 0x5a,
+        "native F_GETPATH_NOFIRMLINK uses the same bounded path callback");
+    native_path_fd = -1;
     int expected = fcntl(fd, F_DUPFD_CLOEXEC, 0);
     if (expected < 0 || close(expected)) abort();
     int actual = (int)sys_dup(fd);
@@ -828,13 +849,19 @@ static void directory_controls(void)
         wide.st_dev == 301 && narrow.st_ino == 26 && wide.st_ino == 26 && wide.st_uid == 701 &&
         narrow.st_gid == 702 && wide.st_nlink == 2,
         "both directory fstat layouts project typed metadata rather than inert native pipe metadata");
-    char path[1024]; memset(path, 0x5a, sizeof(path));
-    check(sys_fcntl_nocancel(directory, 50, (long)path) == 0 && !strcmp(path, "/directory") && path[11] == 0x5a,
-        "directory F_GETPATH uses its authority path and only writes the returned terminated bytes");
-    check(sys_fcntl_nocancel(directory, 50, 0) == bsd(-EFAULT), "directory F_GETPATH preserves output fault refusal");
-    copy_limit = 4; memset(path, 0x5a, sizeof(path));
-    check(sys_fcntl_nocancel(directory, 50, (long)path) == bsd(-EFAULT) &&
-        !memcmp(path, "/dir", 4) && path[4] == 0x5a, "short pathname copy reports EFAULT and preserves its actual prefix");
+    char path[1024];
+    const int queries[] = { F_GETPATH, F_GETPATH_NOFIRMLINK };
+    unsigned paths = native_path_calls;
+    for (unsigned i = 0; i < sizeof(queries) / sizeof(queries[0]); ++i) {
+        copy_limit = -1;
+        memset(path, 0x5a, sizeof(path));
+        check(sys_fcntl_nocancel(directory, queries[i], (long)path) == 0 && !strcmp(path, "/directory") &&
+            path[sizeof("/directory")] == 0x5a, "directory path queries write only the terminated authority path");
+        check(sys_fcntl_nocancel(directory, queries[i], 0) == bsd(-EFAULT), "directory path queries preserve output faults");
+        copy_limit = 4; memset(path, 0x5a, sizeof(path));
+        check(sys_fcntl_nocancel(directory, queries[i], (long)path) == bsd(-EFAULT) &&
+            !memcmp(path, "/dir", 4) && path[4] == 0x5a, "short pathname copy reports EFAULT and preserves its actual prefix");
+    }
     check(sys_fstat64(directory, &wide) == bsd(-EFAULT), "directory metadata uses counted output delivery");
     copy_limit = -1;
     int alias = (int)sys_dup(directory);
@@ -915,9 +942,15 @@ static void directory_controls(void)
     check(sys_open_nocancel("regular", BSD_O_DIRECTORY, 0) == bsd(-ENOTDIR) && opens == before,
         "O_DIRECTORY cannot publish a regular-file lease");
     memset(path, 0x5a, sizeof(path));
-    check(sys_fcntl_nocancel(file, 50, (long)path) == bsd(-EOPNOTSUPP) &&
-        sys_fcntl_nocancel(pipe_ends[0], 50, (long)path) == bsd(-EOPNOTSUPP) && path[0] == 0x5a,
-        "regular and pipe pathname queries gain no native-path fallback");
+    for (unsigned i = 0; i < sizeof(queries) / sizeof(queries[0]); ++i) {
+        check(sys_fcntl_nocancel(file, queries[i], (long)path) == bsd(-EOPNOTSUPP) &&
+            sys_fcntl_nocancel(pipe_ends[0], queries[i], (long)path) == bsd(-EOPNOTSUPP) && path[0] == 0x5a,
+            "regular and pipe pathname queries gain no native-path fallback");
+    }
+    route_error = -ESTALE;
+    check(sys_fcntl(directory, F_GETPATH_NOFIRMLINK, (long)path) == bsd(-ESTALE) &&
+        path[0] == 0x5a && native_path_calls == paths, "path selection failure leaves output untouched without fallback");
+    route_error = 0;
     before = acquisitions;
     check(sys_fchdir(alias) == 0 && node_cwd_descriptor == alias &&
         node_cwd_operation == DSERVER_READONLY_FILESYSTEM_CWD_PROCESS_CHDIR &&
@@ -947,7 +980,8 @@ static void directory_controls(void)
     check(sys_dup2(alias, file) == file && fcntl(file, F_GETFD) == 0 &&
         sys_fstat64(file, &wide) == 0 && S_ISDIR(wide.st_mode),
         "directory dup2 replaces a regular descriptor and clears the destination CLOEXEC flag");
-    check(sys_close_nocancel(directory) == 0 && sys_fcntl_nocancel(alias, 50, (long)path) == 0 &&
+    check(sys_close_nocancel(directory) == 0 && sys_fcntl_nocancel(alias, F_GETPATH, (long)path) == 0 &&
+        !strcmp(path, "/directory") && sys_fcntl_nocancel(alias, F_GETPATH_NOFIRMLINK, (long)path) == 0 &&
         !strcmp(path, "/directory"), "closing the original directory leaves its aliases usable");
     sys_close_nocancel(alias); sys_close_nocancel(cloexec); sys_close_nocancel(options); sys_close_nocancel(file);
     close(pipe_ends[0]); close(pipe_ends[1]);

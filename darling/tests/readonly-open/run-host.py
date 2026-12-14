@@ -83,7 +83,8 @@ with tempfile.TemporaryDirectory(prefix="darling-readonly-open-") as temporary:
         str(work / "rpc.c"), "darlingserver/rpc.h"], check=True)
     # Import the actual Darwin definitions absent from the native fixture's headers.
     extra = []
-    for relative, names in (("bsd/sys/fcntl.h", {"O_DP_AUTHENTICATE", "AUTH_OPEN_NOAUTHFD"}),
+    for relative, names in (("bsd/sys/fcntl.h", {"O_DP_AUTHENTICATE", "AUTH_OPEN_NOAUTHFD",
+                                                "F_GETPATH", "F_GETPATH_NOFIRMLINK"}),
                             ("bsd/sys/errno.h", {"EAUTH"})):
         for line in (xnu / relative).read_text().splitlines():
             fields = line.split()

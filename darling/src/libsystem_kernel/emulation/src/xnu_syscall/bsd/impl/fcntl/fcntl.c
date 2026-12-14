@@ -314,7 +314,7 @@ static long native_fcntl_common(int fd, int state_fd, int cmd, long arg, bool ca
 			if (ret)
 				return errno_linux_to_bsd(ret);
 #endif
-			ret = fdpath(fd, arg, MAXPATHLEN);
+			ret = fdpath(fd, (char*)arg, MAXPATHLEN);
 			if (ret < 0)
 				return errno_linux_to_bsd(ret);
 
@@ -457,6 +457,10 @@ static long managed_fcntl_callback(const struct darling_readonly_operand* operan
 
 static long sys_fcntl_common(int fd, int cmd, long arg, bool cancelable)
 {
+	// Neither filesystem model has a firmlink layer. Select the same guest
+	// path operation before dispatch so both commands retain its route checks.
+	if (cmd == F_GETPATH_NOFIRMLINK)
+		cmd = F_GETPATH;
 #if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
 	enum darling_owned_pipe_operation operation = DARLING_OWNED_PIPE_UNSUPPORTED;
 	switch (cmd) {
