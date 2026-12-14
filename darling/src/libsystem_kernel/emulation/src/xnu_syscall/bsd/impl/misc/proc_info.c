@@ -454,7 +454,15 @@ static long _proc_pidinfo_tbsdinfo(int32_t pid, void* buffer, int32_t bufsize)
 #define READELEM() elem = next_stat_elem(&statptr); if (!elem) goto reterr
 
 	statptr = stat;
-	skip_stat_elems(&statptr, 18); // skip until ppid
+	skip_stat_elems(&statptr, 6); // up to tty_nr
+	if (!proc_stat_tty(&statptr, &info->e_tdev, &info->e_tpgid))
+		goto reterr;
+	// Use the same stat sample for the flags and device, even if the
+	// controlling terminal changed since the short-info read.
+	info->pbi_flags &= ~(PROC_FLAG_CTTY | PROC_FLAG_CONTROLT);
+	if (info->e_tdev != (uint32_t)-1)
+		info->pbi_flags |= PROC_FLAG_CTTY | PROC_FLAG_CONTROLT;
+	skip_stat_elems(&statptr, 10); // up to nice
 
 	READELEM();
 	info->pbi_nice = elem[0] == '-' ? -__simple_atoi(elem + 1, NULL) : __simple_atoi(elem, NULL);
@@ -579,6 +587,13 @@ static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsiz
 	// pgid
 	READELEM();
 	info->pbsi_pgid = __simple_atoi(elem, NULL);
+
+	skip_stat_elems(&statptr, 1); // session
+	uint32_t device, foreground;
+	if (!proc_stat_tty(&statptr, &device, &foreground))
+		goto reterr;
+	if (device != (uint32_t)-1)
+		info->pbsi_flags |= PROC_FLAG_CTTY | PROC_FLAG_CONTROLT;
 
 	// Requiring the same registered Process rejects registered PID replacement
 	// and terminal lifetime sources. All six IDs use one current-task snapshot.

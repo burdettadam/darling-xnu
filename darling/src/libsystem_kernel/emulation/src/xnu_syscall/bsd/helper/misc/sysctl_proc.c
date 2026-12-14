@@ -390,6 +390,24 @@ void skip_stat_elems(char** buf, int count)
 		next_stat_elem(buf);
 }
 
+// Consume tty_nr and tpgid together. The terminal's foreground group can
+// differ from the queried process group, e.g. while a shell waits for a job.
+bool proc_stat_tty(char** buf, uint32_t* device, uint32_t* foreground)
+{
+	const char* tty = next_stat_elem(buf);
+	const char* group = next_stat_elem(buf);
+	if (!tty || !group)
+		return false;
+
+	// Linux prints tty_nr as a signed 32-bit device number. Match stat's
+	// Darwin st_rdev encoding and use NODEV when there is no controlling tty.
+	uint32_t number = tty[0] == '-' ? 0u - (uint32_t)__simple_atoi(tty + 1, NULL) :
+		(uint32_t)__simple_atoi(tty, NULL);
+	*device = number ? dev_linux_to_bsd(number) : (uint32_t)-1;
+	*foreground = number && group[0] != '-' ? __simple_atoi(group, NULL) : 0;
+	return true;
+}
+
 bool proc_start_time(uint64_t starttime, uint64_t* sec, uint64_t* usec)
 {
 	// The host's boot time does not change: /proc/stat is read once per process, not once per process listed
@@ -514,20 +532,15 @@ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag, 
 			goto retnull;
 	}
 
-	// Linux prints tty_nr as a signed 32-bit device number. Match the
-	// Darwin st_rdev encoding used by stat and by KERN_PROC_TTY callers.
-	READELEM();
-	uint32_t tty_nr = elem[0] == '-' ? 0u - (uint32_t)__simple_atoi(elem + 1, NULL) :
-		(uint32_t)__simple_atoi(elem, NULL);
-	if (tty_nr != 0)
-	{
-		kinfo->kinfo.kp_eproc.e_tdev = dev_linux_to_bsd(tty_nr);
+	uint32_t device, foreground;
+	if (!proc_stat_tty(&statptr, &device, &foreground))
+		goto retnull;
+	kinfo->kinfo.kp_eproc.e_tdev = device;
+	kinfo->kinfo.kp_eproc.e_tpgid = foreground;
+	if (device != (uint32_t)-1)
 		kinfo->kinfo.kp_proc.p_flag |= P_CONTROLT;
-	}
-	else
-		kinfo->kinfo.kp_eproc.e_tdev = -1; // NODEV (sys/param.h)
 
-	skip_stat_elems(&statptr, 10);
+	skip_stat_elems(&statptr, 9); // up to priority
 
 	READELEM();
 	kinfo->kinfo.kp_proc.p_priority = __simple_atoi(elem, NULL);

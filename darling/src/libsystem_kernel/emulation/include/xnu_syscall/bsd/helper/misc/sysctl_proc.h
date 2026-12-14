@@ -8,6 +8,7 @@
 bool read_string(const char* path, char* dst, int maxlen);
 const char* next_stat_elem(char** buf);
 void skip_stat_elems(char** buf, int count);
+bool proc_stat_tty(char** buf, uint32_t* device, uint32_t* foreground);
 bool proc_start_time(uint64_t starttime, uint64_t* sec, uint64_t* usec);
 
 // The macOS process name: the basename of the process's executable, truncated to

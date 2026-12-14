@@ -14,7 +14,7 @@
 #include "../../src/libsystem_kernel/emulation/include/conversion/stat/dev.h"
 
 enum { SRUN = 2, SSLEEP = 3, SSTOP = 4, SZOMB = 5, P_LP64 = 0x4, P_CONTROLT = 0x2 };
-enum { PROC_FLAG_INEXIT = 0x4, PROC_FLAG_LP64 = 0x10 };
+enum { PROC_FLAG_INEXIT = 0x4, PROC_FLAG_LP64 = 0x10, PROC_FLAG_CTTY = 0x40, PROC_FLAG_CONTROLT = 0x80 };
 enum { KERN_PROC_ALL, KERN_PROC_PID, KERN_PROC_PGRP, KERN_PROC_SESSION,
 	KERN_PROC_TTY, KERN_PROC_UID, KERN_PROC_RUID, KERN_PROC_LCID };
 struct proc_bsdshortinfo {
@@ -25,6 +25,7 @@ struct proc_bsdshortinfo {
 struct proc_bsdinfo {
 	uint32_t pbi_flags, pbi_status, pbi_pid, pbi_ppid, pbi_nfiles;
 	uint32_t pbi_uid, pbi_gid, pbi_ruid, pbi_rgid, pbi_svuid, pbi_svgid, pbi_pgid;
+	uint32_t e_tdev, e_tpgid;
 	int32_t pbi_nice;
 	uint64_t pbi_start_tvsec, pbi_start_tvusec;
 	char pbi_comm[16], pbi_name[32];
@@ -35,7 +36,7 @@ struct proc_fdinfo { int descriptor; uint32_t type; };
 struct kinfo_proc {
 	struct { char p_comm[17]; int p_pid, p_stat, p_flag, p_priority, p_nice;
 		struct { uint64_t tv_sec, tv_usec; } p_starttime; } kp_proc;
-	struct { int e_ppid, e_pgid, e_tdev;
+	struct { int e_ppid, e_pgid, e_tdev, e_tpgid;
 		struct { uint32_t p_ruid, p_svuid, p_rgid, p_svgid; } e_pcred;
 		struct { uint32_t cr_uid; short cr_ngroups; uint32_t cr_groups[16]; } e_ucred;
 	} kp_eproc;
@@ -46,7 +47,8 @@ static dserver_process_info_t target;
 static int rpc_error, rpc_calls, queried_pid;
 static bool proc_readable = true, reuse_on_read, change_on_read;
 static unsigned native_reads, replace_after_read;
-static int tty_number;
+static int tty_number, foreground;
+static unsigned detach_on_read;
 static bool replace_in_task, exit_in_task;
 static unsigned failures, checks;
 #define CHECK(condition, message) do { \
@@ -87,10 +89,14 @@ static bool proc_start_time(uint64_t ticks, uint64_t* sec, uint64_t* usec) {
 static bool read_string(const char* path, char* output, int capacity) {
 	if (strcmp(path, "/proc/42/stat") || !proc_readable) return false;
 	++native_reads;
+	if (native_reads == detach_on_read) {
+		tty_number = 0;
+		foreground = -1;
+	}
 	if (reuse_on_read || native_reads == replace_after_read) ++target.eternal_id;
 	if (change_on_read) { target.real_uid = 601; target.effective_uid = 602; target.saved_uid = 603; }
 	snprintf(output, capacity,
-		"42 (fixture) R 7 9 9 %d 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0 0", tty_number);
+		"42 (fixture) R 7 9 9 %d %d 0 0 0 0 0 0 0 0 0 17 -3 1 0 12345 0 0 0", tty_number, foreground);
 	return true;
 }
 static long _proc_pidinfo_listfds(int pid, void* buffer, int32_t size) {
@@ -131,6 +137,8 @@ static void reset(void) {
 	proc_readable = true; reuse_on_read = change_on_read = false;
 	native_reads = replace_after_read = 0;
 	tty_number = 0;
+	foreground = -1;
+	detach_on_read = 0;
 	replace_in_task = exit_in_task = false;
 }
 
@@ -259,7 +267,13 @@ static void sysctlInfo(void) {
 
 static void controllingTerminal(void) {
 	int error;
+	struct proc_bsdinfo bsd;
+	struct proc_bsdshortinfo brief;
+	const unsigned flags = PROC_FLAG_CTTY | PROC_FLAG_CONTROLT;
 	reset();
+	CHECK(_proc_pidinfo_tbsdinfo(42, &bsd, sizeof(bsd)) == sizeof(bsd) &&
+		bsd.e_tdev == UINT32_MAX && !(bsd.pbi_flags & flags),
+		"detached BSD process has NODEV and no terminal flags");
 	struct kinfo_proc_chain* record = load(KERN_PROC_PID, 42, &error);
 	CHECK(record && !error && record->kinfo.kp_eproc.e_tdev == -1 &&
 		!(record->kinfo.kp_proc.p_flag & P_CONTROLT), "no controlling terminal reports NODEV");
@@ -273,7 +287,19 @@ static void controllingTerminal(void) {
 	};
 	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
 		tty_number = cases[i].native;
+		foreground = i ? 9 : 55;
+		CHECK(_proc_pidinfo_shortbsdinfo(42, &brief, sizeof(brief)) == sizeof(brief) &&
+			(brief.pbsi_flags & flags) == flags, "short BSD info reports a controlling tty");
+		CHECK(_proc_pidinfo_tbsdinfo(42, &bsd, sizeof(bsd)) == sizeof(bsd) &&
+			bsd.e_tdev == (uint32_t)cases[i].guest && bsd.e_tpgid == (uint32_t)foreground &&
+			bsd.pbi_pgid == 9 && (bsd.pbi_flags & flags) == flags,
+			"BSD info distinguishes process group from terminal foreground group");
+		CHECK(bsd.pbi_nice == -3 && bsd.pbi_start_tvsec == 12345, "BSD stat fields remain aligned");
 		record = load(KERN_PROC_PID, 42, &error);
+		CHECK(record && !error && record->kinfo.kp_eproc.e_tpgid == foreground &&
+			record->kinfo.kp_eproc.e_pgid == 9, "sysctl reports terminal foreground group separately");
+		CHECK(record && record->kinfo.kp_proc.p_priority == 17 && record->kinfo.kp_proc.p_nice == -3 &&
+			record->kinfo.kp_proc.p_starttime.tv_sec == 12345, "sysctl stat fields remain aligned");
 		CHECK(record && !error && record->kinfo.kp_eproc.e_tdev == cases[i].guest &&
 			(record->kinfo.kp_proc.p_flag & P_CONTROLT), "process tty matches Darwin device encoding");
 		free(record);
@@ -284,6 +310,13 @@ static void controllingTerminal(void) {
 		CHECK(!record && !error, "raw Linux terminal number does not match the guest selector");
 		free(record);
 	}
+	reset();
+	tty_number = cases[0].native;
+	foreground = 9;
+	detach_on_read = 2;
+	CHECK(_proc_pidinfo_tbsdinfo(42, &bsd, sizeof(bsd)) == sizeof(bsd) &&
+		bsd.e_tdev == UINT32_MAX && !(bsd.pbi_flags & flags) && bsd.e_tpgid != 9,
+		"full record drops stale terminal flags after detaching during the query");
 }
 
 int main(void) {
