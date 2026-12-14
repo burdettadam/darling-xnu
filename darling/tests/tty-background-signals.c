@@ -28,11 +28,11 @@
 #include <termios.h>
 #include <unistd.h>
 
-enum disposition { IGNORED_SIGACTION, IGNORED_SIGNAL, IGNORED_IN_CHILD, BLOCKED, DEFAULT };
+enum disposition { IGNORED_SIGACTION, IGNORED_SIGNAL, IGNORED_IN_CHILD, IGNORED_EXEC, BLOCKED, DEFAULT };
 enum op { SET_FOREGROUND, READ };
 
 static const char* const disposition_names[] = { "SIG_IGN via sigaction()", "SIG_IGN via signal()",
-	"SIG_IGN set in the child", "blocked", "default" };
+	"SIG_IGN set in the child", "SIG_IGN across exec", "blocked", "default" };
 static const char* const op_names[] = { "tcsetpgrp()", "read()" };
 static const int op_signals[] = { SIGTTOU, SIGTTIN };
 
@@ -49,6 +49,15 @@ static void set_ignored(int sig)
 static void child(int tty, enum op op, enum disposition how)
 {
 	alarm(5);
+	if (how == IGNORED_EXEC) {
+		struct sigaction action;
+		sigset_t mask;
+		int sig = op_signals[op];
+		// Blocking the signal would give the same terminal behavior.
+		if (sigaction(sig, NULL, &action) != 0 || action.sa_handler != SIG_IGN ||
+				sigprocmask(SIG_BLOCK, NULL, &mask) != 0 || sigismember(&mask, sig) != 0)
+			_exit(5);
+	}
 	if (how == IGNORED_IN_CHILD)
 		set_ignored(op_signals[op]);
 	if (setpgid(0, 0) != 0)
@@ -68,7 +77,7 @@ static void child(int tty, enum op op, enum disposition how)
 }
 
 // Runs as the session leader; returns the case's result as an exit status: 0 pass, 1 fail.
-static int leader(int master, const char* slave_name, enum op op, enum disposition how)
+static int leader(int master, const char* slave_name, enum op op, enum disposition how, const char* self)
 {
 	const char* what = disposition_names[how];
 	int sig = op_signals[op];
@@ -84,6 +93,7 @@ static int leader(int master, const char* slave_name, enum op op, enum dispositi
 
 	switch (how) {
 	case IGNORED_SIGACTION:
+	case IGNORED_EXEC:
 		set_ignored(sig);
 		break;
 	case IGNORED_SIGNAL:
@@ -104,6 +114,12 @@ static int leader(int master, const char* slave_name, enum op op, enum dispositi
 	pid_t pid = fork();
 	if (pid < 0)
 		return 1;
+	if (pid == 0 && how == IGNORED_EXEC) {
+		if (dup2(tty, STDIN_FILENO) == -1)
+			_exit(6);
+		execl(self, self, op == READ ? "--exec-read" : "--exec-foreground", (char*) NULL);
+		_exit(7);
+	}
 	if (pid == 0)
 		child(tty, op, how);
 
@@ -181,9 +197,15 @@ static int check_closed_side(bool close_master)
 	return 0;
 }
 
-int main(void)
+int main(int argc, char** argv)
 {
 	int failures = 0;
+	if (argc == 2 && strcmp(argv[1], "--exec-read") == 0)
+		child(STDIN_FILENO, READ, IGNORED_EXEC);
+	if (argc == 2 && strcmp(argv[1], "--exec-foreground") == 0)
+		child(STDIN_FILENO, SET_FOREGROUND, IGNORED_EXEC);
+	if (argc != 1)
+		return 1;
 
 	// The session leaders report with printf() and leave with _exit().
 	setvbuf(stdout, NULL, _IONBF, 0);
@@ -204,7 +226,7 @@ int main(void)
 
 			pid_t pid = fork();
 			if (pid == 0)
-				_exit(leader(master, slave_name, op, how));
+				_exit(leader(master, slave_name, op, how, argv[0]));
 
 			int status = 0;
 			if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
