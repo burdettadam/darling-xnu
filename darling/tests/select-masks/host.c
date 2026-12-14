@@ -4,12 +4,14 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 struct bsd_timespec { long tv_sec, tv_nsec; };
@@ -23,8 +25,7 @@ static bool interrupt_wait, short_copy;
 static unsigned copyouts;
 static unsigned checks, failures, cancellation_checks, cancelable_waits;
 
-// Exercise the wrappers with real Linux pipe readiness and zero timeouts.
-// No signals, PTY exceptions or never-connected sockets participate.
+// Forward waits to Linux except for the two injected error cases below.
 long linux_syscall(long a, long b, long c, long d, long e, long f, int number)
 {
 	if (number == SYS_process_vm_readv && short_copy)
@@ -87,11 +88,67 @@ static void exercise(int mode, int reader, int writer, int nfds)
 	if (read(reader, &c, 1) != 1 || c != 'x') abort();
 }
 
+static volatile sig_atomic_t alarm_seen;
+
+static void on_alarm(int signo)
+{
+	alarm_seen = 1;
+}
+
+// An extended pselect request can outgrow fd_set by either an odd or
+// an even number of Darwin words. Exercise the mapped and direct paths
+// with the same high pipe descriptor across timeout, EINTR and retry.
+static void extended_wait(int reader, int writer)
+{
+	unsigned before = failures;
+	int word = reader / 32;
+	uint32_t bit = 1u << (reader % 32);
+	uint32_t set[word + 2];
+	memset(set, 0, sizeof(set));
+	set[word] = bit;
+	set[word + 1] = 0xfeedface;
+	struct bsd_timespec brief = {0, 1000000}, bound = {2, 0};
+	long rc = sys_pselect(reader + 1, set, NULL, NULL, &brief, NULL);
+	if (rc != 0 || set[word] || set[word + 1] != 0xfeedface ||
+			brief.tv_sec || brief.tv_nsec != 1000000)
+		++failures;
+
+	// Repeat so an early timer delivery cannot leave the wait asleep.
+	const struct itimerval timer = {{0, 10000}, {0, 10000}}, off = {0};
+	set[word] = bit;
+	alarm_seen = 0;
+	copyouts = 0;
+	if (setitimer(ITIMER_REAL, &timer, NULL)) abort();
+	rc = sys_pselect(reader + 1, set, NULL, NULL, &bound, NULL);
+	if (setitimer(ITIMER_REAL, &off, NULL)) abort();
+	if (!alarm_seen || rc != -EINTR || copyouts || set[word] != bit ||
+			set[word + 1] != 0xfeedface || bound.tv_sec != 2 || bound.tv_nsec)
+		++failures;
+
+	if (write(writer, "y", 1) != 1) abort();
+	rc = sys_pselect(reader + 1, set, NULL, NULL, &bound, NULL);
+	if (rc != 1 || set[word] != bit || set[word + 1] != 0xfeedface ||
+			bound.tv_sec != 2 || bound.tv_nsec)
+		++failures;
+	char c;
+	if (read(reader, &c, 1) != 1 || c != 'y') abort();
+	if (failures != before)
+		fprintf(stderr, "FAIL extended pselect fd=%d failures=%u\n", reader, failures - before);
+}
+
 int main(void)
 {
 	int pair[2];
 	if (pipe(pair)) return 1;
-	const int widths[] = {32, 33, 64, 65, 96, 97, 1024, 1025};
+	struct sigaction action = {.sa_handler = on_alarm};
+	sigemptyset(&action.sa_mask);
+	if (sigaction(SIGALRM, &action, NULL)) return 1;
+	sigset_t alarms;
+	sigemptyset(&alarms);
+	sigaddset(&alarms, SIGALRM);
+	if (sigprocmask(SIG_UNBLOCK, &alarms, NULL)) return 1;
+	unsigned extended = 0;
+	const int widths[] = {32, 33, 64, 65, 96, 97, 1024, 1025, 1057};
 	for (unsigned i = 0; i < sizeof(widths) / sizeof(widths[0]); ++i) {
 		int fd = fcntl(pair[0], F_DUPFD_CLOEXEC, widths[i] - 1);
 		if (fd != widths[i] - 1 || fd <= pair[1]) {
@@ -100,6 +157,10 @@ int main(void)
 		}
 		for (int mode = 0; mode < 4; ++mode)
 			exercise(mode, fd, pair[1], fd + 1);
+		if (fd >= 1024) {
+			extended_wait(fd, pair[1]);
+			extended += 3;
+		}
 		close(fd);
 	}
 	// Interrupted waits must retain the error and skip result copyout.
@@ -113,10 +174,12 @@ int main(void)
 	short_copy = true;
 	if (wait_once(2, 32, &request, NULL, NULL) != -EFAULT || copyouts)
 		++failures;
-	if (cancellation_checks != checks / 2 + 2 || cancelable_waits != checks / 2 + 1)
+	unsigned expected = checks / 2 + extended;
+	if (cancellation_checks != expected + 2 || cancelable_waits != expected + 1)
 		++failures;
 	close(pair[0]);
 	close(pair[1]);
-	printf("%u queued waits plus interruption and short copy, %u failures\n", checks, failures);
+	printf("%u queued waits, %u extended waits and 2 injected errors, %u failures\n",
+			checks, extended, failures);
 	return failures != 0;
 }
