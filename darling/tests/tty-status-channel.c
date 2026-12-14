@@ -68,15 +68,40 @@ static void readable(int fd, int use_pselect)
 	CHECK(FD_ISSET(fd, &set));
 }
 
+static volatile sig_atomic_t resized;
+
+static void on_resize(int signo)
+{
+	(void)signo;
+	resized = 1;
+}
+
+static const struct winsize updated = { 43, 132, 1056, 688 };
+
 static void report_group(int tty, int fd)
 {
 	char request;
+	sigset_t mask;
+	struct winsize size;
+	struct timespec timeout = { 3, 0 };
 	alarm(5);
 	CHECK(setpgid(0, 0) == 0);
+	// Keep the notification pending until the parent confirms the resize.
+	CHECK(sigemptyset(&mask) == 0 && sigaddset(&mask, SIGWINCH) == 0);
+	CHECK(sigprocmask(SIG_BLOCK, &mask, NULL) == 0);
+	CHECK(signal(SIGWINCH, on_resize) != SIG_ERR);
 	CHECK(send(fd, "R", 1, 0) == 1);
 	CHECK(recv(fd, &request, 1, 0) == 1 && request == 'G');
 	pid_t group = tcgetpgrp(tty);
 	CHECK(group == getpgrp());
+	CHECK(!resized);
+	CHECK(sigprocmask(SIG_SETMASK, NULL, &mask) == 0);
+	CHECK(sigdelset(&mask, SIGWINCH) == 0);
+	CHECK(pselect(0, NULL, NULL, NULL, &timeout, &mask) == -1 && errno == EINTR);
+	CHECK(resized);
+	CHECK(ioctl(tty, TIOCGWINSZ, &size) == 0);
+	CHECK(size.ws_row == updated.ws_row && size.ws_col == updated.ws_col);
+	CHECK(size.ws_xpixel == updated.ws_xpixel && size.ws_ypixel == updated.ws_ypixel);
 	CHECK(send(fd, &group, sizeof(group), 0) == sizeof(group));
 	// Keep the foreground group alive until the leader has reclaimed the tty.
 	CHECK(recv(fd, &request, 1, 0) == 0);
@@ -106,6 +131,9 @@ static void session(int use_pselect)
 #endif
 	CHECK(signal(SIGTTOU, SIG_IGN) != SIG_ERR);
 	CHECK(tcgetpgrp(tty) == getpgrp());
+	CHECK(isatty(tty) == 1);
+	struct winsize initial = { 24, 80, 0, 0 };
+	CHECK(ioctl(master, TIOCSWINSZ, &initial) == 0);
 	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
 	int fd = pair[0];
 	CHECK(fcntl(fd, F_SETFD, FD_CLOEXEC) == 0);
@@ -126,6 +154,7 @@ static void session(int use_pselect)
 	CHECK(recv(fd, &ready, 1, 0) == 1 && ready == 'R');
 	CHECK(tcsetpgrp(tty, child) == 0);
 	CHECK(tcgetpgrp(tty) == child);
+	CHECK(ioctl(master, TIOCSWINSZ, &updated) == 0);
 	CHECK(send(fd, "G", 1, 0) == 1);
 	readable(fd, use_pselect);
 	pid_t group;
