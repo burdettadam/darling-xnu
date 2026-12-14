@@ -51,6 +51,9 @@ long sys_sigaction(int signum, const struct bsd___sigaction* nsa, struct bsd_sig
 		return 0;
 	}
 
+	// Apply the same blockable mask to Linux handlers and to handlers run by sigexc.
+	const sigset_t mask = nsa != NULL ? bsd_blockable_mask(nsa->sa_mask) : 0;
+
 	// The kernel itself acts on whether these signals are ignored (SIGCHLD: children are
 	// reaped; SIGTTOU and SIGTTIN: a background process group may call tcsetpgrp() and gets
 	// EIO from read()), so their Linux disposition is what the application asked for.
@@ -68,7 +71,7 @@ long sys_sigaction(int signum, const struct bsd___sigaction* nsa, struct bsd_sig
 
 		{
 			linux_sigset_t sa_mask;
-			sigset_bsd_to_linux(&nsa->sa_mask, &sa_mask);
+			sigset_bsd_to_linux(&mask, &sa_mask);
 			sa.sa_mask = sa_mask;
 		}
 		sa.sa_flags = sigflags_bsd_to_linux(nsa->sa_flags) | LINUX_SA_RESTORER;
@@ -94,7 +97,7 @@ long sys_sigaction(int signum, const struct bsd___sigaction* nsa, struct bsd_sig
 	{
 		// Report the saved Darwin mask on both query and replacement. A round trip
 		// through Linux loses Darwin-only bits and can include the SIGSTOP proxy.
-		osa->sa_mask = bsd_blockable_mask(sig_masks[linux_signum]);
+		osa->sa_mask = sig_masks[linux_signum];
 		osa->sa_flags = sigflags_reported(linux_signum);
 	}
 
@@ -107,7 +110,7 @@ long sys_sigaction(int signum, const struct bsd___sigaction* nsa, struct bsd_sig
 		// XNU's SIGCHLD set to SIG_IGN reaps children as with SA_NOCLDWAIT, and reports that flag
 		if (linux_signum == LINUX_SIGCHLD && nsa->sa_sigaction == XNU_SIG_IGN)
 			sig_flags[linux_signum] |= BSD_SA_NOCLDWAIT;
-		sig_masks[linux_signum] = nsa->sa_mask;
+		sig_masks[linux_signum] = mask;
 
 		if (sigexc_handles_signal(linux_signum))
 		{

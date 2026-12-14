@@ -6,16 +6,33 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static void stop_child(int sig)
+static void stop_in_handler(int sig, siginfo_t* info, void* context)
+{
+	(void) sig;
+	(void) info;
+	(void) context;
+	// Never return from the handler. If the full mask defers SIGSTOP,
+	// the parent will see an exit instead of a stop.
+	_exit(kill(getpid(), SIGSTOP) == 0 ? 0 : 5);
+}
+
+static void stop_child(int sig, int trigger)
 {
 	// The parent stays in another group in this session so SIGTSTP isn't
 	// discarded as a job-control stop in an orphaned group.
 	if (setpgid(0, 0) != 0)
 		_exit(2);
-	if (sig == SIGTSTP) {
+	if (trigger || sig == SIGTSTP) {
 		struct sigaction action = { .sa_handler = SIG_DFL };
+		if (trigger) {
+			sig = trigger;
+			action.sa_sigaction = stop_in_handler;
+			action.sa_flags = SA_SIGINFO | SA_RESTART;
+			sigfillset(&action.sa_mask);
+		} else {
+			sigemptyset(&action.sa_mask);
+		}
 		sigset_t one;
-		sigemptyset(&action.sa_mask);
 		sigemptyset(&one);
 		sigaddset(&one, sig);
 		if (sigaction(sig, &action, NULL) != 0 || sigprocmask(SIG_UNBLOCK, &one, NULL) != 0)
@@ -24,7 +41,7 @@ static void stop_child(int sig)
 	_exit(raise(sig) == 0 ? 0 : 4);
 }
 
-static int check_stop(int sig)
+static int check_stop(int sig, int trigger)
 {
 	pid_t child = fork();
 	if (child < 0) {
@@ -32,7 +49,7 @@ static int check_stop(int sig)
 		return 1;
 	}
 	if (child == 0)
-		stop_child(sig);
+		stop_child(sig, trigger);
 
 	// Observe the event twice. Include exits so setup failures are visible.
 	siginfo_t info = { 0 };
@@ -56,7 +73,7 @@ static int check_stop(int sig)
 		goto failed;
 	}
 	if (!WIFSTOPPED(status)) {
-		fprintf(stderr, "signal %d: child exited before stop (0x%x)\n", sig, status);
+		fprintf(stderr, "signal %d, trigger %d: child exited before stop (0x%x)\n", sig, trigger, status);
 		return 1;
 	}
 	if (info.si_signo != SIGCHLD || info.si_code != CLD_STOPPED ||
@@ -100,8 +117,12 @@ int main(void)
 {
 	if (signal(SIGCHLD, SIG_DFL) == SIG_ERR)
 		return 1;
-	int failed = check_stop(SIGSTOP);
-	failed |= check_stop(SIGTSTP);
+	int failed = check_stop(SIGSTOP, 0);
+	failed |= check_stop(SIGTSTP, 0);
+	failed |= check_stop(SIGSTOP, SIGUSR1);
+	failed |= check_stop(SIGSTOP, SIGCHLD);
+	failed |= check_stop(SIGSTOP, SIGTTIN);
+	failed |= check_stop(SIGSTOP, SIGTTOU);
 	if (!failed)
 		puts("PASS");
 	return failed;
