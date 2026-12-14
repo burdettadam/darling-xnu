@@ -218,6 +218,25 @@ authority/format refusal leaves output untouched. Regular-file and pipe
 pathname queries remain unsupported. The existing libc implementation owns
 `getcwd` size and ERANGE handling; no replacement libc routine is introduced.
 
+### Native working directory after rename
+
+Build [getcwd-rename.c](../getcwd-rename.c) as an ordinary user.
+Run the following in a writable XNU checkout.
+
+```sh
+cc -std=gnu11 -Wall -Wextra -Werror darling/tests/getcwd-rename.c -o getcwd-rename
+./getcwd-rename
+```
+
+The test creates a private directory, opens a child through a symlink,
+renames the current directory and puts another directory at its old name.
+It checks that the physical path names the held object both immediately
+and after returning by descriptor. Each stage checks PATH_MAX, exact
+and one-byte-short buffers. The test removes its temporary entries.
+This requires native writable storage and runs separately from the
+read-only wrapper profiles. A host run exercises the host libc. A Darwin
+link alone gives no evidence of guest execution.
+
 The directory controls include real alias lifetime and slot flags, both stat
 layouts, direct relative anchors and absolute ignored anchors, final-link
 policy, thread/process cwd dispatch, NONBLOCK sharing, and counted pathname
