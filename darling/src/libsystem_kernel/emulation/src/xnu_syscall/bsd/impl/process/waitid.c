@@ -6,7 +6,7 @@
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/process/wait4.h>
-#include <darling/emulation/conversion/signal/duct_signals.h>
+#include <darling/emulation/conversion/signal/child_status.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/process/wait4.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 
@@ -25,10 +25,7 @@ long sys_waitid_nocancel(int idtype, int id, siginfo_t* si, int options)
 	return sys_waitid_common(idtype, id, si, options, false);
 }
 
-#ifdef LINUX_ABI_GUEST_BIG_ENDIAN
-// linux_abi_call() converts the 32 words of the siginfo that the kernel writes
-_Static_assert(sizeof(linux_siginfo_t) == 128, "i386 siginfo");
-#endif
+_Static_assert(sizeof(linux_siginfo_t) == LINUX_SI_MAX_SIZE, "Linux siginfo size");
 
 static long sys_waitid_common(int idtype, int id, siginfo_t* si, int options, bool cancelable)
 {
@@ -56,7 +53,7 @@ static void siginfo_linux_to_bsd(const linux_siginfo_t* linux_si, siginfo_t* si)
 	si->si_code = linux_si->si_code;
 	si->si_pid = linux_si->linux_si_pid;
 	si->si_uid = linux_si->linux_si_uid;
-	si->si_status = linux_si->linux_si_status;
+	si->si_status = child_status_linux_to_bsd(si->si_code, linux_si->linux_si_status);
 	si->si_addr = linux_si->linux_si_addr;
 	si->si_value = linux_si->linux_si_value;
 	si->si_band = linux_si->linux_si_band;

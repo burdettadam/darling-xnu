@@ -3,7 +3,7 @@
 #include <stddef.h>
 
 #include <darling/emulation/conversion/errno.h>
-#include <darling/emulation/conversion/signal/duct_signals.h>
+#include <darling/emulation/conversion/signal/child_status.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/signal/sigaction.h>
 #include <darling/emulation/linux_premigration/signal/sigexc.h>
 
@@ -118,8 +118,7 @@ static void siginfo_linux_to_bsd(int linux_signum, const struct linux_siginfo* i
 	{
 		binfo->si_pid = info->si_pid;
 		binfo->si_uid = info->si_uid;
-		// the exit status for CLD_EXITED, otherwise the signal that killed, stopped or continued the child
-		binfo->si_status = (code == CLD_EXITED) ? info->si_status : signum_linux_to_bsd(info->si_status);
+		binfo->si_status = child_status_linux_to_bsd(code, info->si_status);
 	}
 	else if (linux_signum == LINUX_SIGIO && code > 0 && code != LINUX_SI_KERNEL)
 	{

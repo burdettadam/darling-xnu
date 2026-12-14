@@ -4,7 +4,7 @@
 #include <sys/signal.h>
 
 #define LINUX_SI_MAX_SIZE        128
-#if __WORDSIZE == 64
+#ifdef __LP64__
 # define LINUX_SI_PAD_SIZE        ((LINUX_SI_MAX_SIZE / sizeof (int)) - 4)
 #else
 # define LINUX_SI_PAD_SIZE        ((LINUX_SI_MAX_SIZE / sizeof (int)) - 3)
@@ -27,7 +27,7 @@ typedef struct
     int si_code;
     int si_errno;
 #endif
-#if __WORDSIZE == 64
+#ifdef __LP64__
     int __pad0;                        		/* Explicit padding.  */
 #endif
     union
