@@ -1,11 +1,12 @@
 #ifndef DARLING_CONVERSION_MISC_GETRLIMIT
 #define DARLING_CONVERSION_MISC_GETRLIMIT
 
+// Both Darwin struct rlimit and Linux prlimit64 use two 64-bit fields,
+// including for 32-bit callers. Only the infinity encoding differs.
 struct xnu_rlimit
 {
 	unsigned long long rlim_cur;
 	unsigned long long rlim_max;
-	long _dummy[20];
 };
 
 enum {
