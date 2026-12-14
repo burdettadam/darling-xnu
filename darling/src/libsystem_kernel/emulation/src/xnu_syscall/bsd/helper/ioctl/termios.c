@@ -80,12 +80,25 @@ int handle_termios(int fd, int cmd, void* arg, int* retval)
 
 			// translate termios fields
 			memset(&out, 0, sizeof(out));
+			if (in->c_cflag & BSD_CIGNORE)
+			{
+				// tcsetattr(TCSASOFT) leaves the destination's control flags
+				// and speeds alone. Linux encodes both speeds in c_cflag.
+				*retval = __real_ioctl(fd, LINUX_TCGETS, &out);
+				if (*retval < 0)
+					return IOCTL_HANDLED;
+			}
+			else
+			{
+				unsigned int flags = 0;
+				cflag_bsd_to_linux(in->c_cflag, &flags);
+				cflag_speed_bsd_to_linux(in->c_ispeed, in->c_ospeed, &flags);
+				out.c_cflag = flags;
+			}
 			cc_bsd_to_linux(in->c_cc, out.c_cc);
 			{ unsigned int v = 0; iflag_bsd_to_linux(in->c_iflag, &v); out.c_iflag = v; }
 			{ unsigned int v = 0; oflag_bsd_to_linux(in->c_oflag, &v); out.c_oflag = v; }
-			{ unsigned int v = 0; cflag_bsd_to_linux(in->c_cflag, &v); out.c_cflag = v; }
 			{ unsigned int v = 0; lflag_bsd_to_linux(in->c_lflag, &v); out.c_lflag = v; }
-			{ unsigned int v = out.c_cflag; cflag_speed_bsd_to_linux(in->c_ispeed, in->c_ospeed, &v); out.c_cflag = v; }
 
 			*retval = __real_ioctl(fd, op, &out);
 			

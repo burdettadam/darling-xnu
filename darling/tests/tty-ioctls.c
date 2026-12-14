@@ -40,6 +40,36 @@ static void check_noncanonical_values(int fd, struct termios settings)
 	}
 }
 
+static void check_soft_settings(int fd, struct termios settings)
+{
+	const int actions[] = { TCSANOW, TCSADRAIN, TCSAFLUSH };
+	struct termios before, observed;
+	if (cfsetispeed(&settings, B9600) || cfsetospeed(&settings, B9600) ||
+		tcsetattr(fd, TCSANOW, &settings) || tcgetattr(fd, &before)) {
+		CHECK(0, "prepare initial terminal settings");
+		return;
+	}
+	CHECK(cfgetispeed(&before) == B9600 && cfgetospeed(&before) == B9600,
+		"ordinary tcsetattr sets both speeds");
+	settings = before;
+	settings.c_cflag ^= CLOCAL;
+	CHECK(cfsetispeed(&settings, B19200) == 0 && cfsetospeed(&settings, B19200) == 0,
+		"prepare different terminal speeds");
+	for (size_t i = 0; i < sizeof(actions) / sizeof(actions[0]); ++i) {
+		settings.c_lflag ^= ECHO;
+		CHECK(tcsetattr(fd, actions[i] | TCSASOFT, &settings) == 0 &&
+			tcgetattr(fd, &observed) == 0 &&
+			(observed.c_lflag & ECHO) == (settings.c_lflag & ECHO) &&
+			observed.c_cflag == before.c_cflag &&
+			cfgetispeed(&observed) == cfgetispeed(&before) &&
+			cfgetospeed(&observed) == cfgetospeed(&before),
+			"TCSASOFT changes echo while preserving control flags and speeds");
+	}
+	CHECK(tcsetattr(fd, TCSANOW, &settings) == 0 && tcgetattr(fd, &observed) == 0 &&
+		(observed.c_cflag & CLOCAL) == (settings.c_cflag & CLOCAL) &&
+		cfgetospeed(&observed) == B19200, "ordinary tcsetattr can still change control settings");
+}
+
 static void check_output_flags(int fd, struct termios settings)
 {
 	const tcflag_t flags[] = { OCRNL, ONOCR, ONLRET };
@@ -148,6 +178,7 @@ int main(void)
 	t.c_lflag &= ~(tcflag_t)ECHO;
 	CHECK(tcsetattr(slave, TCSAFLUSH, &t) == 0, "tcsetattr(TCSAFLUSH)");
 	CHECK(tcgetattr(slave, &u) == 0 && !(u.c_lflag & ECHO), "ECHO is off after TCSAFLUSH");
+	check_soft_settings(slave, orig);
 	check_noncanonical_values(slave, orig);
 	check_output_flags(slave, orig);
 	check_flush_queues(master, slave, orig);
@@ -160,6 +191,8 @@ int main(void)
 	errno = 0;
 	CHECK(tcgetattr(pfd[0], &u) == -1 && errno == ENOTTY, "tcgetattr(pipe) fails with ENOTTY");
 	CHECK(memcmp(&u, &untouched, sizeof(u)) == 0, "a failed tcgetattr does not write to the caller's struct");
+	CHECK(tcsetattr(pfd[1], TCSANOW | TCSASOFT, &orig) == -1 && errno == ENOTTY,
+		"tcsetattr with TCSASOFT fails on a pipe");
 
 	// exclusive use
 	CHECK(ioctl(slave, TIOCEXCL, 0) == 0, "ioctl(TIOCEXCL) on the terminal");
