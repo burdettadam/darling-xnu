@@ -525,18 +525,33 @@ static void iflag_bsd_to_linux(unsigned long b, unsigned int* l)
 		*l |= LINUX_IUTF8;
 }
 
+// These bits map independently in both directions. CR3 combines CR1 and
+// CR2 on both systems. Tab and newline fields need separate handling.
+static const struct {
+	unsigned int linux_flag;
+	unsigned long bsd_flag;
+} output_flags[] = {
+	{ LINUX_OPOST, BSD_OPOST },
+	{ LINUX_ONLCR, BSD_ONLCR },
+	{ LINUX_OCRNL, BSD_OCRNL },
+	{ LINUX_ONOCR, BSD_ONOCR },
+	{ LINUX_ONLRET, BSD_ONLRET },
+	{ LINUX_OFILL, BSD_OFILL },
+	{ LINUX_OFDEL, BSD_OFDEL },
+	{ LINUX_CR1, BSD_CR1 },
+	{ LINUX_CR2, BSD_CR2 },
+	{ LINUX_FF1, BSD_FF1 },
+	{ LINUX_BS1, BSD_BS1 },
+	{ LINUX_VT1, BSD_VT1 },
+};
+
 static void oflag_linux_to_bsd(unsigned int l, unsigned long* b)
 {
-	if (l & LINUX_OPOST)
-		*b |= BSD_OPOST;
-	if (l & LINUX_ONLCR)
-		*b |= BSD_ONLCR;
-	if (l & LINUX_OCRNL)
-		*b |= BSD_OCRNL;
-	if (l & LINUX_ONOCR)
-		*b |= BSD_ONOCR;
-	if (l & LINUX_ONLRET)
-		*b |= BSD_ONLRET;
+	for (size_t i = 0; i < sizeof(output_flags) / sizeof(output_flags[0]); ++i)
+		if (l & output_flags[i].linux_flag)
+			*b |= output_flags[i].bsd_flag;
+	if (l & LINUX_NL1)
+		*b |= BSD_NL1;
 	// Linux encodes expansion as the full delay field. Darwin uses a
 	// separate OXTABS bit, so neither partial delay implies expansion.
 	switch (l & LINUX_TABDLY)
@@ -551,16 +566,12 @@ static void oflag_linux_to_bsd(unsigned int l, unsigned long* b)
 
 static void oflag_bsd_to_linux(unsigned long b, unsigned int* l)
 {
-	if (b & BSD_OPOST)
-		*l |= LINUX_OPOST;
-	if (b & BSD_ONLCR)
-		*l |= LINUX_ONLCR;
-	if (b & BSD_OCRNL)
-		*l |= LINUX_OCRNL;
-	if (b & BSD_ONOCR)
-		*l |= LINUX_ONOCR;
-	if (b & BSD_ONLRET)
-		*l |= LINUX_ONLRET;
+	for (size_t i = 0; i < sizeof(output_flags) / sizeof(output_flags[0]); ++i)
+		if (b & output_flags[i].bsd_flag)
+			*l |= output_flags[i].linux_flag;
+	// Linux has no NL2 or NL3. Do not mistake NL3 for NL1.
+	if ((b & BSD_NLDLY) == BSD_NL1)
+		*l |= LINUX_NL1;
 	if (b & BSD_OXTABS)
 		*l |= LINUX_XTABS;
 	else if ((b & BSD_TABDLY) == BSD_TAB1)

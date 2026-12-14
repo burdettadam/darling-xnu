@@ -107,7 +107,10 @@ static void check_output_flags(int fd, struct termios settings)
 {
 	const tcflag_t flags[] = { OCRNL, ONOCR, ONLRET };
 	const tcflag_t tabs[] = { TAB0, TAB1, TAB2, TAB3 };
-	const tcflag_t mask = OPOST | ONLCR | TABDLY | OCRNL | ONOCR | ONLRET;
+	const tcflag_t delays[] = { 0, OFILL, OFDEL, NL1, CR1, CR2, CR3, FF1, BS1, VT1,
+		OFILL | OFDEL | NL1 | CR3 | FF1 | BS1 | VT1 };
+	const tcflag_t mask = OPOST | ONLCR | TABDLY | OCRNL | ONOCR | ONLRET |
+		OFILL | OFDEL | NLDLY | CRDLY | FFDLY | BSDLY | VTDLY;
 	const size_t count = sizeof(flags) / sizeof(flags[0]);
 	for (unsigned int i = 0; i < (1u << count); ++i) {
 		struct termios observed;
@@ -122,6 +125,13 @@ static void check_output_flags(int fd, struct termios settings)
 			CHECK(tcgetattr(fd, &observed) == 0 && (observed.c_oflag & mask) == settings.c_oflag,
 				"tab delays and expansion round trip independently of CR and NL flags");
 		}
+	}
+	for (size_t i = 0; i < sizeof(delays) / sizeof(delays[0]); ++i) {
+		struct termios observed;
+		settings.c_oflag = OPOST | ONLCR | TAB3 | delays[i];
+		CHECK(tcsetattr(fd, TCSADRAIN | TCSASOFT, &settings) == 0, "set output delays and fill flags");
+		CHECK(tcgetattr(fd, &observed) == 0 && (observed.c_oflag & mask) == settings.c_oflag,
+			"soft update preserves output delays, fill flags and tab expansion");
 	}
 }
 

@@ -167,9 +167,18 @@ enum {
 #define BSD_OCRNL           0x00000010
 #define BSD_ONOCR           0x00000020
 #define BSD_ONLRET          0x00000040
+#define BSD_OFILL           0x00000080
+#define BSD_NLDLY           0x00000300
+#define   BSD_NL1           0x00000100
 #define BSD_TABDLY          0x00000c04
 #define   BSD_TAB1          0x00000400
 #define   BSD_TAB2          0x00000800
+#define BSD_CR1             0x00001000
+#define BSD_CR2             0x00002000
+#define BSD_FF1             0x00004000
+#define BSD_BS1             0x00008000
+#define BSD_VT1             0x00010000
+#define BSD_OFDEL           0x00020000
 
 #define BSD_CIGNORE         0x00000001
 #define BSD_CSIZE           0x00000300
@@ -321,6 +330,11 @@ enum {
 #define LINUX_ONLRET  0000040
 #define LINUX_OFILL   0000100
 #define LINUX_OFDEL   0000200
+#define LINUX_NL1     0000400
+#define LINUX_CR1     0001000
+#define LINUX_CR2     0002000
+#define LINUX_BS1     0020000
+#define LINUX_FF1     0100000
 
 #define LINUX_VTDLY   0040000
 #define   LINUX_VT0   0000000
