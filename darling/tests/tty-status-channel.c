@@ -52,18 +52,22 @@ static void check_device_name(dev_t device, const char *name)
 }
 #endif
 
-static void readable(int fd, int use_pselect)
+enum direction { READ_READY, WRITE_READY };
+
+static void wait_ready(int fd, int use_pselect, enum direction direction)
 {
 	fd_set set;
+	fd_set *read_set = direction == READ_READY ? &set : NULL;
+	fd_set *write_set = direction == WRITE_READY ? &set : NULL;
 	CHECK(fd >= 0 && fd < FD_SETSIZE);
 	FD_ZERO(&set);
 	FD_SET(fd, &set);
 	if (use_pselect) {
 		struct timespec timeout = { 3, 0 };
-		CHECK(pselect(fd + 1, &set, NULL, NULL, &timeout, NULL) == 1);
+		CHECK(pselect(fd + 1, read_set, write_set, NULL, &timeout, NULL) == 1);
 	} else {
 		struct timeval timeout = { 3, 0 };
-		CHECK(select(fd + 1, &set, NULL, NULL, &timeout) == 1);
+		CHECK(select(fd + 1, read_set, write_set, NULL, &timeout) == 1);
 	}
 	CHECK(FD_ISSET(fd, &set));
 }
@@ -125,8 +129,9 @@ static void report_group(int tty, int fd, int reader)
 	CHECK(size.ws_row == updated.ws_row && size.ws_col == updated.ws_col);
 	CHECK(size.ws_xpixel == updated.ws_xpixel && size.ws_ypixel == updated.ws_ypixel);
 	send_report(fd, reader, group);
-	// Keep the foreground group alive until the leader has reclaimed the tty.
-	CHECK(recv(fd, &request, 1, 0) == 0);
+	// SHUT_WR still allows a reply after the leader has reclaimed the tty.
+	CHECK(recv(fd, &request, 1, 0) == 1 && request == 'A');
+	CHECK(close(fd) == 0);
 	_exit(37);
 }
 
@@ -171,13 +176,13 @@ static void session(int use_pselect)
 	}
 	close(pair[1]);
 	// The ready byte orders setpgid before tcsetpgrp, with no timing sleeps.
-	readable(fd, use_pselect);
+	wait_ready(fd, use_pselect, READ_READY);
 	CHECK(recv(fd, &ready, 1, 0) == 1 && ready == 'R');
 	CHECK(tcsetpgrp(tty, child) == 0);
 	CHECK(tcgetpgrp(tty) == child);
 	CHECK(ioctl(master, TIOCSWINSZ, &updated) == 0);
 	CHECK(send(fd, "G", 1, 0) == 1);
-	readable(fd, use_pselect);
+	wait_ready(fd, use_pselect, READ_READY);
 	int report[2];
 	CHECK(recv(fd, report, sizeof(report), MSG_WAITALL) == sizeof(report));
 	CHECK(report[0] == child && report[1] == 37);
@@ -187,10 +192,22 @@ static void session(int use_pselect)
 	CHECK(recv(fd, report, sizeof(report), MSG_WAITALL) == 0);
 	CHECK(tcsetpgrp(tty, getpgrp()) == 0);
 	CHECK(tcgetpgrp(tty) == getpgrp());
-	CHECK(close(fd) == 0);
+	wait_ready(fd, use_pselect, WRITE_READY);
+	CHECK(send(fd, "A", 1, 0) == 1);
 	CHECK(waitpid(child, &status, 0) == child);
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 37);
 	CHECK(waitpid(child, &status, WNOHANG) == -1 && errno == ECHILD);
+
+	// Write readiness also covers an immediate error. Reaping the child
+	// above ensures the last peer descriptor is closed before this send.
+	struct sigaction ignore = { 0 }, previous;
+	ignore.sa_handler = SIG_IGN;
+	CHECK(sigemptyset(&ignore.sa_mask) == 0);
+	CHECK(sigaction(SIGPIPE, &ignore, &previous) == 0);
+	wait_ready(fd, use_pselect, WRITE_READY);
+	CHECK(send(fd, report, sizeof(report), 0) == -1 && errno == EPIPE);
+	CHECK(sigaction(SIGPIPE, &previous, NULL) == 0);
+	CHECK(close(fd) == 0);
 	_exit(0);
 }
 
