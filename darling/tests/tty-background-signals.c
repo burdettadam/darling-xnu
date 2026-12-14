@@ -7,6 +7,8 @@
 //   zsh moves itself into its own process group and calls tcsetpgrp() with SIGTTOU ignored.
 // - read() fails with EIO when SIGTTIN is ignored or blocked; otherwise the group is sent
 //   SIGTTIN, which stops it by default.
+// After a default stop, the leader gives the child the terminal and continues its group.
+// The original operation should finish in the foreground without another stop.
 // The EIO is not to be confused with the end of file that read() returns on either side of a
 // pseudo-terminal once the other side is closed (observed on macOS 26.7.3), which is checked too.
 //
@@ -43,8 +45,7 @@ static void set_ignored(int sig)
 	sigaction(sig, &sa, NULL);
 }
 
-// Runs in the background child. Exit status 0: the call behaved as for an ignored or blocked
-// signal (tcsetpgrp() made the group the foreground, read() failed with EIO); 2: it did not.
+// Exit status 0 means the operation behaved as expected for this disposition.
 static void child(int tty, enum op op, enum disposition how)
 {
 	alarm(5);
@@ -60,12 +61,14 @@ static void child(int tty, enum op op, enum disposition how)
 	} else {
 		char c;
 		ssize_t r = read(tty, &c, 1);
+		if (how == DEFAULT)
+			_exit(r == 1 && c == 'X' && tcgetpgrp(tty) == getpid() ? 0 : 2);
 		_exit(r == -1 && errno == EIO ? 0 : 2);
 	}
 }
 
 // Runs as the session leader; returns the case's result as an exit status: 0 pass, 1 fail.
-static int leader(const char* slave_name, enum op op, enum disposition how)
+static int leader(int master, const char* slave_name, enum op op, enum disposition how)
 {
 	const char* what = disposition_names[how];
 	int sig = op_signals[op];
@@ -111,31 +114,40 @@ static int leader(const char* slave_name, enum op op, enum disposition how)
 	}
 
 	if (how == DEFAULT) {
-		// The default action of the signal stops the background group instead.
-		if (WIFSTOPPED(status) && WSTOPSIG(status) == sig) {
-			kill(pid, SIGKILL);
-			waitpid(pid, &status, 0);
-			return 0;
+		if (!WIFSTOPPED(status) || WSTOPSIG(status) != sig) {
+			printf("FAIL: %s, %s: child was not stopped by signal %d (status 0x%x)\n", op_names[op], what,
+				sig, status);
+			goto failed;
 		}
-		printf("FAIL: %s, %s: child was not stopped by signal %d (status 0x%x)\n", op_names[op], what,
-			sig, status);
-		if (WIFSTOPPED(status))
-			kill(pid, SIGKILL);
-		return 1;
+		// Wait for SIGTTIN before supplying input, so a ready byte cannot mask a missing stop.
+		if (getpgid(pid) != pid || tcgetpgrp(tty) != getpgrp() || tcsetpgrp(tty, pid) != 0 ||
+				(op == READ && write(master, "X\n", 2) != 2) || killpg(pid, SIGCONT) != 0) {
+			printf("FAIL: %s: could not resume the foreground group\n", op_names[op]);
+			goto failed;
+		}
+		if (waitpid(pid, &status, WUNTRACED) != pid) {
+			printf("FAIL: %s: wait after SIGCONT: %s\n", op_names[op], strerror(errno));
+			return 1;
+		}
 	}
 
 	if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
 		return 0;
 	if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM)
 		printf("FAIL: %s, %s: the call in the background group hung\n", op_names[op], what);
-	else if (WIFSTOPPED(status)) {
+	else if (WIFSTOPPED(status))
 		printf("FAIL: %s, %s: child was stopped by signal %d\n", op_names[op], what, WSTOPSIG(status));
-		kill(pid, SIGKILL);
-	} else if (WIFEXITED(status) && WEXITSTATUS(status) == 2)
+	else if (WIFEXITED(status) && WEXITSTATUS(status) == 2)
 		printf("FAIL: %s, %s: %s\n", op_names[op], what, op == SET_FOREGROUND
-			? "tcsetpgrp() failed or did not change the foreground group" : "read() did not fail with EIO");
+			? "tcsetpgrp() failed or did not change the foreground group"
+			: how == DEFAULT ? "foreground read failed after SIGCONT" : "read() did not fail with EIO");
 	else
 		printf("FAIL: %s, %s: child status 0x%x\n", op_names[op], what, status);
+failed:
+	if (WIFSTOPPED(status)) {
+		kill(pid, SIGKILL);
+		waitpid(pid, &status, 0);
+	}
 	return 1;
 }
 
@@ -192,7 +204,7 @@ int main(void)
 
 			pid_t pid = fork();
 			if (pid == 0)
-				_exit(leader(slave_name, op, how));
+				_exit(leader(master, slave_name, op, how));
 
 			int status = 0;
 			if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
