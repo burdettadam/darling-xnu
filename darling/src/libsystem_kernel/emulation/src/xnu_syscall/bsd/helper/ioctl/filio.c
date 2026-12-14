@@ -8,6 +8,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/fcntl.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
 #include <darling/emulation/conversion/ioctl/ioctl.h>
+#include <darling/emulation/conversion/ioctl/termios.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/readlink.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/fdpath.h>
 #include <darling/emulation/common/simple.h>
@@ -20,7 +21,7 @@
 extern int sprintf(char* buf, const char* fmt, ...);
 extern int strncmp(const char *, const char *, __SIZE_TYPE__);
 extern __SIZE_TYPE__ strlen(const char*);
-extern void* memmove(void*, void*, __SIZE_TYPE__);
+extern void* memmove(void*, const void*, __SIZE_TYPE__);
 
 static bool get_fd_path(int fd, char* buf, size_t len)
 {
@@ -74,7 +75,12 @@ int handle_filio(int fd, int cmd, void* arg, int* retval)
 			}
 			else
 			{
-				*iarg = D_DISK;
+				// A console or PTY master can have a different device name.
+				// Query the open descriptor without reopening the guest path.
+				struct linux_termios settings;
+				bool terminal = strncmp(orig_path, "/dev/", 5) == 0 &&
+					__real_ioctl(fd, LINUX_TCGETS, &settings) == 0;
+				*iarg = terminal ? D_TTY : D_DISK;
 			}
 			return IOCTL_HANDLED;
 		}

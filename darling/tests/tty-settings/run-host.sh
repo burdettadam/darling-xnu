@@ -20,3 +20,6 @@ fi
 "${CC:-cc}" "$@" -I"$work" "$emulation/src/xnu_syscall/bsd/helper/ioctl/termios.c" \
     "$here/host.c" -o "$work/test"
 "$work/test"
+"${CC:-cc}" "$@" -I"$work" "$emulation/src/xnu_syscall/bsd/helper/ioctl/filio.c" \
+    "$here/device-type.c" -o "$work/device-type" -lutil
+"$work/device-type"
