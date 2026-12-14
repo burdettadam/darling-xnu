@@ -61,7 +61,28 @@ static int first_extra(const char *child, const char *parent, int allowed)
 
 static int child_main(const char *mode, const char *arg)
 {
-	if (strcmp(mode, "sigchld") == 0) {
+	if (strcmp(mode, "actions") == 0) {
+		// After exec only default and ignored dispositions can remain.
+		// A query and a replacement must agree, including before the first set.
+		const int signals[] = { SIGCHLD, SIGTTIN, SIGTTOU };
+		struct sigaction def = { .sa_handler = SIG_DFL };
+		sigemptyset(&def.sa_mask);
+		for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); i++) {
+			struct sigaction queried, previous;
+			if (sigaction(signals[i], NULL, &queried) || sigaction(signals[i], &def, &previous))
+				return 2;
+			if (signals[i] == SIGCHLD && strcmp(arg, "default") == 0 && queried.sa_handler != SIG_DFL) {
+				printf("SIGCHLD was not reset\n");
+				return 1;
+			}
+			if ((queried.sa_handler != SIG_DFL && queried.sa_handler != SIG_IGN) ||
+					queried.sa_handler != previous.sa_handler || queried.sa_flags != previous.sa_flags) {
+				printf("inconsistent action for signal %d\n", signals[i]);
+				return 1;
+			}
+		}
+		printf("consistent\n");
+	} else if (strcmp(mode, "sigchld") == 0) {
 		// "reaped": SIGCHLD is not ignored here, wait returns the child
 		pid_t g = fork();
 		if (g == 0)
@@ -145,6 +166,8 @@ int main(int argc, char **argv)
 	// the parent ignores SIGCHLD, a disposition that is a kernel ignore in the child as well, unlike the others
 	// Darling emulates
 	signal(SIGCHLD, SIG_IGN);
+	run(argv[0], "actions", "", NULL, NULL, out, sizeof(out));
+	CHECK(strcmp(out, "consistent") == 0, "queries and replacements agree after exec");
 
 	// SETSIGDEF with SIGCHLD in the set: the child can wait for its children. (This also holds on macOS without the
 	// flag, where an inherited SIGCHLD ignore does not reap; under Darling the ignore is a kernel ignore and does.)
@@ -154,6 +177,8 @@ int main(int argc, char **argv)
 	posix_spawnattr_init(&attr);
 	posix_spawnattr_setsigdefault(&attr, &def);
 	posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
+	run(argv[0], "actions", "default", &attr, NULL, out, sizeof(out));
+	CHECK(strcmp(out, "consistent") == 0, "SETSIGDEF reports the default SIGCHLD disposition");
 	st = run(argv[0], "sigchld", "", &attr, NULL, out, sizeof(out));
 	// (the parent's own wait for the child may find it already reaped, so only what the child printed counts)
 	CHECK(strcmp(out, "reaped") == 0, "SETSIGDEF resets SIGCHLD: the child can wait for its child");

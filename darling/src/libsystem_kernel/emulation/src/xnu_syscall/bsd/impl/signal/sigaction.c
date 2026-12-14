@@ -57,8 +57,9 @@ long sys_sigaction(int signum, const struct bsd___sigaction* nsa, struct bsd_sig
 	// The kernel itself acts on whether these signals are ignored (SIGCHLD: children are
 	// reaped; SIGTTOU and SIGTTIN: a background process group may call tcsetpgrp() and gets
 	// EIO from read()), so their Linux disposition is what the application asked for.
-	if (nsa != NULL && (linux_signum == LINUX_SIGCHLD || linux_signum == LINUX_SIGTTOU
-			|| linux_signum == LINUX_SIGTTIN))
+	const bool direct = linux_signum == LINUX_SIGCHLD || linux_signum == LINUX_SIGTTOU
+			|| linux_signum == LINUX_SIGTTIN;
+	if (direct && nsa != NULL)
 	{
 		sa_tramp = nsa->sa_tramp;
 		if (nsa->sa_sigaction != XNU_SIG_DFL && nsa->sa_sigaction != XNU_SIG_IGN
@@ -76,29 +77,35 @@ long sys_sigaction(int signum, const struct bsd___sigaction* nsa, struct bsd_sig
 		}
 		sa.sa_flags = sigflags_bsd_to_linux(nsa->sa_flags) | LINUX_SA_RESTORER;
 		sa.sa_restorer = sig_restorer;
+	}
 
-		int ret = LINUX_SYSCALL(__NR_rt_sigaction, linux_signum, &sa, &olsa, sizeof(sa.sa_mask));
-
+	if (direct && (nsa != NULL || osa != NULL))
+	{
+		// An ignored SIGCHLD can survive exec before the new image sets an action.
+		const struct linux_sigaction* action = nsa != NULL ? &sa : NULL;
+		int ret = LINUX_SYSCALL(__NR_rt_sigaction, linux_signum, action, &olsa, sizeof(sa.sa_mask));
 		if (ret < 0)
 			return errno_linux_to_bsd(ret);
-
-		if (osa != NULL)
-		{
-			if ((linux_sig_handler*) olsa.sa_sigaction == handler_linux_to_bsd_wrapper)
-				osa->sa_sigaction = sig_handlers[linux_signum];
-			else // values such as SIG_DFL
-				osa->sa_sigaction = (bsd_sig_handler*) olsa.sa_sigaction;
-		}
 	}
-	else if (osa != NULL)
-		osa->sa_sigaction = sig_handlers[linux_signum];
 
 	if (osa != NULL)
 	{
+		// Only the special dispositions are shared. Linux handlers can be
+		// Darling's startup handler or the wrapper for a guest handler.
+		osa->sa_sigaction = sig_handlers[linux_signum];
+		if (direct)
+		{
+			bsd_sig_handler* previous = (bsd_sig_handler*) olsa.sa_sigaction;
+			if (previous == XNU_SIG_DFL || previous == XNU_SIG_IGN)
+				osa->sa_sigaction = previous;
+		}
 		// Report the saved Darwin mask on both query and replacement. A round trip
 		// through Linux loses Darwin-only bits and can include the SIGSTOP proxy.
 		osa->sa_mask = sig_masks[linux_signum];
 		osa->sa_flags = sigflags_reported(linux_signum);
+		// An ignored SIGCHLD reaps children, including when inherited.
+		if (linux_signum == LINUX_SIGCHLD && osa->sa_sigaction == XNU_SIG_IGN)
+			osa->sa_flags |= BSD_SA_NOCLDWAIT;
 	}
 
 	if (nsa != NULL)
@@ -107,9 +114,6 @@ long sys_sigaction(int signum, const struct bsd___sigaction* nsa, struct bsd_sig
 		sig_handlers[linux_signum] = nsa->sa_sigaction;
 		sig_tramps[linux_signum] = nsa->sa_tramp;
 		sig_flags[linux_signum] = nsa->sa_flags;
-		// XNU's SIGCHLD set to SIG_IGN reaps children as with SA_NOCLDWAIT, and reports that flag
-		if (linux_signum == LINUX_SIGCHLD && nsa->sa_sigaction == XNU_SIG_IGN)
-			sig_flags[linux_signum] |= BSD_SA_NOCLDWAIT;
 		sig_masks[linux_signum] = mask;
 
 		if (sigexc_handles_signal(linux_signum))
