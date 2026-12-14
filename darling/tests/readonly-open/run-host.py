@@ -98,7 +98,8 @@ with tempfile.TemporaryDirectory(prefix="darling-readonly-open-") as temporary:
         extra.append("#define GUEST_" + name + " " + value)
     extra_header = work / "darwin-open-extra.h"
     extra_header.write_text("\n".join(extra) + "\n")
-    flags = ["-include", str(extra_header), "-D_GNU_SOURCE", "-Ulinux", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+    flags = ["-include", str(extra_header), "-D_GNU_SOURCE", "-Ulinux", "-std=gnu11", "-fstack-protector-strong",
+             "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
              "-Wno-attributes", "-ffunction-sections", "-fdata-sections", "-O1", "-g", "-I" + str(work / "override"),
              "-I" + str(work / "include"), "-isystem", str(work / "generated"),
              "-isystem", str(server / "include"),
@@ -119,7 +120,8 @@ with tempfile.TemporaryDirectory(prefix="darling-readonly-open-") as temporary:
         "impl/unistd/fchdir.c", "impl/bsdthread/pthread_fchdir.c",
         "impl/unistd/read.c", "impl/unistd/pread.c", "impl/unistd/readv.c", "impl/unistd/preadv.c",
         "impl/unistd/write.c", "impl/unistd/pwrite.c", "impl/unistd/writev.c", "impl/unistd/pwritev.c",
-        "impl/unistd/dup.c", "impl/unistd/dup2.c", "impl/unistd/close.c", "impl/unistd/lseek.c")]
+        "impl/unistd/dup.c", "impl/unistd/dup2.c", "impl/unistd/close.c", "impl/unistd/lseek.c",
+        "impl/unistd/pipe.c")]
     mount_source = (emulation / "src/xnu_syscall/bsd/helper/stat/guest_mount.c").read_text()
     mount_fsid = re.search(r"^unsigned long long guest_mount_fsid\([^\n]+\n\{.*?^\}",
                            mount_source, re.M | re.S).group(0)

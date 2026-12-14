@@ -47,6 +47,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/dup.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/dup2.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/pipe.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/lseek.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/write.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/writev.h>
@@ -569,6 +570,64 @@ static int parent_lock_observed(int fd)
             query.l_whence == lock.l_whence && query.l_start == lock.l_start && query.l_len == lock.l_len ? 0 : 1);
     }
     return child_passed(child);
+}
+
+/* This runner is Linux x86_64. Observe the registers immediately on return,
+ * before any compiler-generated caller instructions can reuse them. */
+extern int pipe_registers_match(int ends[2]);
+__asm__(
+    ".text\n"
+    "pipe_registers_match:\n"
+    "push %rdi\n"
+    "call sys_pipe\n"
+    "pop %rcx\n"
+    "test %rax,%rax\n"
+    "js 1f\n"
+    "cmp %rcx,%rdi\n"
+    "jne 1f\n"
+    "cmp (%rcx),%eax\n"
+    "jne 1f\n"
+    "cmp 4(%rcx),%edx\n"
+    "jne 1f\n"
+    "mov $1,%eax\n"
+    "ret\n"
+    "1: xor %eax,%eax\n"
+    "ret\n");
+
+static void native_pipe_creation(void)
+{
+    int slots[2];
+    if (pipe(slots) || close(slots[0]) || close(slots[1])) abort();
+    for (int i = 0; i < 2; ++i) {
+        int output[2] = { -17, -19 };
+        descriptor_limit = slots[i];
+        check(sys_pipe(output) == bsd(-EMFILE) && output[0] == -17 && output[1] == -19,
+            "a guest descriptor limit refusal leaves both caller slots unchanged");
+        check(fcntl(slots[0], F_GETFD) == -1 && errno == EBADF &&
+            fcntl(slots[1], F_GETFD) == -1 && errno == EBADF,
+            "a guest descriptor limit refusal retires both pipe ends");
+    }
+    descriptor_limit = slots[1] + 1;
+    int ends[2] = { -1, -1 };
+    check(sys_pipe(NULL) == bsd(-EFAULT), "an invalid pipe output address fails delivery");
+    copy_limit = sizeof(int);
+    check(sys_pipe(ends) == bsd(-EFAULT) && ends[0] == slots[0] && ends[1] == -1 &&
+        fcntl(slots[0], F_GETFD) == -1 && errno == EBADF &&
+        fcntl(slots[1], F_GETFD) == -1 && errno == EBADF,
+        "a partial pipe output closes both ends even when a prefix was delivered");
+    copy_limit = -1;
+    ends[0] = ends[1] = -1;
+    check(pipe_registers_match(ends), "pipe returns the pair in eax/edx and preserves rdi");
+    descriptor_limit = -1;
+    check(ends[0] == slots[0] && ends[1] == slots[1] &&
+        fcntl(ends[0], F_GETFD) == 0 && fcntl(ends[1], F_GETFD) == 0,
+        "an immediate retry at the exact limit returns both reusable descriptor slots");
+    if (ends[0] < 0 || ends[1] < 0) return;
+    char byte = 0;
+    check(write(ends[1], "x", 1) == 1 && read(ends[0], &byte, 1) == 1 && byte == 'x',
+        "sys_pipe returns the reader first and writer second");
+    close(ends[0]);
+    close(ends[1]);
 }
 
 static void native_async_flags(void)
@@ -1199,6 +1258,7 @@ int main(void)
     native_parity(native);
     native_sync_flags(native);
     native_async_flags();
+    native_pipe_creation();
     int base = open("/dev", O_RDONLY | O_DIRECTORY);
     if (base < 0) abort();
     set_perthread_wd(base);
