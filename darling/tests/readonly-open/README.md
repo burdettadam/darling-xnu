@@ -10,7 +10,7 @@ An optional second argument selects the host C compiler. CMake registers this
 as `xnu_readonly_open_wrappers` on Linux x86_64.
 
 The runner compiles the actual `open`/`openat`, `fstat`/`fstat64`, `fcntl`,
-`dup`/`dup2`, `pipe`, `close`, `lseek`, scalar/vector read/write, directory enumeration,
+`dup`/`dup2`, `pipe`, `socketpair`, `close`, `lseek`, scalar/vector read/write, directory enumeration,
 and filesystem-metadata wrapper bodies. It checks
 default, dyld, public-open, startup-owned-pipe, composed regular-read, and
 selected-directory and selected-enumeration builds. Native operations use owned host descriptors;
@@ -19,10 +19,12 @@ fixture seams. Public stat layouts and fcntl constants come from the pinned XNU
 headers, shared with the recorded-stat runner. This is a wrapper contract test,
 not a live guest or Server integration result.
 
-The [POSIX pipe contract](https://man7.org/linux/man-pages/man3/pipe.3p.html)
-requires a failed allocation to leave the output array unchanged. The native
-pipe controls reject each end in turn at the guest limit, then reuse both
-slots on retry. They also check [Darwin pipe ordering](../../../bsd/man/man2/pipe.2)
+The POSIX contracts for [pipe](https://man7.org/linux/man-pages/man3/pipe.3p.html)
+and [socketpair](https://man7.org/linux/man-pages/man3/socketpair.3p.html)
+require failed allocation to leave the output array unchanged. Both tests
+reject each end in turn at the guest limit, then reuse both slots on retry.
+The socket test checks registration and bidirectional stream traffic.
+The pipe controls check [Darwin pipe ordering](../../../bsd/man/man2/pipe.2)
 and observe the x86_64 stub's two result registers and original output pointer
 with strong stack protection enabled. A failed [counted copy](../user-memory/README.md)
 retires both ends. A short copy may already have written an output prefix.

@@ -121,7 +121,7 @@ with tempfile.TemporaryDirectory(prefix="darling-readonly-open-") as temporary:
         "impl/unistd/read.c", "impl/unistd/pread.c", "impl/unistd/readv.c", "impl/unistd/preadv.c",
         "impl/unistd/write.c", "impl/unistd/pwrite.c", "impl/unistd/writev.c", "impl/unistd/pwritev.c",
         "impl/unistd/dup.c", "impl/unistd/dup2.c", "impl/unistd/close.c", "impl/unistd/lseek.c",
-        "impl/unistd/pipe.c")]
+        "impl/unistd/pipe.c", "impl/network/socketpair.c")]
     mount_source = (emulation / "src/xnu_syscall/bsd/helper/stat/guest_mount.c").read_text()
     mount_fsid = re.search(r"^unsigned long long guest_mount_fsid\([^\n]+\n\{.*?^\}",
                            mount_source, re.M | re.S).group(0)

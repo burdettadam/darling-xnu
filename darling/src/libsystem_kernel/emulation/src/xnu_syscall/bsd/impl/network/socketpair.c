@@ -4,6 +4,7 @@
 #include <sys/errno.h>
 
 #include <darling/emulation/common/base.h>
+#include <darling/emulation/common/user_memory.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/network/duct.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
@@ -14,7 +15,7 @@
 
 long sys_socketpair(int domain, int type, int protocol, int sv[2])
 {
-	int ret;
+	int ret, ends[2];
 	int linux_domain;
 
 	switch (domain)
@@ -31,29 +32,29 @@ long sys_socketpair(int domain, int type, int protocol, int sv[2])
 			return -EINVAL;
 	}
 
+	// As with pipe, a guest limit refusal must leave the caller's array
+	// unchanged even when Linux has room for both descriptors.
 #ifdef __NR_socketcall
-	ret = LINUX_SOCKETCALL(LINUX_SYS_SOCKETPAIR, linux_domain, type, protocol, sv);
+	ret = LINUX_SOCKETCALL(LINUX_SYS_SOCKETPAIR, linux_domain, type, protocol, ends);
 #else
-	ret = LINUX_SYSCALL(__NR_socketpair, linux_domain, type, protocol, sv);
+	ret = LINUX_SYSCALL(__NR_socketpair, linux_domain, type, protocol, ends);
 #endif
-
-	if (ret >= 0) {
-		// the kernel stored the two descriptors in its byte order
-		sv[0] = (int) linux_le32(sv[0]);
-		sv[1] = (int) linux_le32(sv[1]);
-	}
-
 	if (ret < 0)
-		ret = errno_linux_to_bsd(ret);
-	else if (nofile_limit_exceeded(sv[0]) || nofile_limit_exceeded(sv[1])) {
-		close_internal(sv[0]);
-		close_internal(sv[1]);
+		return errno_linux_to_bsd(ret);
+
+	ends[0] = (int) linux_le32(ends[0]);
+	ends[1] = (int) linux_le32(ends[1]);
+	if (nofile_limit_exceeded(ends[0]) || nofile_limit_exceeded(ends[1]))
 		ret = -EMFILE;
-	}
-	else {
-		nosigpipe_created(sv[0]);
-		nosigpipe_created(sv[1]);
+	else if (!darling_copyout_complete(sv, ends, sizeof(ends)))
+		ret = -EFAULT;
+	if (ret < 0) {
+		close_internal(ends[0]);
+		close_internal(ends[1]);
+		return ret;
 	}
 
-	return ret;
+	nosigpipe_created(ends[0]);
+	nosigpipe_created(ends[1]);
+	return 0;
 }

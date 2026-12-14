@@ -12,6 +12,7 @@
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <signal.h>
@@ -48,6 +49,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/dup2.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/pipe.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/network/socketpair.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/lseek.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/write.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/writev.h>
@@ -122,6 +124,12 @@ int bpf_device_stat(int fd, unsigned* mode, int* device) { return 0; }
 int bpf_device_minor(const char* path) { return -1; }
 long bpf_device_open(int minor, int flags) { abort(); }
 void nosigpipe_close(int fd) { }
+static int socket_creations, created_pair[2];
+void nosigpipe_created(int fd)
+{
+    if (socket_creations < 2) created_pair[socket_creations] = fd;
+    ++socket_creations;
+}
 void nosigpipe_dup(int from, int to) { }
 int nosigpipe_get(int fd) { return 0; }
 long nosigpipe_set(int fd, int on) { return 0; }
@@ -596,30 +604,43 @@ __asm__(
     "1: xor %eax,%eax\n"
     "ret\n");
 
-static void native_pipe_creation(void)
+static long local_socketpair(int ends[2])
 {
+    return sys_socketpair(PF_LOCAL, SOCK_STREAM, 0, ends);
+}
+
+static void native_pair_creation(bool sockets)
+{
+    long (*create)(int*) = sockets ? local_socketpair : sys_pipe;
     int slots[2];
     if (pipe(slots) || close(slots[0]) || close(slots[1])) abort();
     for (int i = 0; i < 2; ++i) {
         int output[2] = { -17, -19 };
         descriptor_limit = slots[i];
-        check(sys_pipe(output) == bsd(-EMFILE) && output[0] == -17 && output[1] == -19,
+        check(create(output) == bsd(-EMFILE) && output[0] == -17 && output[1] == -19,
             "a guest descriptor limit refusal leaves both caller slots unchanged");
         check(fcntl(slots[0], F_GETFD) == -1 && errno == EBADF &&
             fcntl(slots[1], F_GETFD) == -1 && errno == EBADF,
-            "a guest descriptor limit refusal retires both pipe ends");
+            "a guest descriptor limit refusal retires both ends");
     }
     descriptor_limit = slots[1] + 1;
     int ends[2] = { -1, -1 };
-    check(sys_pipe(NULL) == bsd(-EFAULT), "an invalid pipe output address fails delivery");
+    check(create(NULL) == bsd(-EFAULT), "an invalid descriptor pair output address fails delivery");
     copy_limit = sizeof(int);
-    check(sys_pipe(ends) == bsd(-EFAULT) && ends[0] == slots[0] && ends[1] == -1 &&
+    check(create(ends) == bsd(-EFAULT) && ends[0] == slots[0] && ends[1] == -1 &&
         fcntl(slots[0], F_GETFD) == -1 && errno == EBADF &&
         fcntl(slots[1], F_GETFD) == -1 && errno == EBADF,
-        "a partial pipe output closes both ends even when a prefix was delivered");
+        "a partial descriptor pair output closes both ends even when a prefix was delivered");
     copy_limit = -1;
     ends[0] = ends[1] = -1;
-    check(pipe_registers_match(ends), "pipe returns the pair in eax/edx and preserves rdi");
+    if (sockets) {
+        check(socket_creations == 0, "failed socket pairs do not publish socket state");
+        check(create(ends) == 0 && socket_creations == 2 &&
+            created_pair[0] == ends[0] && created_pair[1] == ends[1],
+            "socketpair registers exactly the two returned sockets");
+    } else {
+        check(pipe_registers_match(ends), "pipe returns the pair in eax/edx and preserves rdi");
+    }
     descriptor_limit = -1;
     check(ends[0] == slots[0] && ends[1] == slots[1] &&
         fcntl(ends[0], F_GETFD) == 0 && fcntl(ends[1], F_GETFD) == 0,
@@ -627,7 +648,10 @@ static void native_pipe_creation(void)
     if (ends[0] < 0 || ends[1] < 0) return;
     char byte = 0;
     check(write(ends[1], "x", 1) == 1 && read(ends[0], &byte, 1) == 1 && byte == 'x',
-        "sys_pipe returns the reader first and writer second");
+        "the first end receives data from the second");
+    if (sockets)
+        check(write(ends[0], "y", 1) == 1 && read(ends[1], &byte, 1) == 1 && byte == 'y',
+            "the socket pair also transfers data in reverse");
     close(ends[0]);
     close(ends[1]);
 }
@@ -1351,7 +1375,8 @@ int main(int argc, char** argv)
     native_region_locks(native);
     native_sync_flags(native);
     native_async_flags();
-    native_pipe_creation();
+    native_pair_creation(false);
+    native_pair_creation(true);
     int base = open("/dev", O_RDONLY | O_DIRECTORY);
     if (base < 0) abort();
     set_perthread_wd(base);
