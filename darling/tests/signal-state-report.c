@@ -117,6 +117,30 @@ static void test_flags(void)
 	signal(SIGUSR1, SIG_DFL);
 }
 
+// Saving the previous action while replacing it must give the same mask as a query.
+static void test_replaced_mask(int sig)
+{
+	struct sigaction original, queried, replaced;
+	sigset_t mask;
+	sigfillset(&mask);
+	if (sigaction(sig, NULL, &original) != 0) {
+		perror("sigaction");
+		exit(2);
+	}
+	install(sig, SA_SIGINFO | SA_RESTART, mask);
+	if (sigaction(sig, NULL, &queried) != 0 || sigaction(sig, &original, &replaced) != 0) {
+		perror("sigaction");
+		exit(2);
+	}
+	sigdelset(&mask, SIGKILL);
+	sigdelset(&mask, SIGSTOP);
+	char detail[128];
+	snprintf(detail, sizeof(detail), "signal %d, queried %#x, replaced %#x, expected %#x", sig,
+		(unsigned) queried.sa_mask, (unsigned) replaced.sa_mask, (unsigned) mask);
+	check(queried.sa_mask == mask && replaced.sa_mask == mask,
+		"sigaction reports the same mask on query and replacement", detail);
+}
+
 // --- flags the reports keep, observed on macOS 26.7.3 and 10.14.4
 
 static void test_flag_bookkeeping(void)
@@ -415,6 +439,9 @@ int main(void)
 
 	test_ignored_by_default();
 	test_flags();
+	test_replaced_mask(SIGCHLD);
+	test_replaced_mask(SIGTTIN);
+	test_replaced_mask(SIGTTOU);
 	test_flag_bookkeeping();
 	test_resethand(SIGUSR2);
 	test_resethand(SIGWINCH);

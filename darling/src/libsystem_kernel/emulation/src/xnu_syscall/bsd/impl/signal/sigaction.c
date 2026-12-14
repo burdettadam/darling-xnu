@@ -32,7 +32,7 @@ static int sigflags_reported(int linux_signum);
 
 long sys_sigaction(int signum, const struct bsd___sigaction* nsa, struct bsd_sigaction* osa)
 {
-	int ret, linux_signum;
+	int linux_signum;
 	struct linux_sigaction sa, olsa;
 
 	linux_signum = signum_bsd_to_linux(signum);
@@ -73,9 +73,7 @@ long sys_sigaction(int signum, const struct bsd___sigaction* nsa, struct bsd_sig
 		sa.sa_flags = sigflags_bsd_to_linux(nsa->sa_flags) | LINUX_SA_RESTORER;
 		sa.sa_restorer = sig_restorer;
 
-		ret = LINUX_SYSCALL(__NR_rt_sigaction, linux_signum,
-			(nsa != NULL) ? &sa : NULL, &olsa,
-			sizeof(sa.sa_mask));
+		int ret = LINUX_SYSCALL(__NR_rt_sigaction, linux_signum, &sa, &olsa, sizeof(sa.sa_mask));
 
 		if (ret < 0)
 			return errno_linux_to_bsd(ret);
@@ -86,27 +84,20 @@ long sys_sigaction(int signum, const struct bsd___sigaction* nsa, struct bsd_sig
 				osa->sa_sigaction = sig_handlers[linux_signum];
 			else // values such as SIG_DFL
 				osa->sa_sigaction = (bsd_sig_handler*) olsa.sa_sigaction;
-			{
-				const linux_sigset_t olsa_mask = olsa.sa_mask;
-				sigset_linux_to_bsd(&olsa_mask, &osa->sa_mask);
-			}
-			osa->sa_flags = sigflags_reported(linux_signum);
 		}
 	}
-	else
-	{
-		ret = 0;
+	else if (osa != NULL)
+		osa->sa_sigaction = sig_handlers[linux_signum];
 
-		if (osa != NULL)
-		{
-			osa->sa_sigaction = sig_handlers[linux_signum];
-			osa->sa_flags = sigflags_reported(linux_signum);
-			// as XNU keeps it: SIGKILL and SIGSTOP cannot be blocked
-			osa->sa_mask = sig_masks[linux_signum] & ~((1u << (SIGKILL - 1)) | (1u << (SIGSTOP - 1)));
-		}
+	if (osa != NULL)
+	{
+		// Report the saved Darwin mask on both query and replacement. A round trip
+		// through Linux loses Darwin-only bits and can include the SIGSTOP proxy.
+		osa->sa_mask = sig_masks[linux_signum] & ~((1u << (SIGKILL - 1)) | (1u << (SIGSTOP - 1)));
+		osa->sa_flags = sigflags_reported(linux_signum);
 	}
-	
-	if (nsa != NULL && ret >= 0)
+
+	if (nsa != NULL)
 	{
 		// __simple_printf("Saving handler for signal %d: %p\n", linux_signum, nsa->sa_sigaction);
 		sig_handlers[linux_signum] = nsa->sa_sigaction;
