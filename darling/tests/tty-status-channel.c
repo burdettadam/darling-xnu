@@ -13,6 +13,10 @@
 
 #ifdef __APPLE__
 #include <libutil.h>
+#include <stdlib.h>
+#include <sys/param.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
 #else
 #include <pty.h>
 #endif
@@ -23,6 +27,30 @@
 		_exit(1); \
 	} \
 } while (0)
+
+#ifdef __APPLE__
+static dev_t controlling_device(void)
+{
+	int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid() };
+	struct kinfo_proc info;
+	size_t size = sizeof(info);
+	CHECK(sysctl(mib, 4, &info, &size, NULL, 0) == 0);
+	CHECK(size == sizeof(info));
+	return info.kp_eproc.e_tdev;
+}
+
+// devname(3) returns a name relative to /dev. Check the device number
+// instead of assuming a particular spelling for the terminal.
+static void check_device_name(dev_t device, const char *name)
+{
+	char path[MAXPATHLEN];
+	struct stat st;
+	CHECK(name != NULL && *name != '\0');
+	int len = snprintf(path, sizeof(path), "/dev/%s", name);
+	CHECK(len > 0 && (size_t)len < sizeof(path));
+	CHECK(stat(path, &st) == 0 && S_ISCHR(st.st_mode) && st.st_rdev == device);
+}
+#endif
 
 static void readable(int fd, int use_pselect)
 {
@@ -61,8 +89,21 @@ static void session(int use_pselect)
 	char ready;
 	alarm(8);
 	CHECK(setsid() > 0);
+#ifdef __APPLE__
+	CHECK(controlling_device() == NODEV);
+#endif
 	CHECK(openpty(&master, &tty, NULL, NULL, NULL) == 0);
 	CHECK(ioctl(tty, TIOCSCTTY, 0) == 0);
+#ifdef __APPLE__
+	struct stat st;
+	char name[MAXPATHLEN];
+	dev_t device = controlling_device();
+	CHECK(device != NODEV);
+	CHECK(fstat(tty, &st) == 0 && S_ISCHR(st.st_mode) && st.st_rdev == device);
+	check_device_name(device, devname(device, S_IFCHR));
+	CHECK(devname_r(device, S_IFCHR, name, sizeof(name)) == name);
+	check_device_name(device, name);
+#endif
 	CHECK(signal(SIGTTOU, SIG_IGN) != SIG_ERR);
 	CHECK(tcgetpgrp(tty) == getpgrp());
 	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
