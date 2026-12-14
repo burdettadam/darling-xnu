@@ -283,7 +283,8 @@ long sys_fcntl_nocancel(int fd, int cmd, long arg)
 static long native_fcntl_common(int fd, int state_fd, int cmd, long arg, bool cancelable)
 {
 	int ret, linux_cmd = cmd_bsd_to_linux(cmd);
-	long original_arg = arg;
+	struct bsd_flock* guest_lock = NULL;
+	struct linux_flock native_lock;
 
 	switch (cmd)
 	{
@@ -322,16 +323,15 @@ static long native_fcntl_common(int fd, int state_fd, int cmd, long arg, bool ca
 		}
 		case F_SETLK:
 		case F_SETLKW:
-		case F_GETLK: {
-			struct bsd_flock* bsd_struct = arg;
-			struct linux_flock* linux_struct = __builtin_alloca(sizeof(struct linux_flock));
-			linux_struct->l_type = flock_type_bsd_to_linux(bsd_struct->l_type);
-			linux_struct->l_whence = bsd_struct->l_whence;
-			linux_struct->l_start = bsd_struct->l_start;
-			linux_struct->l_len = bsd_struct->l_len;
-			linux_struct->l_pid = bsd_struct->l_pid;
-			arg = linux_struct;
-		} break;
+		case F_GETLK:
+			guest_lock = (struct bsd_flock*)arg;
+			native_lock.l_type = flock_type_bsd_to_linux(guest_lock->l_type);
+			native_lock.l_whence = guest_lock->l_whence;
+			native_lock.l_start = guest_lock->l_start;
+			native_lock.l_len = guest_lock->l_len;
+			native_lock.l_pid = guest_lock->l_pid;
+			arg = (long)&native_lock;
+			break;
 		case F_PREALLOCATE:
 		case F_PUNCHHOLE:
 		case F_RDADVISE:
@@ -394,17 +394,16 @@ static long native_fcntl_common(int fd, int state_fd, int cmd, long arg, bool ca
 		case F_GETFL:
 			ret = oflags_linux_to_bsd(ret);
 			break;
-		case F_SETLK:
-		case F_SETLKW:
-		case F_GETLK: {
-			struct bsd_flock* bsd_struct = original_arg;
-			struct linux_flock* linux_struct = arg;
-			bsd_struct->l_type = flock_type_linux_to_bsd(linux_struct->l_type);
-			bsd_struct->l_whence = linux_struct->l_whence;
-			bsd_struct->l_start = linux_struct->l_start;
-			bsd_struct->l_len = linux_struct->l_len;
-			bsd_struct->l_pid = linux_struct->l_pid;
-		} break;
+		case F_GETLK:
+			// Darwin returns only F_UNLCK when no conflicting lock exists.
+			guest_lock->l_type = flock_type_linux_to_bsd(native_lock.l_type);
+			if (native_lock.l_type != LINUX_F_UNLCK) {
+				guest_lock->l_whence = native_lock.l_whence;
+				guest_lock->l_start = native_lock.l_start;
+				guest_lock->l_len = native_lock.l_len;
+				guest_lock->l_pid = native_lock.l_pid;
+			}
+			break;
 		case F_DUPFD:
 		case F_DUPFD_CLOEXEC:
 			ret = nofile_limit_check_new(ret);

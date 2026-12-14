@@ -561,7 +561,12 @@ static int parent_lock_observed(int fd)
     if (child < 0) abort();
     if (child == 0) {
         struct flock lock = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
-        _exit(fcntl(fd, F_GETLK, &lock) == 0 && lock.l_type == F_WRLCK && lock.l_pid == owner ? 0 : 1);
+        struct bsd_flock query = { .l_type = 1 /* Darwin F_RDLCK */, .l_whence = SEEK_SET,
+            .l_start = 1, .l_len = 2 };
+        _exit(fcntl(fd, F_GETLK, &lock) == 0 && lock.l_type == F_WRLCK && lock.l_pid == owner &&
+            sys_fcntl_nocancel(fd, 7 /* Darwin F_GETLK */, (long)&query) == 0 &&
+            query.l_type == 3 /* Darwin F_WRLCK */ && query.l_pid == owner &&
+            query.l_whence == lock.l_whence && query.l_start == lock.l_start && query.l_len == lock.l_len ? 0 : 1);
     }
     return child_passed(child);
 }
@@ -610,6 +615,11 @@ static void native_parity(int fd)
         "Native F_SETLKW remains installed after its wrapper returns");
     struct flock unlock = { .l_type = F_UNLCK, .l_whence = SEEK_SET };
     if (fcntl(fd, F_SETLK, &unlock)) abort();
+    struct bsd_flock query = { .l_type = 3, .l_whence = SEEK_END, .l_start = -3, .l_len = 2, .l_pid = 42 };
+    check(sys_fcntl_nocancel(fd, 7 /* Darwin F_GETLK */, (long)&query) == 0 &&
+        query.l_type == 2 /* Darwin F_UNLCK */ && query.l_whence == SEEK_END &&
+        query.l_start == -3 && query.l_len == 2 && query.l_pid == 42,
+        "an unblocked F_GETLK changes only the Darwin lock type");
 
     bpf_device_fd_count = 1; bpf_expected = fd;
     check(sys_read_nocancel(fd, bytes, sizeof(bytes)) == 3 && bpf_observed == fd && acquisitions == before,

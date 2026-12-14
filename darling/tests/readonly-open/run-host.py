@@ -93,8 +93,6 @@ with tempfile.TemporaryDirectory(prefix="darling-readonly-open-") as temporary:
     extra_header = work / "darwin-open-extra.h"
     extra_header.write_text("\n".join(extra) + "\n")
     flags = ["-include", str(extra_header), "-D_GNU_SOURCE", "-Ulinux", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
-             # Existing native fcntl pointer conversions predate this candidate.
-             "-Wno-error=int-conversion",
              "-Wno-attributes", "-ffunction-sections", "-fdata-sections", "-O1", "-g", "-I" + str(work / "override"),
              "-I" + str(work / "include"), "-isystem", str(work / "generated"),
              "-isystem", str(server / "include"),

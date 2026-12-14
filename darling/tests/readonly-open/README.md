@@ -57,6 +57,12 @@ record-lock observations from owned child processes, and an original-slot
 subsystem callback seam. The Managed duplication controls cover the minimum,
 one-free-slot success and ownership on refusal.
 
+The native record-lock controls follow `bsd/man/man2/fcntl.2`. A child
+compares a conflicting Darwin `F_GETLK` query with Linux's result for the
+parent's lock. After unlock, only the lock type may change to `F_UNLCK`.
+The setter commands take an input record. Only the query copies a result
+back. The wrapper build treats pointer conversion diagnostics as errors.
+
 ## Separate startup pipe profile
 
 `DARLING_TEST_STARTUP_PIPE_STREAMS` also defaults to `OFF`. It requires the
