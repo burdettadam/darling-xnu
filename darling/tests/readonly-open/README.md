@@ -28,6 +28,15 @@ synchronization and reports that effective mode. The checks cover flag
 translation only. They do not measure physical storage durability.
 Managed regular files continue to refuse both options before acquisition.
 
+The [Darwin fcntl manual](../../../bsd/man/man2/fcntl.2) lists `O_ASYNC`
+among the mutable status flags. The native pipe control uses the public
+value from [fcntl.h](../../../bsd/sys/fcntl.h) and checks Linux status
+independently on a duplicate. It changes `O_NONBLOCK` by reading and
+writing back the flags, then clears and sets `O_ASYNC` explicitly. The
+pipe has no signal recipient. Signal delivery is outside this check.
+Managed regular files and directories still reject `O_ASYNC` and retain
+their previous logical flags.
+
 `DARLING_TEST_PUBLIC_FILE_OPEN` defaults to `OFF` and requires the existing
 isolated authenticated cwd profile when enabled. The original startup-stream
 profile keeps it off; the separately selected regular-read profile composes it

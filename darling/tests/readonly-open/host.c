@@ -571,6 +571,27 @@ static int parent_lock_observed(int fd)
     return child_passed(child);
 }
 
+static void native_async_flags(void)
+{
+    int ends[2];
+    if (pipe2(ends, O_CLOEXEC) || fcntl(ends[0], F_SETFL, O_ASYNC)) abort();
+    int alias = (int)sys_dup(ends[0]);
+    if (alias < 0) abort();
+    long flags = sys_fcntl_nocancel(alias, F_GETFL, 0);
+    check(flags == GUEST_O_ASYNC, "F_GETFL reports the native pipe's asynchronous status");
+    check(sys_fcntl_nocancel(alias, F_SETFL, flags | BSD_O_NONBLOCK) == 0 &&
+        fcntl(ends[0], F_GETFL) == (O_ASYNC | O_NONBLOCK),
+        "read-modify-write of NONBLOCK preserves asynchronous status through a duplicate");
+    check(sys_fcntl_nocancel(ends[0], F_SETFL, BSD_O_NONBLOCK) == 0 &&
+        fcntl(alias, F_GETFL) == O_NONBLOCK, "F_SETFL can clear asynchronous status independently");
+    check(sys_fcntl_nocancel(alias, F_SETFL, GUEST_O_ASYNC) == 0 &&
+        fcntl(ends[0], F_GETFL) == O_ASYNC && fcntl(ends[0], F_GETFD) == FD_CLOEXEC &&
+        fcntl(alias, F_GETFD) == 0, "F_SETFL can enable asynchronous status without changing descriptor flags");
+    sys_close_nocancel(alias);
+    close(ends[0]);
+    close(ends[1]);
+}
+
 static void native_sync_flags(int fd)
 {
     char path[64];
@@ -847,6 +868,9 @@ static void regular_file_controls(int native)
         sys_fcntl_nocancel(file, F_GETFL, 0) == BSD_O_APPEND &&
         sys_fcntl_nocancel(cloexec, F_SETFL, 0) == 0,
         "regular access and supported status flags come from the shared logical description");
+    check(sys_fcntl_nocancel(alias, F_SETFL, GUEST_O_ASYNC) == bsd(-EOPNOTSUPP) &&
+        sys_fcntl_nocancel(file, F_GETFL, 0) == BSD_O_RDONLY,
+        "managed files refuse asynchronous status without changing shared flags");
     check(sys_fcntl_nocancel(alias, F_SETFD, FD_CLOEXEC) == 0 &&
         sys_dup2(alias, alias) == alias && fcntl(alias, F_GETFD) == FD_CLOEXEC &&
         sys_fcntl_nocancel(alias, F_SETFD, 0) == 0 && fcntl(cloexec, F_GETFD) == FD_CLOEXEC &&
@@ -915,6 +939,9 @@ static void directory_controls(void)
         sys_fcntl_nocancel(directory, F_GETFL, 0) == (BSD_O_NONBLOCK | BSD_O_APPEND) &&
         sys_fcntl_nocancel(cloexec, F_SETFL, 0) == 0 && sys_fcntl_nocancel(alias, F_GETFL, 0) == 0,
         "directory status flags are shared across aliases while independent opens retain separate flags");
+    check(sys_fcntl_nocancel(alias, F_SETFL, GUEST_O_ASYNC) == bsd(-EOPNOTSUPP) &&
+        sys_fcntl_nocancel(directory, F_GETFL, 0) == 0,
+        "managed directories refuse asynchronous status without changing shared flags");
     check(sys_fcntl_nocancel(alias, F_SETFD, FD_CLOEXEC) == 0 && sys_dup2(alias, alias) == alias &&
         fcntl(alias, F_GETFD) == FD_CLOEXEC && sys_fcntl_nocancel(alias, F_SETFD, 0) == 0 &&
         fcntl(cloexec, F_GETFD) == FD_CLOEXEC, "directory descriptor flags remain per slot and same-slot dup2 preserves them");
@@ -1171,6 +1198,7 @@ int main(void)
     namespace_route = DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE;
     native_parity(native);
     native_sync_flags(native);
+    native_async_flags();
     int base = open("/dev", O_RDONLY | O_DIRECTORY);
     if (base < 0) abort();
     set_perthread_wd(base);
