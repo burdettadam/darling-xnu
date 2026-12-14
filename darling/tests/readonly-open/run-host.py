@@ -90,6 +90,11 @@ with tempfile.TemporaryDirectory(prefix="darling-readonly-open-") as temporary:
             fields = line.split()
             if len(fields) >= 3 and fields[0] == "#define" and fields[1] in names:
                 extra.append(line)
+    # Keep Linux's O_SYNC and O_DSYNC available for independent host readback.
+    for name in ("O_SYNC", "O_DSYNC"):
+        header = (xnu / "bsd/sys/_types" / ("_" + name.lower() + ".h")).read_text()
+        value, = re.findall(r"^#define\s+" + name + r"\s+(0x[0-9a-fA-F]+|[0-9]+)\b", header, re.M)
+        extra.append("#define GUEST_" + name + " " + value)
     extra_header = work / "darwin-open-extra.h"
     extra_header.write_text("\n".join(extra) + "\n")
     flags = ["-include", str(extra_header), "-D_GNU_SOURCE", "-Ulinux", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",

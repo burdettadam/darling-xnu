@@ -571,6 +571,35 @@ static int parent_lock_observed(int fd)
     return child_passed(child);
 }
 
+static void native_sync_flags(int fd)
+{
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    const struct { int requested, native, reported; } cases[] = {
+        { 0, 0, 0 },
+        { GUEST_O_DSYNC, O_DSYNC, GUEST_O_DSYNC },
+        { GUEST_O_SYNC, O_SYNC, GUEST_O_SYNC },
+        { GUEST_O_SYNC | GUEST_O_DSYNC, O_SYNC, GUEST_O_SYNC },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        int flags = BSD_O_RDWR | BSD_O_APPEND | BSD_O_CLOEXEC | cases[i].requested;
+        int opened = (int)sys_open_nocancel(path, flags, 0);
+        check(opened >= 0 && (fcntl(opened, F_GETFL) & (O_SYNC | O_APPEND | O_ACCMODE)) ==
+            (cases[i].native | O_APPEND | O_RDWR) && fcntl(opened, F_GETFD) == FD_CLOEXEC,
+            "native open preserves requested synchronization and independent descriptor flags");
+        if (opened < 0) continue;
+        int alias = (int)sys_dup(opened);
+        check(alias >= 0 && sys_fcntl_nocancel(alias, F_GETFL, 0) ==
+            (BSD_O_RDWR | BSD_O_APPEND | cases[i].reported),
+            "F_GETFL on a duplicate distinguishes data-only and full synchronization");
+        check(alias >= 0 && sys_fcntl_nocancel(alias, F_SETFL, BSD_O_NONBLOCK) == 0 &&
+            sys_fcntl_nocancel(opened, F_GETFL, 0) == (BSD_O_RDWR | BSD_O_NONBLOCK | cases[i].reported),
+            "changing shared mutable flags preserves the original synchronization mode");
+        if (alias >= 0) sys_close_nocancel(alias);
+        sys_close_nocancel(opened);
+    }
+}
+
 static void native_parity(int fd)
 {
     unsigned before = acquisitions;
@@ -737,6 +766,9 @@ static void regular_file_controls(int native)
         final_policy == DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT,
         "CLOEXEC NOFOLLOW and absolute openat retain the requested contract");
     unsigned before = opens;
+    check(sys_open_nocancel("regular", BSD_O_CLOEXEC | GUEST_O_SYNC, 0) == bsd(-EOPNOTSUPP) &&
+        sys_open_nocancel("regular", BSD_O_CLOEXEC | GUEST_O_DSYNC, 0) == bsd(-EOPNOTSUPP) &&
+        opens == before, "managed opens still reject unsupported synchronization before acquiring a lease");
     check(sys_open_nocancel("regular", BSD_O_WRONLY, 0) == bsd(-EOPNOTSUPP) &&
         sys_open_nocancel("regular", BSD_O_CREAT, 0600) == bsd(-EOPNOTSUPP) &&
 #if defined(DARLING_TEST_PUBLIC_DIRECTORY)
@@ -1138,6 +1170,7 @@ int main(void)
 #endif
     namespace_route = DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE;
     native_parity(native);
+    native_sync_flags(native);
     int base = open("/dev", O_RDONLY | O_DIRECTORY);
     if (base < 0) abort();
     set_perthread_wd(base);

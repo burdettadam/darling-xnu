@@ -19,6 +19,15 @@ fixture seams. Public stat layouts and fcntl constants come from the pinned XNU
 headers, shared with the recorded-stat runner. This is a wrapper contract test,
 not a live guest or Server integration result.
 
+Native open controls use the pinned Darwin public `_o_sync.h` and
+`_o_dsync.h` definitions under `bsd/sys/_types` and Linux's own flag
+constants. They reopen the fixture's memory file, compare kernel status
+with `F_GETFL` through a duplicate, and change the shared mutable flags.
+Linux `O_SYNC` includes `O_DSYNC`, so requesting both maps to full
+synchronization and reports that effective mode. The checks cover flag
+translation only. They do not measure physical storage durability.
+Managed regular files continue to refuse both options before acquisition.
+
 `DARLING_TEST_PUBLIC_FILE_OPEN` defaults to `OFF` and requires the existing
 isolated authenticated cwd profile when enabled. The original startup-stream
 profile keeps it off; the separately selected regular-read profile composes it
