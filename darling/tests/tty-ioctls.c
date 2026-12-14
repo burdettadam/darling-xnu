@@ -1,4 +1,5 @@
 // Terminal ioctls through the BSD interface, on a pseudo terminal made with openpty():
+//  - openpty, TIOCPTYGNAME and ptsname_r identify the same slave
 //  - isatty() is true for the terminal and false (ENOTTY) for a pipe and a regular file
 //  - tcdrain() (ioctl TIOCDRAIN) returns 0 on a terminal and fails with
 //    ENOTTY on a pipe
@@ -9,11 +10,13 @@
 // The expectations follow isatty(3), tcdrain(3), tcgetattr(3) and tty(4). No display is needed.
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/ttycom.h>
 #include <termios.h>
 #include <unistd.h>
@@ -22,6 +25,36 @@
 static int failures;
 
 #define CHECK(cond, msg) do { if (!(cond)) { printf("FAIL: %s (errno %d)\n", msg, errno); failures++; } } while (0)
+
+static void check_slave_name(int master, int slave, const char *name, int pipe_fd)
+{
+	char path[IOCPARM_LEN(TIOCPTYGNAME)];
+	struct stat named, opened;
+	size_t len = strnlen(name, PATH_MAX);
+	if (!len || len >= sizeof(path)) {
+		CHECK(0, "openpty returns a name that fits TIOCPTYGNAME");
+		return;
+	}
+	CHECK(stat(name, &named) == 0 && fstat(slave, &opened) == 0 &&
+		S_ISCHR(named.st_mode) && S_ISCHR(opened.st_mode) && named.st_rdev == opened.st_rdev,
+		"openpty names the opened slave device");
+	memset(path, 0xa5, sizeof(path));
+	CHECK(ioctl(master, TIOCPTYGNAME, path) == 0 && !memcmp(path, name, len + 1),
+		"TIOCPTYGNAME returns the complete slave name");
+	memset(path, 0xa5, sizeof(path));
+	CHECK(ptsname_r(master, path, len + 1) == 0 && !memcmp(path, name, len + 1),
+		"ptsname_r accepts an exact fit including the terminator");
+	errno = 0;
+	CHECK(ptsname_r(master, path, len) == -1 && errno == ERANGE,
+		"ptsname_r needs room for the terminator");
+
+	char untouched[sizeof(path)];
+	memset(untouched, 0xa5, sizeof(untouched));
+	memcpy(path, untouched, sizeof(path));
+	errno = 0;
+	CHECK(ioctl(pipe_fd, TIOCPTYGNAME, path) == -1 && errno == ENOTTY &&
+		!memcmp(path, untouched, sizeof(path)), "TIOCPTYGNAME leaves the buffer alone on a pipe");
+}
 
 static void check_noncanonical_values(int fd, struct termios settings)
 {
@@ -129,13 +162,16 @@ int main(void)
 	alarm(30);
 
 	int master = -1, slave = -1;
-	if (openpty(&master, &slave, NULL, NULL, NULL) != 0) {
+	char name[PATH_MAX];
+	memset(name, 0xa5, sizeof(name));
+	if (openpty(&master, &slave, name, NULL, NULL) != 0) {
 		printf("FAIL: openpty: %s\n", strerror(errno));
 		return 1;
 	}
 	int pfd[2];
 	if (pipe(pfd) != 0)
 		return 1;
+	check_slave_name(master, slave, name, pfd[0]);
 	char path[] = "/tmp/tty-ioctls.XXXXXX";
 	int file = mkstemp(path);
 	if (file < 0)
