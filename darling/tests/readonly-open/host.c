@@ -146,10 +146,12 @@ uint32_t cs_own_policy(void) { return 0; }
 long darling_fstore_passthrough(int fd, unsigned long command, void* data) { return bsd(-EOPNOTSUPP); }
 static unsigned native_path_calls;
 static int native_path_fd = -1;
+static int native_path_error;
 int fdpath(int fd, char* output, size_t maximum)
 {
     ++native_path_calls;
     if (fd < 0 || fd != native_path_fd || maximum != 1024) return -EOPNOTSUPP;
+    if (native_path_error) return -native_path_error;
     if (!output) return -EFAULT;
     memcpy(output, "/native", sizeof("/native"));
     return 0;
@@ -730,9 +732,19 @@ static void native_parity(int fd)
     check(sys_fcntl(fd, F_GETPATH_NOFIRMLINK, (long)path) == 0 && !strcmp(path, "/native") &&
         native_path_calls == paths + 2 && path[sizeof("/native")] == 0x5a,
         "native F_GETPATH_NOFIRMLINK uses the same bounded path callback");
-    native_path_fd = -1;
     int expected = fcntl(fd, F_DUPFD_CLOEXEC, 0);
     if (expected < 0 || close(expected)) abort();
+    // A missing /proc/self/fd link alone does not establish a bad fd.
+    native_path_error = ENOENT;
+    memset(path, 0x5a, sizeof(path));
+    check(sys_fcntl(fd, F_GETPATH, (long)path) == bsd(-ENOENT) && path[0] == 0x5a,
+        "a missing native path on an open descriptor retains ENOENT");
+    native_path_fd = expected;
+    check(sys_fcntl_nocancel(expected, F_GETPATH, (long)path) == bsd(-EBADF) &&
+        sys_fcntl(expected, F_GETPATH_NOFIRMLINK, (long)path) == bsd(-EBADF) && path[0] == 0x5a,
+        "both native path commands report EBADF for a closed descriptor");
+    native_path_error = 0;
+    native_path_fd = -1;
     int actual = (int)sys_dup(fd);
     check(actual == expected, "Native dup returns the lowest free descriptor");
     if (actual >= 0) close(actual);

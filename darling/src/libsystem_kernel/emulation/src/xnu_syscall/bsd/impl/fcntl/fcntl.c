@@ -278,6 +278,15 @@ long sys_fcntl_nocancel(int fd, int cmd, long arg)
 	return sys_fcntl_common(fd, cmd, arg, false);
 }
 
+static int native_descriptor_flags(int fd)
+{
+#ifdef __NR_fcntl64
+	return LINUX_SYSCALL(__NR_fcntl64, fd, LINUX_F_GETFD, 0);
+#else
+	return LINUX_SYSCALL(__NR_fcntl, fd, LINUX_F_GETFD, 0);
+#endif
+}
+
 static long native_fcntl_common(int fd, int state_fd, int cmd, long arg, bool cancelable)
 {
 	int ret, linux_cmd = cmd_bsd_to_linux(cmd);
@@ -314,6 +323,10 @@ static long native_fcntl_common(int fd, int state_fd, int cmd, long arg, bool ca
 				return errno_linux_to_bsd(ret);
 #endif
 			ret = fdpath(fd, (char*)arg, MAXPATHLEN);
+			// A closed descriptor has no /proc/self/fd entry. Preserve
+			// ENOENT when the lookup failed for a still-open descriptor.
+			if (ret == -LINUX_ENOENT && native_descriptor_flags(fd) == -LINUX_EBADF)
+				ret = -LINUX_EBADF;
 			if (ret < 0)
 				return errno_linux_to_bsd(ret);
 
@@ -346,11 +359,7 @@ static long native_fcntl_common(int fd, int state_fd, int cmd, long arg, bool ca
 			// Only a caching hint; Linux has no per-descriptor equivalent
 			// (O_DIRECT has alignment requirements that F_NOCACHE does
 			// not), so accept it on any valid descriptor.
-#ifdef __NR_fcntl64
-			ret = LINUX_SYSCALL(__NR_fcntl64, fd, LINUX_F_GETFD, 0);
-#else
-			ret = LINUX_SYSCALL(__NR_fcntl, fd, LINUX_F_GETFD, 0);
-#endif
+			ret = native_descriptor_flags(fd);
 			if (ret < 0)
 				return errno_linux_to_bsd(ret);
 			return 0;
@@ -364,7 +373,7 @@ static long native_fcntl_common(int fd, int state_fd, int cmd, long arg, bool ca
 		case F_SETNOSIGPIPE:
 		case F_GETNOSIGPIPE:
 			// The descriptor has to exist, as on Darwin.
-			ret = LINUX_SYSCALL(__NR_fcntl, fd, LINUX_F_GETFD, 0);
+			ret = native_descriptor_flags(fd);
 			if (ret < 0)
 				return errno_linux_to_bsd(ret);
 			if (cmd == F_GETNOSIGPIPE)
