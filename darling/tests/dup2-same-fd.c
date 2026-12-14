@@ -17,6 +17,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int failures;
@@ -71,12 +72,77 @@ static void test_dup2_open_same_fd(void)
 	close(p[1]);
 }
 
+// At startup, opening /dev/null returns the lowest vacant standard slot.
+// The first dup2 in the repair loop must leave that same descriptor usable.
+static int standard_slots(unsigned missing)
+{
+	int marker = open("/dev/null", O_RDONLY);
+	if (marker < 0)
+		return 1;
+	for (int fd = 0; fd < 3; ++fd) {
+		if (dup2(marker, fd) != fd || fcntl(fd, F_SETFD, FD_CLOEXEC))
+			return 2;
+	}
+	if (marker > STDERR_FILENO)
+		close(marker);
+	int first = -1;
+	for (int fd = 0; fd < 3; ++fd) {
+		if (missing & (1u << fd)) {
+			errno = 0;
+			if (close(fd) || fcntl(fd, F_GETFL) != -1 || errno != EBADF)
+				return 3;
+			if (first == -1)
+				first = fd;
+		}
+	}
+	int source = open("/dev/null", O_RDWR);
+	if (source != first)
+		return 4;
+	for (int fd = 0; fd < 3; ++fd) {
+		bool replace = (missing & (1u << fd)) != 0;
+		if (replace && dup2(source, fd) != fd)
+			return 5;
+		int flags = fcntl(fd, F_GETFL);
+		if (flags == -1 || (flags & O_ACCMODE) != (replace ? O_RDWR : O_RDONLY) ||
+			fcntl(fd, F_GETFD) != (replace ? 0 : FD_CLOEXEC))
+			return 6;
+	}
+	return 0;
+}
+
+static void test_standard_slots(void)
+{
+	for (unsigned mask = 1; mask < 8; ++mask) {
+		pid_t child = fork();
+		if (child == 0)
+			_exit(standard_slots(mask));
+		if (child < 0) {
+			check(false, "fork for standard slots");
+			return;
+		}
+		int status;
+		pid_t result;
+		do {
+			result = waitpid(child, &status, 0);
+		} while (result < 0 && errno == EINTR);
+		if (result != child) {
+			check(false, "wait for standard slots");
+			return;
+		}
+		if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+			fprintf(stderr, "FAIL: standard slots mask=%u status=%d\n", mask, status);
+			failures++;
+		}
+	}
+}
+
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
 
 	test_dup2_invalid_fds();
 	test_dup2_open_same_fd();
+	test_standard_slots();
 
 	printf("SUMMARY: failures=%d\n", failures);
 	return failures != 0;
