@@ -737,6 +737,34 @@ static void native_parity(int fd)
 }
 
 #if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
+/* Only the child owns these pipe ends. An extra inherited writer prevents
+ * EOF, so the replacement checks both the surviving reader and retirement. */
+static int pipe_replacement(void)
+{
+    pid_t child = fork();
+    if (child < 0) abort();
+    if (child == 0) {
+        alarm(8);
+        int ends[2], unrelated[2];
+        if (pipe2(ends, O_CLOEXEC) || pipe2(unrelated, O_CLOEXEC)) _exit(2);
+        register_pipe(ends[0]);
+        if (sys_fcntl_nocancel(unrelated[0], F_GETFD, 0) != bsd(-EBADF) ||
+            fcntl(unrelated[0], F_GETFD) != FD_CLOEXEC) _exit(3);
+
+        int reader = (int)sys_dup(ends[0]);
+        int writer = (int)sys_dup(ends[1]);
+        if (reader < 0 || writer < 0 || sys_fcntl_nocancel(writer, F_GETFD, 0) != 0 ||
+            sys_write_nocancel(writer, "q", 1) != 1 ||
+            sys_fcntl_nocancel(writer, F_SETFD, FD_CLOEXEC) != 0) _exit(4);
+        if (sys_dup2(reader, STDIN_FILENO) != STDIN_FILENO || sys_close_nocancel(reader) ||
+            sys_fcntl_nocancel(STDIN_FILENO, F_GETFD, 0) != 0 ||
+            sys_fcntl_nocancel(ends[0], F_GETFD, 0) != FD_CLOEXEC) _exit(5);
+        execl("/proc/self/exe", "readonly-open", "--pipe-replacement", (char*)NULL);
+        _exit(6);
+    }
+    return child_passed(child);
+}
+
 /* POSIX descriptor/pipe contracts, executed through the real wrappers and
  * native endpoints. The controlled admission peer is not a Server witness. */
 static void startup_pipe_controls(int regular)
@@ -745,6 +773,7 @@ static void startup_pipe_controls(int regular)
     if (pipe2(ends, O_CLOEXEC) || pipe2(unrelated, O_CLOEXEC)) abort();
     register_pipe(ends[0]);
     namespace_route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
+    check(pipe_replacement(), "the restored reader survives exec and observes the byte followed by EOF");
     char bytes[16] = {0};
     check(sys_write_nocancel(ends[1], "owned", 5) == 5 &&
         sys_read_nocancel(ends[0], bytes, sizeof(bytes)) == 5 && !memcmp(bytes, "owned", 5),
@@ -1118,8 +1147,16 @@ static void directory_controls(void)
 
 #include "enumeration-controls.inc"
 
-int main(void)
+int main(int argc, char** argv)
 {
+#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
+    if (argc == 2 && !strcmp(argv[1], "--pipe-replacement")) {
+        char byte;
+        alarm(8);
+        return !(read(STDIN_FILENO, &byte, 1) == 1 && byte == 'q' &&
+            read(STDIN_FILENO, &byte, 1) == 0);
+    }
+#endif
     int native = (int)syscall(SYS_memfd_create, "readonly-open-fixture", 1);
     if (native < 0 || write(native, "original", 8) != 8 || lseek(native, 0, SEEK_SET)) return 2;
     char bytes[16] = {0};

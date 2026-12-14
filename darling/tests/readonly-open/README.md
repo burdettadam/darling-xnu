@@ -110,9 +110,15 @@ survival, lowest-slot allocation, one-free-slot duplication, and unrelated
 object refusal after a slot is reused. Endpoint direction and all data behavior
 are supplied by native pipes, with no new stream implementation.
 
-This host fixture does not establish startup handoff, real Server admission,
-later fork/exec inheritance, terminals, or public regular-file reads. Those
-remain separately scoped runtime requirements. Replacement `dup2` retains an
+A private child registers its own pipe with the fixture, duplicates both
+ends, marks the writer close-on-exec and restores the reader to standard
+input. After a Linux self-exec the replacement must read the queued byte
+and then EOF. A retained writer prevents completion. An unregistered pipe
+must still fail the selected descriptor check.
+
+Guest startup handoff, live Server admission, managed exec inheritance,
+terminals and public regular-file reads remain separate runtime
+requirements. Replacement `dup2` retains an
 extra endpoint during typed admission; descriptor-table exhaustion parity is
 not established by this initial profile.
 
