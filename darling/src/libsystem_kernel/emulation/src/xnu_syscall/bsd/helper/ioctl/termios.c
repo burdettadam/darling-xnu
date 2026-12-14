@@ -518,6 +518,12 @@ static void oflag_linux_to_bsd(unsigned int l, unsigned long* b)
 		*b |= BSD_OPOST;
 	if (l & LINUX_ONLCR)
 		*b |= BSD_ONLCR;
+	if (l & LINUX_OCRNL)
+		*b |= BSD_OCRNL;
+	if (l & LINUX_ONOCR)
+		*b |= BSD_ONOCR;
+	if (l & LINUX_ONLRET)
+		*b |= BSD_ONLRET;
 	if (l & LINUX_XTABS)
 		*b |= BSD_OXTABS;
 	//if (l & LINUX_ONOEOT)
@@ -530,6 +536,12 @@ static void oflag_bsd_to_linux(unsigned long b, unsigned int* l)
 		*l |= LINUX_OPOST;
 	if (b & BSD_ONLCR)
 		*l |= LINUX_ONLCR;
+	if (b & BSD_OCRNL)
+		*l |= LINUX_OCRNL;
+	if (b & BSD_ONOCR)
+		*l |= LINUX_ONOCR;
+	if (b & BSD_ONLRET)
+		*l |= LINUX_ONLRET;
 	if (b & BSD_OXTABS)
 		*l |= LINUX_XTABS;
 	//if (b & BSD_ONOEOT)

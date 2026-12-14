@@ -164,6 +164,9 @@ enum {
 #define BSD_ONLCR           0x00000002
 #define BSD_OXTABS          0x00000004
 #define BSD_ONOEOT          0x00000008
+#define BSD_OCRNL           0x00000010
+#define BSD_ONOCR           0x00000020
+#define BSD_ONLRET          0x00000040
 
 #define BSD_CIGNORE         0x00000001
 #define BSD_CSIZE           0x00000300

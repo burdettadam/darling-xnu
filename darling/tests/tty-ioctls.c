@@ -40,6 +40,24 @@ static void check_noncanonical_values(int fd, struct termios settings)
 	}
 }
 
+static void check_output_flags(int fd, struct termios settings)
+{
+	const tcflag_t flags[] = { OCRNL, ONOCR, ONLRET };
+	const tcflag_t mask = OPOST | ONLCR | OXTABS | OCRNL | ONOCR | ONLRET;
+	const size_t count = sizeof(flags) / sizeof(flags[0]);
+	for (unsigned int i = 0; i < (1u << count); ++i) {
+		struct termios observed;
+		settings.c_oflag = OPOST | OXTABS;
+		for (size_t bit = 0; bit < count; ++bit) {
+			if (i & (1u << bit))
+				settings.c_oflag |= flags[bit];
+		}
+		CHECK(tcsetattr(fd, TCSANOW, &settings) == 0, "set CR and NL output flags");
+		CHECK(tcgetattr(fd, &observed) == 0 && (observed.c_oflag & mask) == settings.c_oflag,
+			"CR and NL output flags round trip independently of tab expansion");
+	}
+}
+
 static void check_flush_queues(int master, int slave, struct termios settings)
 {
 	// tty(4) defines a zero mask as both queues. pty(4) reports each
@@ -131,6 +149,7 @@ int main(void)
 	CHECK(tcsetattr(slave, TCSAFLUSH, &t) == 0, "tcsetattr(TCSAFLUSH)");
 	CHECK(tcgetattr(slave, &u) == 0 && !(u.c_lflag & ECHO), "ECHO is off after TCSAFLUSH");
 	check_noncanonical_values(slave, orig);
+	check_output_flags(slave, orig);
 	check_flush_queues(master, slave, orig);
 	CHECK(tcsetattr(slave, TCSANOW, &orig) == 0, "tcsetattr restores the original settings");
 
