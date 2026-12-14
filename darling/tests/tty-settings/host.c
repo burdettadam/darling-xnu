@@ -25,7 +25,6 @@ long __real_ioctl(int fd, int request, void *arg)
 }
 
 int __simple_sprintf(char *buffer, const char *format, ...) { abort(); }
-long sys_write_nocancel(int fd, const void *buf, size_t size) { abort(); }
 
 static void check(int cmd, struct bsd_termios *settings, unsigned long expected, int soft)
 {
