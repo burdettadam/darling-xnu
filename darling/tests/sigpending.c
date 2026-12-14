@@ -15,50 +15,60 @@
     }                                                                          \
   } while (0)
 
-static volatile sig_atomic_t usr1_runs;
+static volatile sig_atomic_t received, runs;
 
-static void on_usr1(int sig) {
-  (void)sig;
-  usr1_runs++;
+static void on_signal(int sig) {
+  received = sig;
+  runs++;
 }
 
-int main(void) {
+static int check_pending(int signo) {
+  received = runs = 0;
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
-  sa.sa_handler = on_usr1;
+  sa.sa_handler = on_signal;
   sigemptyset(&sa.sa_mask);
-  CHECK(sigaction(SIGUSR1, &sa, NULL) == 0);
+  CHECK(sigaction(signo, &sa, NULL) == 0);
 
-  sigset_t block, pending;
+  sigset_t block, pending, saved;
   sigemptyset(&block);
-  sigaddset(&block, SIGUSR1);
+  sigaddset(&block, signo);
   sigaddset(&block, SIGUSR2);
-  CHECK(sigprocmask(SIG_BLOCK, &block, NULL) == 0);
+  CHECK(sigprocmask(SIG_BLOCK, &block, &saved) == 0);
 
   sigfillset(&pending);
   CHECK(sigpending(&pending) == 0);
-  CHECK(!sigismember(&pending, SIGUSR1));
+  CHECK(!sigismember(&pending, signo));
   CHECK(!sigismember(&pending, SIGUSR2));
 
-  CHECK(kill(getpid(), SIGUSR1) == 0);
-  CHECK(usr1_runs == 0);
+  CHECK(kill(getpid(), signo) == 0);
+  CHECK(runs == 0);
 
   sigemptyset(&pending);
   CHECK(sigpending(&pending) == 0);
-  CHECK(sigismember(&pending, SIGUSR1));
+  CHECK(sigismember(&pending, signo));
   CHECK(!sigismember(&pending, SIGUSR2));
 
-  sigset_t usr1;
-  sigemptyset(&usr1);
-  sigaddset(&usr1, SIGUSR1);
-  CHECK(sigprocmask(SIG_UNBLOCK, &usr1, NULL) == 0);
-  CHECK(usr1_runs == 1);
+  sigset_t one;
+  sigemptyset(&one);
+  sigaddset(&one, signo);
+  CHECK(sigprocmask(SIG_UNBLOCK, &one, NULL) == 0);
+  CHECK(runs == 1 && received == signo);
 
   sigfillset(&pending);
   CHECK(sigpending(&pending) == 0);
-  CHECK(!sigismember(&pending, SIGUSR1));
+  CHECK(!sigismember(&pending, signo));
   CHECK(!sigismember(&pending, SIGUSR2));
 
+  CHECK(sigprocmask(SIG_SETMASK, &saved, NULL) == 0);
+  return 0;
+}
+
+int main(void) {
+  CHECK(check_pending(SIGUSR1) == 0);
+#ifdef SIGINFO
+  CHECK(check_pending(SIGINFO) == 0);
+#endif
   CHECK(sigpending(NULL) == 0);
 
   printf("OK\n");
