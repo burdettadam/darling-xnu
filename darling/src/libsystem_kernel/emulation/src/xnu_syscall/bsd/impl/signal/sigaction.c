@@ -1,4 +1,5 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/signal/sigaction.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/signal/sigprocmask.h>
 
 #include <stddef.h>
 #include <sys/errno.h>
@@ -93,7 +94,7 @@ long sys_sigaction(int signum, const struct bsd___sigaction* nsa, struct bsd_sig
 	{
 		// Report the saved Darwin mask on both query and replacement. A round trip
 		// through Linux loses Darwin-only bits and can include the SIGSTOP proxy.
-		osa->sa_mask = sig_masks[linux_signum] & ~((1u << (SIGKILL - 1)) | (1u << (SIGSTOP - 1)));
+		osa->sa_mask = bsd_blockable_mask(sig_masks[linux_signum]);
 		osa->sa_flags = sigflags_reported(linux_signum);
 	}
 

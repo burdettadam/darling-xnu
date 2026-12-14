@@ -34,7 +34,13 @@ static int check_pending(int signo) {
   sigemptyset(&block);
   sigaddset(&block, signo);
   sigaddset(&block, SIGUSR2);
+  sigaddset(&block, SIGKILL);
+  sigaddset(&block, SIGSTOP);
   CHECK(sigprocmask(SIG_BLOCK, &block, &saved) == 0);
+  sigset_t current;
+  CHECK(sigprocmask(SIG_BLOCK, NULL, &current) == 0);
+  CHECK(sigismember(&current, signo) && sigismember(&current, SIGUSR2));
+  CHECK(!sigismember(&current, SIGKILL) && !sigismember(&current, SIGSTOP));
 
   sigfillset(&pending);
   CHECK(sigpending(&pending) == 0);
@@ -52,7 +58,10 @@ static int check_pending(int signo) {
   sigset_t one;
   sigemptyset(&one);
   sigaddset(&one, signo);
-  CHECK(sigprocmask(SIG_UNBLOCK, &one, NULL) == 0);
+  sigset_t previous;
+  CHECK(sigprocmask(SIG_UNBLOCK, &one, &previous) == 0);
+  CHECK(sigismember(&previous, signo) && sigismember(&previous, SIGUSR2));
+  CHECK(!sigismember(&previous, SIGKILL) && !sigismember(&previous, SIGSTOP));
   CHECK(runs == 1 && received == signo);
 
   sigfillset(&pending);
@@ -60,7 +69,14 @@ static int check_pending(int signo) {
   CHECK(!sigismember(&pending, signo));
   CHECK(!sigismember(&pending, SIGUSR2));
 
-  CHECK(sigprocmask(SIG_SETMASK, &saved, NULL) == 0);
+  // Preserve any other signals that were blocked on entry.
+  sigaddset(&current, SIGKILL);
+  sigaddset(&current, SIGSTOP);
+  CHECK(sigprocmask(SIG_SETMASK, &current, &previous) == 0);
+  CHECK(!sigismember(&previous, signo) && sigismember(&previous, SIGUSR2));
+  CHECK(sigprocmask(SIG_SETMASK, &saved, &previous) == 0);
+  CHECK(sigismember(&previous, signo) && sigismember(&previous, SIGUSR2));
+  CHECK(!sigismember(&previous, SIGKILL) && !sigismember(&previous, SIGSTOP));
   return 0;
 }
 

@@ -17,14 +17,20 @@ long sys_sigprocmask(int how, const sigset_t* set, sigset_t* oldset)
 	linux_how = spchow_bsd_to_linux(how);
 
 	if (set != NULL)
-		sigset_bsd_to_linux(set, &in);
+	{
+		sigset_t mask = bsd_blockable_mask(*set);
+		sigset_bsd_to_linux(&mask, &in);
+	}
 
 	ret = LINUX_SYSCALL(__NR_rt_sigprocmask, linux_how,
 			(set ? &in : NULL), &out, sizeof(linux_sigset_t));
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
 	else if (oldset != NULL)
+	{
 		sigset_linux_to_bsd(&out, oldset);
+		*oldset = bsd_blockable_mask(*oldset);
+	}
 
 	return ret;
 }
