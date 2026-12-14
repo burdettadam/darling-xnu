@@ -78,7 +78,29 @@ static void on_resize(int signo)
 
 static const struct winsize updated = { 43, 132, 1056, 688 };
 
-static void report_group(int tty, int fd)
+// Send a two-integer status in pieces. Keep a copy of the reader until
+// its first word has been consumed. Otherwise both writes can be queued
+// before recv starts and a missing MSG_WAITALL would pass unnoticed.
+static void send_report(int fd, int reader, pid_t group)
+{
+	int report[] = { group, 37 };
+	CHECK(send(fd, report, sizeof(int), 0) == sizeof(int));
+	for (;;) {
+		char byte;
+		ssize_t n = recv(reader, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+		if (n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK))
+			break;
+		CHECK(n == 1);
+		usleep(1000); // Yield to the reader. The child's alarm bounds the wait.
+	}
+	CHECK(close(reader) == 0);
+	CHECK(send(fd, report + 1, sizeof(int), 0) == sizeof(int));
+	// Only the first word of the next record arrives before EOF.
+	CHECK(send(fd, report, sizeof(int), 0) == sizeof(int));
+	CHECK(shutdown(fd, SHUT_WR) == 0);
+}
+
+static void report_group(int tty, int fd, int reader)
 {
 	char request;
 	sigset_t mask;
@@ -102,7 +124,7 @@ static void report_group(int tty, int fd)
 	CHECK(ioctl(tty, TIOCGWINSZ, &size) == 0);
 	CHECK(size.ws_row == updated.ws_row && size.ws_col == updated.ws_col);
 	CHECK(size.ws_xpixel == updated.ws_xpixel && size.ws_ypixel == updated.ws_ypixel);
-	CHECK(send(fd, &group, sizeof(group), 0) == sizeof(group));
+	send_report(fd, reader, group);
 	// Keep the foreground group alive until the leader has reclaimed the tty.
 	CHECK(recv(fd, &request, 1, 0) == 0);
 	_exit(37);
@@ -145,8 +167,7 @@ static void session(int use_pselect)
 	CHECK(child >= 0);
 	if (child == 0) {
 		close(master);
-		close(fd);
-		report_group(tty, pair[1]);
+		report_group(tty, pair[1], fd);
 	}
 	close(pair[1]);
 	// The ready byte orders setpgid before tcsetpgrp, with no timing sleeps.
@@ -157,9 +178,13 @@ static void session(int use_pselect)
 	CHECK(ioctl(master, TIOCSWINSZ, &updated) == 0);
 	CHECK(send(fd, "G", 1, 0) == 1);
 	readable(fd, use_pselect);
-	pid_t group;
-	CHECK(recv(fd, &group, sizeof(group), MSG_WAITALL) == sizeof(group));
-	CHECK(group == child);
+	int report[2];
+	CHECK(recv(fd, report, sizeof(report), MSG_WAITALL) == sizeof(report));
+	CHECK(report[0] == child && report[1] == 37);
+	report[0] = report[1] = -1;
+	CHECK(recv(fd, report, sizeof(report), MSG_WAITALL) == sizeof(int));
+	CHECK(report[0] == child && report[1] == -1);
+	CHECK(recv(fd, report, sizeof(report), MSG_WAITALL) == 0);
 	CHECK(tcsetpgrp(tty, getpgrp()) == 0);
 	CHECK(tcgetpgrp(tty) == getpgrp());
 	CHECK(close(fd) == 0);
