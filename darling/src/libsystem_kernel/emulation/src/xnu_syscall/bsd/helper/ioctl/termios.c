@@ -96,9 +96,18 @@ int handle_termios(int fd, int cmd, void* arg, int* retval)
 				out.c_cflag = flags;
 			}
 			cc_bsd_to_linux(in->c_cc, out.c_cc);
-			{ unsigned int v = 0; iflag_bsd_to_linux(in->c_iflag, &v); out.c_iflag = v; }
-			{ unsigned int v = 0; oflag_bsd_to_linux(in->c_oflag, &v); out.c_oflag = v; }
-			{ unsigned int v = 0; lflag_bsd_to_linux(in->c_lflag, &v); out.c_lflag = v; }
+			// A soft raw/restore cycle cannot express Linux's case flags in
+			// Darwin termios. Keep just those bits from the destination.
+			// For an ordinary set, out was zeroed and has no saved flags.
+			unsigned int input = out.c_iflag & LINUX_IUCLC;
+			unsigned int output = out.c_oflag & LINUX_OLCUC;
+			unsigned int local = out.c_lflag & LINUX_XCASE;
+			iflag_bsd_to_linux(in->c_iflag, &input);
+			oflag_bsd_to_linux(in->c_oflag, &output);
+			lflag_bsd_to_linux(in->c_lflag, &local);
+			out.c_iflag = input;
+			out.c_oflag = output;
+			out.c_lflag = local;
 
 			*retval = __real_ioctl(fd, op, &out);
 			

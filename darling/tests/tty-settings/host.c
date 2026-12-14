@@ -97,6 +97,40 @@ static void check_speeds(void)
 	check(BSD_TIOCSETA, &settings, B9600, 0);
 }
 
+// Compare Linux <asm/termbits.h> with bsd/sys/termios.h. Darwin has no
+// IUCLC, OLCUC or XCASE. Exercise all eight combinations independently.
+static void check_soft_case_flags(int setter, int request)
+{
+	expected_request = request;
+	for (unsigned bits = 0; bits < 8; ++bits) {
+		unsigned int input = bits & 1 ? IUCLC : 0;
+		unsigned int output = bits & 2 ? OLCUC : 0;
+		unsigned int local = bits & 4 ? XCASE : 0;
+		native.c_iflag = input | ICRNL;
+		native.c_oflag = output | ONLCR;
+		native.c_lflag = local | ICANON;
+		native.c_cflag = CS8 | B9600;
+		struct bsd_termios settings = {
+			.c_iflag = BSD_IXON, .c_oflag = BSD_OPOST,
+			.c_lflag = BSD_ECHO, .c_cflag = BSD_CIGNORE,
+		};
+		check(setter, &settings, CS8 | B9600, 1);
+		if (native.c_iflag != (input | IXON) || native.c_oflag != (output | OPOST) ||
+				native.c_lflag != (local | ECHO)) {
+			fprintf(stderr, "soft update %#x lost case flags %#x or retained stale flags\n",
+					(unsigned)setter, bits);
+			failures++;
+		}
+		// A full replacement still starts from the caller's settings.
+		settings.c_cflag = BSD_CS8;
+		check(setter, &settings, CS8, 0);
+		if (native.c_iflag != IXON || native.c_oflag != OPOST || native.c_lflag != ECHO) {
+			fprintf(stderr, "full update %#x retained stale flags\n", (unsigned)setter);
+			failures++;
+		}
+	}
+}
+
 int main(void)
 {
 	const unsigned int widths[] = { CS5, CS6, CS7, CS8 };
@@ -124,5 +158,9 @@ int main(void)
 	int before = checks;
 	check_speeds();
 	printf("terminal speed checks=%d total failures=%d\n", checks - before, failures);
+	before = checks;
+	for (unsigned j = 0; j < sizeof(setters) / sizeof(setters[0]); j++)
+		check_soft_case_flags(setters[j], requests[j]);
+	printf("case flag checks=%d total failures=%d\n", checks - before, failures);
 	return failures != 0;
 }
