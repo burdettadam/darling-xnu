@@ -13,6 +13,7 @@
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/conversion/dirent/getdirentries.h>
 #include <darling/emulation/conversion/fcntl/open.h>
+#include <darling/emulation/conversion/stat/dev.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readline.h>
 #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/host_platform.h>
@@ -513,11 +514,18 @@ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag, 
 			goto retnull;
 	}
 
-	// tty_nr
+	// Linux prints tty_nr as a signed 32-bit device number. Match the
+	// Darwin st_rdev encoding used by stat and by KERN_PROC_TTY callers.
 	READELEM();
-	kinfo->kinfo.kp_eproc.e_tdev = __simple_atoi(elem, NULL);
-	if (kinfo->kinfo.kp_eproc.e_tdev != 0)
+	uint32_t tty_nr = elem[0] == '-' ? 0u - (uint32_t)__simple_atoi(elem + 1, NULL) :
+		(uint32_t)__simple_atoi(elem, NULL);
+	if (tty_nr != 0)
+	{
+		kinfo->kinfo.kp_eproc.e_tdev = dev_linux_to_bsd(tty_nr);
 		kinfo->kinfo.kp_proc.p_flag |= P_CONTROLT;
+	}
+	else
+		kinfo->kinfo.kp_eproc.e_tdev = -1; // NODEV (sys/param.h)
 
 	skip_stat_elems(&statptr, 10);
 

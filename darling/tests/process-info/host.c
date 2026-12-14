@@ -11,6 +11,7 @@
 #include <limits.h>
 #include <stddef.h>
 #include <darlingserver/rpc-supplement.h>
+#include "../../src/libsystem_kernel/emulation/include/conversion/stat/dev.h"
 
 enum { SRUN = 2, SSLEEP = 3, SSTOP = 4, SZOMB = 5, P_LP64 = 0x4, P_CONTROLT = 0x2 };
 enum { PROC_FLAG_INEXIT = 0x4, PROC_FLAG_LP64 = 0x10 };
@@ -45,6 +46,7 @@ static dserver_process_info_t target;
 static int rpc_error, rpc_calls, queried_pid;
 static bool proc_readable = true, reuse_on_read, change_on_read;
 static unsigned native_reads, replace_after_read;
+static int tty_number;
 static bool replace_in_task, exit_in_task;
 static unsigned failures, checks;
 #define CHECK(condition, message) do { \
@@ -88,7 +90,7 @@ static bool read_string(const char* path, char* output, int capacity) {
 	if (reuse_on_read || native_reads == replace_after_read) ++target.eternal_id;
 	if (change_on_read) { target.real_uid = 601; target.effective_uid = 602; target.saved_uid = 603; }
 	snprintf(output, capacity,
-		"42 (fixture) R 7 9 9 0 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0 0");
+		"42 (fixture) R 7 9 9 %d 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0 0", tty_number);
 	return true;
 }
 static long _proc_pidinfo_listfds(int pid, void* buffer, int32_t size) {
@@ -128,6 +130,7 @@ static void reset(void) {
 	rpc_error = rpc_calls = queried_pid = 0;
 	proc_readable = true; reuse_on_read = change_on_read = false;
 	native_reads = replace_after_read = 0;
+	tty_number = 0;
 	replace_in_task = exit_in_task = false;
 }
 
@@ -254,8 +257,38 @@ static void sysctlInfo(void) {
 	CHECK(!record && error == -EACCES, "sysctl retains target observation errors"); free(record);
 }
 
+static void controllingTerminal(void) {
+	int error;
+	reset();
+	struct kinfo_proc_chain* record = load(KERN_PROC_PID, 42, &error);
+	CHECK(record && !error && record->kinfo.kp_eproc.e_tdev == -1 &&
+		!(record->kinfo.kp_proc.p_flag & P_CONTROLT), "no controlling terminal reports NODEV");
+	free(record);
+
+	// Linux tty_nr is printed as a signed 32-bit number. Darwin's public
+	// makedev puts the major in the top byte, including for PTY major 136.
+	const struct { int native, guest; } cases[] = {
+		{ 0x8805, (int)0x88000005u },
+		{ (int)0x80108823u, (int)0x88080123u },
+	};
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+		tty_number = cases[i].native;
+		record = load(KERN_PROC_PID, 42, &error);
+		CHECK(record && !error && record->kinfo.kp_eproc.e_tdev == cases[i].guest &&
+			(record->kinfo.kp_proc.p_flag & P_CONTROLT), "process tty matches Darwin device encoding");
+		free(record);
+		record = load(KERN_PROC_TTY, cases[i].guest, &error);
+		CHECK(record && !error, "guest terminal device selects the process");
+		free(record);
+		record = load(KERN_PROC_TTY, tty_number, &error);
+		CHECK(!record && !error, "raw Linux terminal number does not match the guest selector");
+		free(record);
+	}
+}
+
 int main(void) {
 	shortInfo(); combinedInfo(); sysctlInfo();
+	controllingTerminal();
 	printf("%u process adapter checks, %u failures\n", checks, failures);
 	return failures ? 1 : 0;
 }
