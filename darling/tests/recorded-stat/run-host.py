@@ -2,6 +2,7 @@
 """Compile the production projector against selected public stat declarations.
 The host uses mapped primitive types, not a full Mach-O SDK/guest execution.
 """
+import os
 import pathlib
 import platform
 import subprocess
@@ -39,7 +40,7 @@ with tempfile.TemporaryDirectory(prefix="darling-recorded-stat-") as temp:
     (override / "elfcalls_wrapper.h").write_text("long native_sysconf(int name);\n")
     (work / "darwin-errno/sys").mkdir(parents=True)
     (work / "darwin-errno/sys/errno.h").write_text((xnu / "bsd/sys/errno.h").read_text())
-    compiler = sys.argv[1] if len(sys.argv) > 1 else "cc"
+    compiler = (sys.argv[1] if len(sys.argv) > 1 else None) or os.environ.get("CC_FOR_BUILD") or "cc"
     flags = ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O1",
              "-I" + str(work / "override"), "-I" + str(work / "include"),
              "-I" + str(server / "include"), "-I" + str(here.parent / "ownership-inputs/include")]

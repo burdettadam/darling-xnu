@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Compile the opt-in wrappers with explicit transport and pathname seams."""
+import os
 import pathlib
 import importlib.util
 import platform
@@ -15,7 +16,7 @@ here = pathlib.Path(__file__).resolve().parent
 xnu = here.parents[2]
 emulation = xnu / "darling/src/libsystem_kernel/emulation"
 server = pathlib.Path(sys.argv[1]).resolve()
-compiler = sys.argv[2] if len(sys.argv) > 2 else "cc"
+compiler = (sys.argv[2] if len(sys.argv) > 2 else None) or os.environ.get("CC_FOR_BUILD") or "cc"
 with tempfile.TemporaryDirectory(prefix="darling-readonly-open-") as temporary:
     work = pathlib.Path(temporary)
     (work / "include/darling").mkdir(parents=True)
