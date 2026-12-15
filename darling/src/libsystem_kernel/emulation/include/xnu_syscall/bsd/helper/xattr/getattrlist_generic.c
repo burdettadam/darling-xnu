@@ -22,6 +22,17 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/xattr/xattr_store.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/protection_class.h>
 
+struct darling_attribute_status;
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
+#include <darling/emulation/xnu_syscall/bsd/helper/stat/readonly_guest_stat.h>
+#include <darling/emulation/common/user_memory.h>
+// Only fields that can be answered entirely from one checked stat result.
+#define RECORDED_COMMON (ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_OBJTYPE | ATTR_CMN_OBJTAG | \
+	ATTR_CMN_OBJID | 0x00000002U /* device */ | 0x00008000U /* owner */ | \
+	0x00010000U /* group */ | 0x00020000U /* mode */ | 0x00040000U /* flags */ | \
+	0x02000000U /* file ID */)
+#endif
+
 #define ATTR_BIT_MAP_COUNT 5
 
 #define COMMON_SUPPORTED (ATTR_CMN_FNDRINFO | ATTR_CMN_OBJTAG | 0x00000001 | 0x00000002 | 0x00000004 | \
@@ -605,7 +616,7 @@ static int attribute_is_zero(const char* bytes, __SIZE_TYPE__ length)
 }
 
 static long
-attribute_pack_object(int fd, const char* queryName,
+attribute_pack_object(const struct darling_attribute_status* recorded, int fd, const char* queryName,
 #if HAS_PATH
 int queryFd, const char* queryPath,
 #endif
@@ -645,9 +656,18 @@ int bulk)
 	if (!alist)
 		return -EFAULT;
 
-	rv = attribute_fstat(fd, &fileStat);
-	if (rv < 0)
-		return errno_linux_to_bsd(rv);
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
+	if (recorded) {
+		fileStat = (struct linux_stat){ .st_dev = recorded->device, .st_ino = recorded->inode,
+			.st_mode = recorded->mode, .st_uid = recorded->uid, .st_gid = recorded->gid };
+		bsdFlags = recorded->flags;
+	} else
+#endif
+	{
+		rv = attribute_fstat(fd, &fileStat);
+		if (rv < 0)
+			return errno_linux_to_bsd(rv);
+	}
 
 	if (!bulk) {
 		rv = attribute_validate_request_for_kind(alist, options, S_ISDIR(fileStat.st_mode));
@@ -657,6 +677,18 @@ int bulk)
 
 	returnSupportedAttributes = (alist->commonattr & ATTR_CMN_RETURNED_ATTRS) != 0;
 	packInvalidAttributes = (options & FSOPT_PACK_INVAL_ATTRS) != 0;
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
+	if (recorded) {
+		// Never supplement a selected object with backing-file observations.
+		if ((alist->commonattr & ~RECORDED_COMMON) || alist->dirattr || alist->fileattr ||
+			alist->forkattr || alist->volattr ||
+			(options & ~(unsigned long)(FSOPT_NOFOLLOW | FSOPT_REPORT_FULLSIZE |
+				FSOPT_PACK_INVAL_ATTRS | FSOPT_ATTR_CMN_EXTENDED)))
+			return -ENOTSUP;
+		availableCommon &= RECORDED_COMMON;
+		goto pack;
+	}
+#endif
 	if (alist->volattr)
 		availableCommon &= ~(0x07c00000U | ATTR_CMN_OBJTYPE);
 
@@ -804,6 +836,10 @@ int bulk)
 			return rv;
 	}
 
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
+pack:
+	;
+#endif
 	int reserveAllRequested = packInvalidAttributes || !returnSupportedAttributes;
 	packedCommon = reserveAllRequested ? alist->commonattr :
 		(alist->commonattr & (availableCommon | ATTR_CMN_RETURNED_ATTRS));
@@ -1033,6 +1069,10 @@ int bulk)
 	}
 	*((uint32_t*)ourBuffer) = spaceNeeded;
 
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
+	if (recorded)
+		return darling_copyout_complete(attributeBuffer, ourBuffer, min(bufferSize, spaceNeeded)) ? 0 : -EFAULT;
+#endif
 	memcpy(attributeBuffer, ourBuffer, min(bufferSize, spaceNeeded));
 	
 	return 0;
@@ -1078,7 +1118,7 @@ static long attribute_get_object(int fd,
 #endif
 	if (object < 0)
 		return object;
-	long result = attribute_pack_object(object, name,
+	long result = attribute_pack_object(NULL, object, name,
 #if HAS_PATH
 		fd, path,
 #endif
@@ -1128,6 +1168,28 @@ long FUNC_NAME(int fd,
 	// Pure volume capability/availability queries need no root-object fields.
 	if (!alist)
 		return -EFAULT;
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
+	struct darling_attribute_status status;
+	int error = darling_readonly_attribute_status(fd, HAS_PATH,
+#if HAS_PATH
+		path,
+#else
+		NULL,
+#endif
+		(options & FSOPT_NOFOLLOW) ? BSD_AT_SYMLINK_NOFOLLOW : 0, &status);
+	if (error)
+		return errno_linux_to_bsd(error);
+	if (status.managed) {
+		struct xnu_attrlist request;
+		if (!darling_copyin_complete(&request, alist, sizeof(request)))
+			return -EFAULT;
+		return attribute_pack_object(&status, -1, NULL,
+#if HAS_PATH
+			-1, NULL,
+#endif
+			&request, buffer, size, options, 0);
+	}
+#endif
 	// ATTR_VOL_UUID and ATTR_VOL_NAME come from the volume root, whichever object was asked about.
 	if (!alist->volattr || !((alist->commonattr & COMMON_SUPPORTED & 0x0027fff7U) || (alist->volattr & (ATTR_VOL_UUID | ATTR_VOL_NAME))))
 		return attribute_get_object(fd,
@@ -1167,7 +1229,7 @@ long FUNC_NAME(int fd,
 	close_internal(object);
 	if (result < 0)
 		return result;
-	long packed = attribute_pack_object(root_fd, NULL,
+	long packed = attribute_pack_object(NULL, root_fd, NULL,
 #if HAS_PATH
 		-1, NULL,
 #endif

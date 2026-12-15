@@ -482,6 +482,82 @@ static int object_binding_fixture(void)
     return object_failures ? 1 : 0;
 }
 
+#ifdef DARLING_TEST_PUBLIC_DIRECTORY
+#include <darling/emulation/xnu_syscall/bsd/helper/stat/readonly_guest_stat.h>
+#include <darling/emulation/conversion/common_at.h>
+#include <darling/emulation/common/user_memory.h>
+
+/* The readonly-open fixture exercises the real status lookup. Supply distinct
+ * fields here so a native lookup or swapped group is observable in the ABI. */
+static int selected, lookup_error, copy_error, seen_flags;
+int darling_readonly_attribute_status(int fd, int by_path, const char* path, int flags,
+    struct darling_attribute_status* output)
+{
+    if (!selected) {
+        *output = (struct darling_attribute_status){0};
+        return 0;
+    }
+    if (lookup_error)
+        return lookup_error;
+    if (by_path ? !path || strcmp(path, "/recorded") : path || fd != 12345)
+        return -EBADF;
+    seen_flags = flags;
+    *output = (struct darling_attribute_status){1, 301, 0x100000002ULL, 701, 702, 0100751, 16};
+    return 0;
+}
+long darling_copyin_counted(void* out, const void* in, size_t count)
+{
+    if (copy_error == 1) return -EFAULT;
+    memcpy(out, in, count);
+    return count;
+}
+long darling_copyout_counted(void* out, const void* in, size_t count)
+{
+    if (copy_error == 2) --count;
+    memcpy(out, in, count);
+    return count;
+}
+static void recorded_attributes(void)
+{
+    selected = 1;
+    struct attrlist list = { .bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_OBJTAG | ATTR_CMN_OWNERID |
+            ATTR_CMN_GRPID | ATTR_CMN_ACCESSMASK };
+    uint32_t expected[] = {40, list.commonattr, 0, 0, 0, 0, 16, 701, 702, 0100751};
+    uint32_t data[10] = {0};
+    object_check(getattrlist("/recorded", &list, data, sizeof(data), FSOPT_NOFOLLOW) == 0 &&
+        seen_flags == BSD_AT_SYMLINK_NOFOLLOW && !memcmp(data, expected, sizeof(data)),
+        "selected nofollow path reports one complete ownership tuple");
+    memset(data, 0, sizeof(data));
+    object_check(fgetattrlist(12345, &list, data, sizeof(data), 0) == 0 &&
+        !memcmp(data, expected, sizeof(data)), "selected descriptor matches path");
+    list.commonattr = ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE | 0x00040000U | 0x02000000U;
+    uint32_t identity[] = {24, 301, 1, 16, 2, 1};
+    object_check(getattrlist("/recorded", &list, data, sizeof(data), 0) == 0 &&
+        seen_flags == 0 && !memcmp(data, identity, sizeof(identity)),
+        "selected device, type, flags and wide file ID");
+    data[1] = 43;
+    object_check(fgetattrlist(12345, &list, data, 4, 0) == 0 && data[0] == 24 && data[1] == 43,
+        "short attribute buffer retains full length");
+    copy_error = 2;
+    object_check(fgetattrlist(12345, &list, data, sizeof(data), 0) == -1 && errno == EFAULT,
+        "short attribute output fails");
+    copy_error = 1;
+    data[0] = 42;
+    object_check(fgetattrlist(12345, &list, data, sizeof(data), 0) == -1 &&
+        errno == EFAULT && data[0] == 42, "failed request capture preserves output");
+    copy_error = 0;
+    list.commonattr = ATTR_CMN_NAME | ATTR_CMN_OWNERID;
+    object_check(getattrlist("/recorded", &list, data, sizeof(data), 0) == -1 &&
+        errno == 45 /* Darwin ENOTSUP */ && data[0] == 42, "no backing name mixed with recorded owner");
+    lookup_error = -EIO;
+    list.commonattr = ATTR_CMN_OWNERID;
+    object_check(getattrlist("/", &list, data, sizeof(data), 0) == -1 && errno == EIO &&
+        data[0] == 42, "managed failure refuses even a valid native path");
+    selected = lookup_error = 0;
+}
+#endif
+
 int main(void)
 {
     alarm(15);
@@ -493,6 +569,9 @@ int main(void)
     close(root);
     int scalar_result = scalar_input_fixture();
     int native_result = getattrlist_fixture_main();
+#ifdef DARLING_TEST_PUBLIC_DIRECTORY
+    recorded_attributes();
+#endif
     int object_result = object_binding_fixture();
     return native_result ? native_result : scalar_result ? scalar_result : object_result;
 }

@@ -96,4 +96,17 @@ long darling_owned_pipe_fstat_bsd(int fd, struct stat* output,
 long darling_owned_pipe_fstat64_bsd(int fd, darling_stat64_t* output,
 	darling_native_stat64_bsd_fn native_stat);
 
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
+/* Checked wide stat fields for the common attribute packer. Native selection
+ * leaves the original operands untouched. Errors never select native. */
+struct darling_attribute_status {
+	int managed;
+	int32_t device;
+	uint64_t inode;
+	uint32_t uid, gid, mode, flags;
+};
+int darling_readonly_attribute_status(int fd, int by_path, const char* path,
+	int at_flags, struct darling_attribute_status* output);
+#endif
+
 #endif

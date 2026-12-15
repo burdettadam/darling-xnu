@@ -148,6 +148,21 @@ long darling_readonly_stat64_path_dispatch_bsd(const char* path, size_t native_p
 }
 
 #if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
+static int managed_at_stat(int directory, const char* captured, size_t length,
+	int flags, struct darling_recorded_path_stat* values)
+{
+	if (flags & ~BSD_AT_SYMLINK_NOFOLLOW)
+		return -LINUX_EINVAL;
+	uint32_t policy = (flags & BSD_AT_SYMLINK_NOFOLLOW) ? DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN :
+		DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW;
+	if (!bsd_at_uses_dirfd(directory, captured)) {
+		uint32_t route = UINT32_MAX;
+		int result = darling_readonly_path_stat_cwd(captured, length, policy, &route, values);
+		return result ? result : route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED ? 0 : -LINUX_EBADMSG;
+	}
+	return darling_readonly_stat_at(directory, captured, length, policy, values);
+}
+
 static int select_at_path(int directory, const char* path, size_t native_page_size, int flags,
 	char captured[DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY], uint32_t* route,
 	struct darling_recorded_path_stat* values)
@@ -163,15 +178,7 @@ static int select_at_path(int directory, const char* path, size_t native_page_si
 		return result;
 	if (*route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
 		return -LINUX_EBADMSG;
-	if (flags & ~BSD_AT_SYMLINK_NOFOLLOW)
-		return -LINUX_EINVAL;
-	uint32_t policy = (flags & BSD_AT_SYMLINK_NOFOLLOW) ? DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN :
-		DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW;
-	if (!bsd_at_uses_dirfd(directory, captured)) {
-		result = darling_readonly_path_stat_cwd(captured, (size_t)length, policy, route, values);
-		return result ? result : *route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED ? 0 : -LINUX_EBADMSG;
-	}
-	return darling_readonly_stat_at(directory, captured, (size_t)length, policy, values);
+	return managed_at_stat(directory, captured, (size_t)length, flags, values);
 }
 
 long darling_readonly_stat_at_dispatch_bsd(int directory, const char* path, size_t native_page_size,
@@ -275,6 +282,53 @@ static int acquire_stat_operand(int fd, enum descriptor_stat_profile profile,
 	return profile != STAT_OPEN ? darling_readonly_acquire_owned_pipe(fd, 0, operand) :
 		darling_readonly_acquire_dispatch(fd, operand);
 }
+
+#if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
+#include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
+#define LINUX_SC_PAGESIZE 30
+
+int darling_readonly_attribute_status(int fd, int by_path, const char* path,
+	int at_flags, struct darling_attribute_status* output)
+{
+	uint32_t route = UINT32_MAX;
+	int error = darling_readonly_file_route(&route);
+	if (error)
+		return error;
+	if (route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE) {
+		*output = (struct darling_attribute_status){0};
+		return 0;
+	}
+	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
+		return -LINUX_EBADMSG;
+
+	struct darling_recorded_path_stat values;
+	if (by_path) {
+		char captured[DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY];
+		long length = darling_copyinstr(captured, path, sizeof(captured),
+			(size_t)native_sysconf(LINUX_SC_PAGESIZE));
+		if (length <= 0)
+			return length ? (int)length : -LINUX_ENOENT;
+		error = managed_at_stat(fd, captured, (size_t)length, at_flags, &values);
+	} else {
+		struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+		error = acquire_stat_operand(fd, STAT_FILES, &operand);
+		if (error)
+			return error;
+		error = operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED ?
+			darling_readonly_node_stat(&operand, &values) : -LINUX_EOPNOTSUPP;
+		darling_readonly_release(&operand);
+	}
+	if (error)
+		return error;
+	darling_stat64_t st;
+	error = darling_recorded_path_stat_project64(&values, &st);
+	if (error)
+		return error;
+	*output = (struct darling_attribute_status){1, st.st_dev, st.st_ino,
+		st.st_uid, st.st_gid, st.st_mode, st.st_flags};
+	return 0;
+}
+#endif
 
 static long fstat_dispatch_bsd(int fd, struct stat* output,
 	darling_native_stat_bsd_fn native_stat, enum descriptor_stat_profile profile)

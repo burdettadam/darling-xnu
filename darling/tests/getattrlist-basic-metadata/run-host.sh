@@ -20,13 +20,6 @@ fi
 "$compiler" "$@" -isystem "$work/darwin-errno" -D__DARWIN_UNIX03=1 -D__DARWIN_C_LEVEL=200809L \
     -Wno-override-init -Wno-sign-compare \
     -c "$emulation/src/conversion/errno.c" -o "$work/errno.o"
-# Avoid glibc's GNU statx headers: the production code declares its Linux ABI.
-for source in getattrlist getattrlistat fgetattrlist; do
-    "$compiler" "$@" -U_GNU_SOURCE -D_DEFAULT_SOURCE -isystem "$work/darwin-errno" \
-        -Wno-unused-parameter -Wno-sign-compare \
-        -Dvchroot_resolve=observed_resolve \
-        -c "$emulation/src/xnu_syscall/bsd/impl/xattr/$source.c" -o "$work/$source.o"
-done
 # The upstream packer reads resource forks through the real native/AppleDouble store.
 for source in xattr_store appledouble; do
     "$compiler" "$@" -U_GNU_SOURCE -D_DEFAULT_SOURCE -isystem "$work/darwin-errno" \
@@ -43,5 +36,16 @@ awk '/^unsigned long long guest_mount_fsid\(/ { active=1 } active { print } acti
     -c "$here/resolver.c" -o "$work/resolver.o"
 "$compiler" "$@" -Werror -DGETATTRLIST_HOST -Dmain=getattrlist_fixture_main \
     -c "$here/../getattrlist-basic-metadata.c" -o "$work/fixture.o"
-"$compiler" "$@" -Werror "$here/host.c" "$work"/*.o -o "$work/test"
-"$work/test"
+run_attributes() {
+    # Avoid glibc's GNU statx headers: the production code declares its Linux ABI.
+    for source in getattrlist getattrlistat fgetattrlist; do
+        "$compiler" "$@" -U_GNU_SOURCE -D_DEFAULT_SOURCE -isystem "$work/darwin-errno" \
+            -Wno-unused-parameter -Wno-sign-compare \
+            -Dvchroot_resolve=observed_resolve \
+            -c "$emulation/src/xnu_syscall/bsd/impl/xattr/$source.c" -o "$work/$source.o"
+    done
+    "$compiler" "$@" -Werror "$here/host.c" "$work"/*.o -o "$work/test"
+    "$work/test"
+}
+run_attributes "$@"
+run_attributes "$@" -DDARLING_TEST_PUBLIC_DIRECTORY=1

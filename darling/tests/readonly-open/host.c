@@ -34,6 +34,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/fcntl.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/fstat.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/fstatat.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/stat/readonly_guest_stat.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/fsctl.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/statfs.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/fstatfs.h>
@@ -1082,6 +1083,11 @@ static void directory_controls(void)
         wide.st_dev == 301 && narrow.st_ino == 26 && wide.st_ino == 26 && wide.st_uid == 701 &&
         narrow.st_gid == 702 && wide.st_nlink == 2,
         "both directory fstat layouts project typed metadata rather than inert native pipe metadata");
+    struct darling_attribute_status attributes;
+    check(darling_readonly_attribute_status(directory, 0, NULL, 0, &attributes) == 0 &&
+        attributes.managed && attributes.device == wide.st_dev && attributes.inode == wide.st_ino &&
+        attributes.uid == wide.st_uid && attributes.gid == wide.st_gid && attributes.mode == wide.st_mode &&
+        attributes.flags == wide.st_flags, "directory attributes and fstat use the same recorded fields");
     char path[1024];
     const int queries[] = { F_GETPATH, F_GETPATH_NOFIRMLINK };
     unsigned paths = native_path_calls;
@@ -1121,6 +1127,14 @@ static void directory_controls(void)
         sys_fstatat64(alias, "child", &wide, BSD_AT_SYMLINK_NOFOLLOW) == 0 && wide.st_ino == 25 &&
         node_anchor == alias && final_policy == DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN &&
         acquisitions == before, "both fstatat layouts use the relative descriptor and explicit final-link policy");
+    check(darling_readonly_attribute_status(alias, 1, "child", BSD_AT_SYMLINK_NOFOLLOW, &attributes) == 0 &&
+        node_anchor == alias && final_policy == DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN &&
+        attributes.managed && attributes.inode == wide.st_ino && attributes.mode == wide.st_mode &&
+        attributes.uid == wide.st_uid && attributes.gid == wide.st_gid,
+        "relative attributes use the fstatat anchor, link policy and guest ownership");
+    check(darling_readonly_attribute_status(alias, 1, "", 0, &attributes) == -ENOENT &&
+        darling_readonly_attribute_status(-1, 0, NULL, 0, &attributes) == -EBADF,
+        "invalid held object queries cannot succeed through native attributes");
     char changing[32] = "child"; mutate_path = changing;
     check(sys_fstatat64(alias, changing, &wide, 0) == 0 && !strcmp(changing, "changed") &&
         !strcmp(captured_path, "child"), "fstatat uses its one owned pathname snapshot after caller memory changes");
