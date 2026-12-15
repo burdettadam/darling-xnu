@@ -16,12 +16,13 @@
 #define st_atimespec st_atim
 #define st_mtimespec st_mtim
 #define st_ctimespec st_ctim
+// Linux has no birth time field in struct stat64. This test only calls statfs.
+#define st_birthtimespec st_ctim
 #define st_flags st_mode
 
 #include "../src/libsystem_kernel/emulation/src/conversion/stat/common.c"
 
-long sys_getuid(void) { return 0; }
-long sys_getgid(void) { return 0; }
+void __getrealuidgid(int32_t* uid, int32_t* gid) { *uid = 0; *gid = 0; }
 
 static int failures;
 

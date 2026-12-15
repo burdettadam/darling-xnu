@@ -167,6 +167,7 @@ int fdpath(int fd, char* output, size_t maximum)
 }
 long sys_getuid(void) { return 1000; }
 long sys_getgid(void) { return 1000; }
+void __getrealuidgid(int32_t* uid, int32_t* gid) { *uid = 1000; *gid = 1000; }
 long sys_sendto(int fd, const void* memory, unsigned long length, int flags, const void* address, int size)
 { return -38; /* Darwin ENOTSOCK */ }
 long sys_sendto_nocancel(int fd, const void* memory, unsigned long length, int flags, const void* address, int size)

@@ -11,7 +11,7 @@ import tempfile
 
 
 def function(source, name):
-    match = re.search(r"^void\s+" + re.escape(name) + r"\s*\(", source, re.M)
+    match = re.search(r"^(?:static )?void\s+" + re.escape(name) + r"\s*\(", source, re.M)
     if not match:
         raise ValueError("Missing production function: " + name)
     opening = source.index("{", match.start())
@@ -112,12 +112,14 @@ int fixture_owned_detail(struct vchroot_expand_args* args, unsigned int flags, i
 #define stat vch_guest_stat
 #define stat64 vch_guest_stat64
 #include <darling/emulation/conversion/stat/common.h>
-long sys_getuid(void);
-long sys_getgid(void);
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getuid.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getgid.h>
 static unsigned long long dev_linux_to_bsd(unsigned long long value) { return value; }
 #define S_ISCHR(mode) (((mode) & 0170000) == 0020000)
 #define S_ISBLK(mode) (((mode) & 0170000) == 0060000)
 '''
+        if "static void stat_legacy_owner(" in conversion:
+            converter += function(conversion, "stat_legacy_owner") + "\n"
         converter += "\n".join(function(conversion, name) for name in (
             "stat_linux_to_bsd", "stat_linux_to_bsd64", "stat_set_flags", "stat_set_flags64"))
         if "void stat_set_birthtime64(" in conversion:

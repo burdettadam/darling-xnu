@@ -182,8 +182,16 @@ int __simple_snprintf(char* output, size_t size, const char* format, ...)
 
 void* _pthread_getspecific_direct(unsigned long key) { (void)key; return thread_wd; }
 void _pthread_setspecific_direct(unsigned long key, void* value) { (void)key; thread_wd = value; }
-long sys_getuid(void) { return 501; }
-long sys_getgid(void) { return 20; }
+static unsigned pair_reads, scalar_reads;
+static int32_t real_uid = 501, real_gid = 20;
+long sys_getuid(void) { ++scalar_reads; return 501; }
+long sys_getgid(void) { ++scalar_reads; return 20; }
+void __getrealuidgid(int32_t* uid, int32_t* gid)
+{
+    ++pair_reads;
+    *uid = real_uid;
+    *gid = real_gid;
+}
 
 static void set_thread_directory(int fd)
 {
@@ -231,9 +239,12 @@ static void metadata_contracts(int walk)
         struct vch_guest_stat out;
         memset(&out, 0xa5, sizeof(out));
         set_thread_directory(root_fd);
+        pair_reads = scalar_reads = 0;
         long result = query(api, root_fd, "/target", 0, &out);
         named_check(result == 0 && same_metadata(&out, &native) && out.st_flags == first_flags,
                     "contract", walk, api, "regular metadata, flags and existing guest owner conversion");
+        named_check(result == 0 && pair_reads == 1 && scalar_reads == 0,
+                    "contract", walk, api, "legacy UID and GID come from one credential snapshot");
         if (api & 1) {
             // Darwin stat(2) specifies birth time only for 64-bit inodes,
             // with zero seconds and nanoseconds when it is unavailable.
@@ -253,6 +264,13 @@ static void metadata_contracts(int walk)
                             "birth", walk, api, fail ? "statx unavailable" : "birth bit absent");
             }
         }
+        real_uid = -2;
+        real_gid = INT32_MIN;
+        result = query(api, root_fd, "/target", 0, &out);
+        named_check(result == 0 && out.st_uid == UINT32_C(0xfffffffe) && out.st_gid == UINT32_C(0x80000000),
+                    "contract", walk, api, "legacy owner preserves unsigned Darwin IDs");
+        real_uid = 501;
+        real_gid = 20;
         memset(&out, 0, sizeof(out));
         result = query(api, root_fd, "/absolute", 0, &out);
         const struct stat* expected = (api == 2 || api == 3) ? &link_info : &native;

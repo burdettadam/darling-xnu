@@ -21,8 +21,8 @@ source object can change while its descriptor remains open.
 
 ## Compatibility and authority boundary
 
-The shared stat converters are unchanged: they still report the querying
-process's guest UID/GID. This patch does not establish trusted image origin,
+The shared stat converters read the querying process's real guest UID and
+GID from one credential snapshot. This fallback does not establish trusted image origin,
 guest ownership, an installation generation, access authority, a persistent
 object key, or a filesystem metadata format. It changes no backend or mount
 options. It does not implement the later common ownership/access/mutation
@@ -65,8 +65,8 @@ stored BSD flags.
 The driver compiles the complete current resolver and name-equivalence sources
 using their existing native `TEST` mode. It separately compiles the complete
 production stat/lstat/fstatat adapters, `common_at` and errno translation. The
-BSD-flags helper comes from the production header. It extracts the complete,
-unchanged stat conversion and flag-setting function bodies from `common.c`.
+BSD-flags helper comes from the production header. The driver extracts the
+owner helper, stat conversion and flag-setting functions from `common.c`.
 
 Host wrappers interleave operations after a resolver returns or after the native
 stat call, and can inject a native metadata `EIO`. Otherwise the metadata
@@ -82,7 +82,10 @@ therefore do not prove Darwin ABI layout, a running Process credential snapshot,
 character/block-device conversion, full guest execution or mounted OverlayFS
 behavior.
 
-The 353 checks cover:
+The 377 checks cover:
+
+- A single real UID/GID read for each conversion, including preservation
+  of high-bit IDs in both stat layouts.
 
 - Creation times for wide-inode queries on both resolver paths. Compare seconds
   and nanoseconds with Linux statx on the selected file. If the syscall is
