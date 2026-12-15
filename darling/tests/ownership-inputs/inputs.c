@@ -78,6 +78,10 @@ static void setup(int condition, const char* name)
 long linux_syscall(long a1, long a2, long a3, long a4, long a5, long a6, int nr)
 {
     switch (nr) {
+    case SYS_statx:
+        setup(a2 && !*(const char*)a2 && a3 == AT_EMPTY_PATH && a4 == STATX_BTIME,
+              "statx restricted to descriptor birth time");
+        break;
     case SYS_fstat:
     case SYS_newfstatat:
     case SYS_getxattr:
@@ -112,6 +116,13 @@ void stat_set_flags(struct stat* stat, unsigned int flags)
 {
     (void)stat;
     (void)flags;
+}
+
+void stat_set_birthtime64(darling_stat64_t* stat, long long seconds, unsigned int nanoseconds)
+{
+    (void)stat;
+    (void)seconds;
+    (void)nanoseconds;
 }
 
 void stat_set_flags64(darling_stat64_t* stat, unsigned int flags)

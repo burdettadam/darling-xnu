@@ -1,6 +1,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/fstat.h>
 
 #include <darling/emulation/conversion/stat/common.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/stat/birthtime.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/bsdflags.h>
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
@@ -24,6 +25,10 @@ static void bpf_fstat_fixup(int fd, struct linux_stat* lstat)
 	}
 }
 
+#if defined(__aarch64__) || defined(__arm64__)
+// Darwin arm64 has only the wide inode layout.
+#define native_fstat native_fstat64
+#else
 static long native_fstat(int fd, int state_fd, struct stat* stat)
 {
 	int ret;
@@ -46,6 +51,8 @@ static long native_fstat(int fd, int state_fd, struct stat* stat)
 	return 0;
 }
 
+#endif
+
 static long native_fstat64(int fd, int state_fd, darling_stat64_t* stat)
 {
 	int ret;
@@ -62,6 +69,9 @@ static long native_fstat64(int fd, int state_fd, darling_stat64_t* stat)
 
 	bpf_fstat_fixup(state_fd, &lstat);
 	stat_linux_to_bsd64(&lstat, stat);
+	struct darling_birthtime birth;
+	darling_birthtime_fd(fd, &birth);
+	stat_set_birthtime64(stat, birth.seconds, birth.nanoseconds);
 	if (darling_bsdflags_applies(lstat.st_mode))
 		stat_set_flags64(stat, darling_bsdflags_get_fd(fd));
 

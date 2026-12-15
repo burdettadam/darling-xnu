@@ -7,6 +7,7 @@
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/conversion/dirent/getdirentries.h>
 #include <darling/emulation/conversion/stat/common.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/stat/birthtime.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/fcntl/open.h>
 #include <darling/emulation/conversion/common_at.h>
@@ -164,21 +165,6 @@ static void attribute_pack_support(uint32_t* attributes)
 	attributes[8] = attributes[3] & (0x00000001 | 0x00000200 | 0x00000400);
 	attributes[9] = attributes[4] & 0x00000040;
 }
-
-// Fixed Linux statx UAPI layout. Only the result mask and birth time are used;
-// retain the complete 256-byte buffer for the kernel's other result fields.
-LINUX_ABI_BEGIN
-struct attribute_linux_statx {
-	uint32_t mask;
-	unsigned char before_birth[76];
-	int64_t birth_seconds;
-	uint32_t birth_nanoseconds;
-	uint32_t birth_reserved;
-	unsigned char remainder[160];
-};
-LINUX_ABI_END
-_Static_assert(sizeof(struct attribute_linux_statx) == 256, "Linux statx size");
-_Static_assert(offsetof(struct attribute_linux_statx, birth_seconds) == 80, "Linux statx birth offset");
 
 #ifdef __LP64__
 #define ATTR_TIMESPEC_SIZE 16
@@ -647,7 +633,7 @@ int bulk)
 	uint32_t mountStatus = 0;
 	uint32_t availableDir = DIR_SUPPORTED_ALL;
 	uint32_t availableCommon = COMMON_SUPPORTED;
-	struct attribute_linux_statx birthStat = {0};
+	struct darling_birthtime birthStat = {0};
 	uint32_t userAccess = 0;
 	uint32_t bsdFlags = 0;
 	uint64_t parentId = 0;
@@ -777,12 +763,7 @@ int bulk)
 	if (alist->commonattr & 0x00000200) {
 		// Creation time is not ctime. If statx or the backing filesystem cannot
 		// supply it, omit the returned bit (and retain only an invalid slot).
-#ifdef __NR_statx
-		rv = LINUX_SYSCALL(__NR_statx, fd, "", 0x1000, 0x0800, &birthStat); // AT_EMPTY_PATH
-#else
-		rv = -ENOSYS;
-#endif
-		if (rv < 0 || !(birthStat.mask & 0x0800))
+		if (!darling_birthtime_fd(fd, &birthStat))
 			availableCommon &= ~0x00000200U;
 	}
 
@@ -920,7 +901,7 @@ int bulk)
 			*((uint32_t*)next) = VT_HFS;
 		} else if (width->bit == 0x00000200) {
 			if (availableCommon & 0x00000200)
-				pack_time(next, birthStat.birth_seconds, birthStat.birth_nanoseconds);
+				pack_time(next, birthStat.seconds, birthStat.nanoseconds);
 		} else if (width->bit == 0x00000800) {
 			pack_time(next, fileStat.st_ctime, fileStat.st_ctime_nsec);
 		} else if (width->bit == 0x00000400) {

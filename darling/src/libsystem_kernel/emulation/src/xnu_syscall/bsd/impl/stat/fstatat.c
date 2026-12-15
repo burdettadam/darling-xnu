@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include <darling/emulation/conversion/stat/common.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/stat/birthtime.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/bsdflags.h>
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
@@ -22,7 +23,7 @@
 // pathname produced during compatibility expansion is never reopened after
 // vchroot_resolve has returned its descriptor.
 static int resolved_stat(int fd, const char* path, int flag,
-		struct linux_stat* lstat, unsigned int* bsd_flags)
+		struct linux_stat* lstat, unsigned int* bsd_flags, struct darling_birthtime* birth)
 {
 	int ret;
 	int linux_flags;
@@ -55,8 +56,11 @@ static int resolved_stat(int fd, const char* path, int flag,
 #else
 	ret = LINUX_SYSCALL(__NR_fstat, object_fd, lstat);
 #endif
-	if (ret == 0)
+	if (ret == 0) {
 		*bsd_flags = darling_bsdflags_applies(lstat->st_mode) ? darling_bsdflags_get_fd(object_fd) : 0;
+		if (birth)
+			darling_birthtime_fd(object_fd, birth);
+	}
 	LINUX_SYSCALL(__NR_close, object_fd);
 
 	if (ret < 0)
@@ -64,11 +68,15 @@ static int resolved_stat(int fd, const char* path, int flag,
 	return 0;
 }
 
+#if defined(__aarch64__) || defined(__arm64__)
+// Darwin arm64 has only the wide inode layout.
+#define native_fstatat native_fstatat64
+#else
 static long native_fstatat(int fd, const char* path, struct stat* stat, int flag)
 {
 	struct linux_stat lstat;
 	unsigned int bsd_flags;
-	int ret = resolved_stat(fd, path, flag, &lstat, &bsd_flags);
+	int ret = resolved_stat(fd, path, flag, &lstat, &bsd_flags, NULL);
 	if (ret < 0)
 		return ret;
 	stat_linux_to_bsd(&lstat, stat);
@@ -76,14 +84,18 @@ static long native_fstatat(int fd, const char* path, struct stat* stat, int flag
 	return 0;
 }
 
+#endif
+
 static long native_fstatat64(int fd, const char* path, darling_stat64_t* stat, int flag)
 {
 	struct linux_stat lstat;
 	unsigned int bsd_flags;
-	int ret = resolved_stat(fd, path, flag, &lstat, &bsd_flags);
+	struct darling_birthtime birth;
+	int ret = resolved_stat(fd, path, flag, &lstat, &bsd_flags, &birth);
 	if (ret < 0)
 		return ret;
 	stat_linux_to_bsd64(&lstat, stat);
+	stat_set_birthtime64(stat, birth.seconds, birth.nanoseconds);
 	stat_set_flags64(stat, bsd_flags);
 	return 0;
 }

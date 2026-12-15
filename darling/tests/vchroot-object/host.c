@@ -34,6 +34,7 @@ static char prefix[4096], outside[4096], victim[4096], retired[4096];
 static int root_fd, outside_fd, original_fd, last_bound_fd = -1;
 static int close_calls, xattr_calls, metadata_error, reuse_on_close, reuse_fd = -1;
 static int path_fd_xattr_errors, held_xattr_reads;
+static int birth_error, birth_missing;
 static int action_stage, unlink_action, action_count;
 static void* thread_wd;
 static const uint32_t first_flags = 0x8000, second_flags = 2;
@@ -112,13 +113,24 @@ int observed_resolve(struct vchroot_expand_args* args, unsigned int flags)
 }
 
 /* This is the production raw-syscall ABI. Calls reach the real native kernel;
- * the fixture can interleave replacement after metadata, or inject one EIO.
+ * the fixture can schedule replacement and simulate missing birth metadata or EIO.
  * Resolver TEST mode issues its own unmodified native syscalls. */
 long linux_syscall(long a1, long a2, long a3, long a4, long a5, long a6, int number)
 {
     int metadata = number == SYS_fstat || number == SYS_newfstatat || number == SYS_lstat;
     int attribute = number == SYS_getxattr || number == SYS_lgetxattr || number == SYS_fgetxattr;
-    if (!metadata && !attribute && number != SYS_close) {
+    if (number == SYS_statx) {
+        require(a1 == last_bound_fd && a2 && !*(const char*)a2 && a3 == AT_EMPTY_PATH &&
+                a4 == STATX_BTIME, "birth time uses the selected descriptor");
+        if (birth_error)
+            return -ENOSYS;
+        if (birth_missing) {
+            struct statx* st = (struct statx*)a5;
+            memset(st, 0xa5, sizeof(*st));
+            st->stx_mask = 0;
+            return 0;
+        }
+    } else if (!metadata && !attribute && number != SYS_close) {
         fprintf(stderr, "FAIL: unexpected adapter syscall %d\n", number);
         ++failures;
         return -ENOSYS;
@@ -212,13 +224,35 @@ static void metadata_contracts(int walk)
     struct stat native, link_info, outside_info;
     require(stat(target, &native) == 0 && lstat(link_path, &link_info) == 0 &&
             fstatat(outside_fd, "target", &outside_info, 0) == 0, "native expected metadata");
+    struct statx birth = {0};
+    require(statx(root_fd, "target", 0, STATX_BTIME, &birth) == 0 || errno == ENOSYS,
+            "native birth-time reference");
     for (int api = 0; api < 6; ++api) {
         struct vch_guest_stat out;
-        memset(&out, 0, sizeof(out));
+        memset(&out, 0xa5, sizeof(out));
         set_thread_directory(root_fd);
         long result = query(api, root_fd, "/target", 0, &out);
         named_check(result == 0 && same_metadata(&out, &native) && out.st_flags == first_flags,
                     "contract", walk, api, "regular metadata, flags and existing guest owner conversion");
+        if (api & 1) {
+            // Darwin stat(2) specifies birth time only for 64-bit inodes,
+            // with zero seconds and nanoseconds when it is unavailable.
+            int available = (birth.stx_mask & STATX_BTIME) != 0;
+            named_check(result == 0 &&
+                        out.st_birthtimespec.tv_sec == (available ? birth.stx_btime.tv_sec : 0) &&
+                        out.st_birthtimespec.tv_nsec == (available ? birth.stx_btime.tv_nsec : 0),
+                        "birth", walk, api, "matches native creation time");
+            for (int fail = 0; fail < 2; ++fail) {
+                memset(&out, 0xa5, sizeof(out));
+                birth_missing = !fail;
+                birth_error = fail;
+                result = query(api, root_fd, "/target", 0, &out);
+                birth_missing = birth_error = 0;
+                named_check(result == 0 && same_metadata(&out, &native) &&
+                            out.st_birthtimespec.tv_sec == 0 && out.st_birthtimespec.tv_nsec == 0,
+                            "birth", walk, api, fail ? "statx unavailable" : "birth bit absent");
+            }
+        }
         memset(&out, 0, sizeof(out));
         result = query(api, root_fd, "/absolute", 0, &out);
         const struct stat* expected = (api == 2 || api == 3) ? &link_info : &native;

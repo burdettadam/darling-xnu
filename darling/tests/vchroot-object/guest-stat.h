@@ -12,7 +12,7 @@
     uint32_t st_mode, st_uid, st_gid; \
     uint64_t st_rdev; \
     int64_t st_size, st_blksize, st_blocks; \
-    struct timespec st_atimespec, st_mtimespec, st_ctimespec; \
+    struct timespec st_atimespec, st_mtimespec, st_ctimespec, st_birthtimespec; \
     uint32_t st_flags
 
 struct vch_guest_stat { VCHROOT_OBJECT_STAT_FIELDS; };

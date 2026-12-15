@@ -82,7 +82,12 @@ therefore do not prove Darwin ABI layout, a running Process credential snapshot,
 character/block-device conversion, full guest execution or mounted OverlayFS
 behavior.
 
-The 335 checks cover:
+The 353 checks cover:
+
+- Creation times for wide-inode queries on both resolver paths. Compare seconds
+  and nanoseconds with Linux statx on the selected file. If the syscall is
+  unavailable or the result lacks STATX_BTIME, require zero in both fields
+  as specified by [Darwin stat(2)](../../../bsd/man/man2/stat.2).
 
 - Both admitted native fast resolution and the forced compatibility walk,
   through all six metadata entry points.

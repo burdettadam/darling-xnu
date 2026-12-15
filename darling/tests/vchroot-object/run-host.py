@@ -120,6 +120,8 @@ static unsigned long long dev_linux_to_bsd(unsigned long long value) { return va
 '''
         converter += "\n".join(function(conversion, name) for name in (
             "stat_linux_to_bsd", "stat_linux_to_bsd64", "stat_set_flags", "stat_set_flags64"))
+        if "void stat_set_birthtime64(" in conversion:
+            converter += function(conversion, "stat_set_birthtime64")
         (work / "conversion.c").write_text(converter)
         compiler = shlex.split(args.cc)
         flags = ["-D_GNU_SOURCE", "-std=gnu11", "-Wall", "-Wextra", "-g", "-O1",
