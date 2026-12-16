@@ -90,3 +90,10 @@ against a native reference to the original object, rather than supplying a
 mock metadata implementation. Native `EIO` and descriptor-allocation failures
 are injected only at their named boundaries. These controls do not execute
 volume services, guest Process snapshots, Mach-O dispatch or mounted overlays.
+
+In the selected read-only profile, `ATTR_FILE_LINKCOUNT` comes from the
+same checked stat record as ownership and file ID. The public
+[`getattrlist(2)` contract](../../../bsd/man/man2/getattrlist.2) defines
+this as the file's `st_nlink`. The packing test uses a count of two and
+checks both path and descriptor results. A request that also needs a native
+resource fork must still fail without touching the output.

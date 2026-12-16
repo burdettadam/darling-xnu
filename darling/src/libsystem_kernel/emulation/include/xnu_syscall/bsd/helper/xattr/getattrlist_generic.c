@@ -78,7 +78,7 @@ struct darling_attribute_status;
 #define DIR_SUPPORTED (ATTR_DIR_ENTRYCOUNT)
 #define DIR_SUPPORTED_ALL (DIR_SUPPORTED | 0x00000001 | 0x00000004)
 #define FILE_SUPPORTED (ATTR_FILE_RSRCLENGTH | ATTR_FILE_RSRCALLOCSIZE)
-#define FILE_SUPPORTED_ALL (FILE_SUPPORTED | 0x00000001 | ATTR_FILE_TOTALSIZE | ATTR_FILE_ALLOCSIZE | \
+#define FILE_SUPPORTED_ALL (FILE_SUPPORTED | ATTR_FILE_LINKCOUNT | ATTR_FILE_TOTALSIZE | ATTR_FILE_ALLOCSIZE | \
 	ATTR_FILE_IOBLOCKSIZE | 0x00000200 | 0x00000400)
 #define FORK_SUPPORTED 0
 #define EXTENDED_SUPPORTED (0x00000040)
@@ -86,6 +86,7 @@ struct darling_attribute_status;
 #define ATTR_CMN_NAME 0x00000001
 #define ATTR_CMN_OBJTYPE 0x00000008
 #define ATTR_CMN_FNDRINFO 0x4000
+#define ATTR_FILE_LINKCOUNT 0x00000001U
 #define ATTR_FILE_TOTALSIZE 0x00000002
 #define ATTR_FILE_ALLOCSIZE 0x00000004
 #define ATTR_FILE_IOBLOCKSIZE 0x00000008
@@ -659,7 +660,8 @@ int bulk)
 #if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
 	if (recorded) {
 		fileStat = (struct linux_stat){ .st_dev = recorded->device, .st_ino = recorded->inode,
-			.st_mode = recorded->mode, .st_uid = recorded->uid, .st_gid = recorded->gid };
+			.st_mode = recorded->mode, .st_uid = recorded->uid, .st_gid = recorded->gid,
+			.st_nlink = recorded->links };
 		bsdFlags = recorded->flags;
 	} else
 #endif
@@ -680,7 +682,8 @@ int bulk)
 #if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
 	if (recorded) {
 		// Never supplement a selected object with backing-file observations.
-		if ((alist->commonattr & ~RECORDED_COMMON) || alist->dirattr || alist->fileattr ||
+		if ((alist->commonattr & ~RECORDED_COMMON) || alist->dirattr ||
+			(alist->fileattr & ~ATTR_FILE_LINKCOUNT) ||
 			alist->forkattr || alist->volattr ||
 			(options & ~(unsigned long)(FSOPT_NOFOLLOW | FSOPT_REPORT_FULLSIZE |
 				FSOPT_PACK_INVAL_ATTRS | FSOPT_ATTR_CMN_EXTENDED)))
@@ -1035,7 +1038,7 @@ pack:
 	for (const struct attr_width* width = file_attr_widths; width->bit != 0; ++width) {
 		if (!(packedFile & width->bit))
 			continue;
-		if (width->bit == 0x00000001) {
+		if (width->bit == ATTR_FILE_LINKCOUNT) {
 			*((uint32_t*)next) = fileStat.st_nlink;
 		} else if (width->bit == ATTR_FILE_TOTALSIZE) {
 			// the size of all the forks: the data fork and the resource fork

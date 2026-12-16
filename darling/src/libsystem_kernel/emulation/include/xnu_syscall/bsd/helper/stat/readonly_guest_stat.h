@@ -103,7 +103,7 @@ struct darling_attribute_status {
 	int managed;
 	int32_t device;
 	uint64_t inode;
-	uint32_t uid, gid, mode, flags;
+	uint32_t uid, gid, mode, flags, links;
 };
 int darling_readonly_attribute_status(int fd, int by_path, const char* path,
 	int at_flags, struct darling_attribute_status* output);

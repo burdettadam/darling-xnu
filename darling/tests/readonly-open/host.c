@@ -1088,7 +1088,8 @@ static void directory_controls(void)
     check(darling_readonly_attribute_status(directory, 0, NULL, 0, &attributes) == 0 &&
         attributes.managed && attributes.device == wide.st_dev && attributes.inode == wide.st_ino &&
         attributes.uid == wide.st_uid && attributes.gid == wide.st_gid && attributes.mode == wide.st_mode &&
-        attributes.flags == wide.st_flags, "directory attributes and fstat use the same recorded fields");
+        attributes.flags == wide.st_flags && attributes.links == wide.st_nlink,
+        "directory attributes and fstat use the same recorded fields");
     char path[1024];
     const int queries[] = { F_GETPATH, F_GETPATH_NOFIRMLINK };
     unsigned paths = native_path_calls;
@@ -1131,7 +1132,7 @@ static void directory_controls(void)
     check(darling_readonly_attribute_status(alias, 1, "child", BSD_AT_SYMLINK_NOFOLLOW, &attributes) == 0 &&
         node_anchor == alias && final_policy == DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN &&
         attributes.managed && attributes.inode == wide.st_ino && attributes.mode == wide.st_mode &&
-        attributes.uid == wide.st_uid && attributes.gid == wide.st_gid,
+        attributes.uid == wide.st_uid && attributes.gid == wide.st_gid && attributes.links == wide.st_nlink,
         "relative attributes use the fstatat anchor, link policy and guest ownership");
     check(darling_readonly_attribute_status(alias, 1, "", 0, &attributes) == -ENOENT &&
         darling_readonly_attribute_status(-1, 0, NULL, 0, &attributes) == -EBADF,

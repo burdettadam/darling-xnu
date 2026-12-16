@@ -502,7 +502,7 @@ int darling_readonly_attribute_status(int fd, int by_path, const char* path, int
     if (by_path ? !path || strcmp(path, "/recorded") : path || fd != 12345)
         return -EBADF;
     seen_flags = flags;
-    *output = (struct darling_attribute_status){1, 301, 0x100000002ULL, 701, 702, 0100751, 16};
+    *output = (struct darling_attribute_status){1, 301, 0x100000002ULL, 701, 702, 0100751, 16, 2};
     return 0;
 }
 long darling_copyin_counted(void* out, const void* in, size_t count)
@@ -547,6 +547,20 @@ static void recorded_attributes(void)
     object_check(fgetattrlist(12345, &list, data, sizeof(data), 0) == -1 &&
         errno == EFAULT && data[0] == 42, "failed request capture preserves output");
     copy_error = 0;
+    list.commonattr = ATTR_CMN_OWNERID | ATTR_CMN_GRPID;
+    list.fileattr = ATTR_FILE_LINKCOUNT;
+    uint32_t links[] = {16, 701, 702, 2};
+    object_check(getattrlist("/recorded", &list, data, sizeof(data), 0) == 0 &&
+        !memcmp(data, links, sizeof(links)), "recorded pathname packs link count after ownership");
+    list.commonattr = ATTR_CMN_RETURNED_ATTRS;
+    uint32_t returned_links[] = {28, ATTR_CMN_RETURNED_ATTRS, 0, 0, ATTR_FILE_LINKCOUNT, 0, 2};
+    object_check(fgetattrlist(12345, &list, data, sizeof(data), 0) == 0 &&
+        !memcmp(data, returned_links, sizeof(returned_links)), "recorded descriptor returns the link count bit and value");
+    list.fileattr |= ATTR_FILE_RSRCLENGTH;
+    data[0] = 42;
+    object_check(fgetattrlist(12345, &list, data, sizeof(data), 0) == -1 &&
+        errno == 45 && data[0] == 42, "recorded links cannot mix in a native resource fork");
+    list.fileattr = 0;
     list.commonattr = ATTR_CMN_NAME | ATTR_CMN_OWNERID;
     object_check(getattrlist("/recorded", &list, data, sizeof(data), 0) == -1 &&
         errno == 45 /* Darwin ENOTSUP */ && data[0] == 42, "no backing name mixed with recorded owner");

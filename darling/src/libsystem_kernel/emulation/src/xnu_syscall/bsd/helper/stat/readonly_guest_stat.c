@@ -325,7 +325,7 @@ int darling_readonly_attribute_status(int fd, int by_path, const char* path,
 	if (error)
 		return error;
 	*output = (struct darling_attribute_status){1, st.st_dev, st.st_ino,
-		st.st_uid, st.st_gid, st.st_mode, st.st_flags};
+		st.st_uid, st.st_gid, st.st_mode, st.st_flags, st.st_nlink};
 	return 0;
 }
 #endif
