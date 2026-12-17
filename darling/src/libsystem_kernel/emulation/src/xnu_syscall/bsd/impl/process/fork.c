@@ -1,6 +1,9 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/process/fork.h>
 
 #include <_libkernel_init.h>
+#if defined(DARLING_TEST_SELECTED_FORK_CHANNELS) && !defined(DARLING_TEST_SELECTED_FORK_BINDING_READY)
+#error Selected fork channels require completed Server child binding
+#endif
 #ifdef DARLING_TEST_SELECTED_FORK_CHANNELS
 #include <stdlib.h>
 #include <fcntl.h>

@@ -15,6 +15,10 @@ def main():
     checkout = Path(__file__).resolve().parents[3]
     wrapper = (checkout / 'darling/src/libsystem_kernel/emulation/src/linux_premigration/elfcalls_wrapper.c').read_text()
     fork = (checkout / 'darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/fork.c').read_text()
+    cmake = (checkout / 'darling/src/libsystem_kernel/emulation/CMakeLists.txt').read_text()
+    if ('#if defined(DARLING_TEST_SELECTED_FORK_CHANNELS) && !defined(DARLING_TEST_SELECTED_FORK_BINDING_READY)' not in fork or
+            'if(DARLING_TEST_SELECTED_FORK_CHANNELS AND NOT DARLING_SELECTED_FORK_BINDING_READY)' not in cmake):
+        raise ValueError('selected route lacks build admission guard')
     start = wrapper.index('const struct elf_calls* native_fork_operations(void)')
     accessor = wrapper[start:wrapper.index('\n}', start) + 2]
     selected_accessor = ''
