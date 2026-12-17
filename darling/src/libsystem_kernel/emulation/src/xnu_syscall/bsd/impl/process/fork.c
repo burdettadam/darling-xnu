@@ -123,20 +123,28 @@ long sys_fork(void)
 	int reservation_fd = -1;
 	if (selected) {
 		loader = native_selected_fork_operations();
-		if (!loader)
+		if (!loader) {
+			__simple_printf("Selected fork refused: loader operations unavailable\n");
 			return errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+		}
 		ret = ELFCALL(loader, selected_fork_channels)(selected_fds);
-		if (ret < 0) return errno_linux_to_bsd(ret);
+		if (ret < 0) {
+			__simple_printf("Selected fork refused: loader channels error=%d\n", ret);
+			return errno_linux_to_bsd(ret);
+		}
 		if (selected_fds[0] == selected_fds[1] ||
 			selected_child_endpoint(selected_fds[0]) < 0 ||
 			selected_child_endpoint(selected_fds[1]) < 0) {
 			for (int index = 0; index < 2; ++index)
 				if (selected_fds[index] >= 0 && (index == 0 || selected_fds[index] != selected_fds[0]))
 					close_internal(selected_fds[index]);
+			__simple_printf("Selected fork refused: channel descriptors invalid\n");
 			return errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
 		}
 		ret = dserver_rpc_fork_prepare_selected(selected_fds[0], selected_fds[1],
 				&operation, &reservation_fd);
+		if (ret < 0)
+			__simple_printf("Selected fork refused: Server prepare error=%d\n", ret);
 		close_internal(selected_fds[0]);
 		close_internal(selected_fds[1]);
 	} else
