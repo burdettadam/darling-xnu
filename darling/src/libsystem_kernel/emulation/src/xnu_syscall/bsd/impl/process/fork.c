@@ -122,7 +122,14 @@ long sys_fork(void)
 		}
 
 		int dummy_stack_variable;
-		if (dserver_rpc_checkin(true, forker_pid, &dummy_stack_variable, newReadFd) < 0) {
+		int checkin = dserver_rpc_checkin(true, forker_pid, &dummy_stack_variable, newReadFd);
+		if (checkin == -LINUX_ESRCH) {
+			// Registration was refused. The normal abort path uses guest signal
+			// RPCs, which require a registered task. Exit the native child directly.
+			LINUX_SYSCALL1(__NR_exit_group, 127);
+			__builtin_trap();
+		}
+		if (checkin < 0) {
 			// we can't do ANYTHING if darlingserver fails to acknowledge us
 			__simple_printf("Failed to checkin with darlingserver after fork\n");
 			__simple_abort();
