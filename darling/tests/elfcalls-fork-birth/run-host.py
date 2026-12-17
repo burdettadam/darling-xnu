@@ -23,7 +23,7 @@ def main():
     accessor = wrapper[start:wrapper.index('\n}', start) + 2]
     selected_endpoint = ''
     if args.selected:
-        start = fork.index('static int selected_child_endpoint(const char* name)')
+        start = fork.index('static int selected_child_endpoint(int fd)')
         selected_endpoint = fork[start:fork.index('\n}', start) + 2]
     start = fork.rindex('#ifdef DARLING_TEST_FORK_BIRTH')
     end = fork.index('#endif', start) + len('#endif')

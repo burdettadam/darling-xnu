@@ -5,7 +5,6 @@
 #error Selected fork channels require completed Server child binding
 #endif
 #ifdef DARLING_TEST_SELECTED_FORK_CHANNELS
-#include <stdlib.h>
 #include <fcntl.h>
 #include <sys/socket.h>
 #endif
@@ -43,14 +42,9 @@
 extern _libkernel_functions_t _libkernel_functions;
 
 #ifdef DARLING_TEST_SELECTED_FORK_CHANNELS
-static int selected_child_endpoint(const char* name)
+static int selected_child_endpoint(int fd)
 {
-	const char* text = getenv(name);
-	if (!text || !*text) return -1;
-	char* end;
-	long value = strtol(text, &end, 10);
-	if (*end || value < 0 || value > 0x7fffffff) return -1;
-	int fd = (int)value, type = 0;
+	int type = 0;
 	socklen_t length = sizeof(type);
 	if (fcntl(fd, F_GETFD) < 0 ||
 			getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) < 0 ||
@@ -125,19 +119,26 @@ long sys_fork(void)
 	int parent_channel = -1;
 #ifdef DARLING_TEST_SELECTED_FORK_CHANNELS
 	int selected = route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
-	int initial_child_fd = -1, replacement_child_fd = -1;
+	int selected_fds[2] = {-1, -1};
 	int reservation_fd = -1;
 	if (selected) {
-		initial_child_fd = selected_child_endpoint("DARLING_SELECTED_FORK_INITIAL_MEMORY_OWNER_FD");
-		replacement_child_fd = selected_child_endpoint("DARLING_SELECTED_FORK_REPLACEMENT_MEMORY_OWNER_FD");
-		if (initial_child_fd < 0 || replacement_child_fd < 0 || initial_child_fd == replacement_child_fd)
+		loader = native_selected_fork_operations();
+		if (!loader)
 			return errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
-		ret = dserver_rpc_fork_prepare_selected(initial_child_fd, replacement_child_fd,
+		ret = ELFCALL(loader, selected_fork_channels)(selected_fds);
+		if (ret < 0) return errno_linux_to_bsd(ret);
+		if (selected_fds[0] == selected_fds[1] ||
+			selected_child_endpoint(selected_fds[0]) < 0 ||
+			selected_child_endpoint(selected_fds[1]) < 0) {
+			for (int index = 0; index < 2; ++index)
+				if (selected_fds[index] >= 0 && (index == 0 || selected_fds[index] != selected_fds[0]))
+					close_internal(selected_fds[index]);
+			return errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+		}
+		ret = dserver_rpc_fork_prepare_selected(selected_fds[0], selected_fds[1],
 				&operation, &reservation_fd);
-		unsetenv("DARLING_SELECTED_FORK_INITIAL_MEMORY_OWNER_FD");
-		unsetenv("DARLING_SELECTED_FORK_REPLACEMENT_MEMORY_OWNER_FD");
-		close_internal(initial_child_fd);
-		close_internal(replacement_child_fd);
+		close_internal(selected_fds[0]);
+		close_internal(selected_fds[1]);
 	} else
 #endif
 	ret = dserver_rpc_fork_prepare(&operation);

@@ -22,6 +22,9 @@ int native_fork(void);
 #error "Ordinary fork operations require the matching mldr child handle callbacks"
 #endif
 const struct elf_calls* native_fork_operations(void);
+#ifdef DARLING_TEST_SELECTED_FORK_CHANNELS
+const struct elf_calls* native_selected_fork_operations(void);
+#endif
 #endif
 #if defined(__aarch64__)
 bool __darling_guest_arm64_hwcaps(uint64_t caps[2]);
