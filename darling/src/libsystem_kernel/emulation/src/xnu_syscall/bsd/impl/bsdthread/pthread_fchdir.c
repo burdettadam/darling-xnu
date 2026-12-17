@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 #include <sys/fcntl.h>
+#include <sys/errno.h>
 
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
@@ -9,7 +10,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/fcntl.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
-#include <darling/emulation/xnu_syscall/bsd/impl/unistd/dup.h>
+#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/common/bsdthread/per_thread_wd.h>
 
 #if defined(DARLING_TEST_CWD_DISPATCH) && !defined(VARIANT_DYLD)
@@ -19,22 +20,36 @@
 
 static long native_pthread_fchdir(int newfd)
 {
-	int fd = get_perthread_wd();
-
-	if (fd != LINUX_AT_FDCWD)
-		close_internal(fd);
-
+	int oldfd = get_perthread_wd();
 	if (newfd == -1)
-		newfd = LINUX_AT_FDCWD; // return to per-process wd
+	{
+		if (oldfd == LINUX_AT_FDCWD)
+			return -EBADF;
+		newfd = LINUX_AT_FDCWD;
+	}
 	else
 	{
-		newfd = sys_dup(newfd);
+		// Retain the exact descriptor before checking it. A failed replacement
+		// must leave the current thread directory and its descriptor intact.
+		newfd = sys_fcntl_nocancel(newfd, F_DUPFD_CLOEXEC, 0);
 		if (newfd < 0)
 			return newfd;
-		sys_fcntl_nocancel(newfd, F_SETFD, FD_CLOEXEC);
+
+		// A relative lookup of "." requires a directory. Use the same Linux
+		// faccessat2 ABI as faccessat.c with X_OK and AT_EACCESS, without
+		// reconstructing the directory's path or changing the process cwd.
+		int result = LINUX_SYSCALL(439, newfd, ".", 1, 0x200);
+		if (result < 0)
+		{
+			sys_close_nocancel(newfd);
+			return result == -38 /* Linux ENOSYS */ ? -ENOTSUP : errno_linux_to_bsd(result);
+		}
 	}
 
 	set_perthread_wd(newfd);
+	// A stale slot may have been reused for the new duplicate.
+	if (oldfd != LINUX_AT_FDCWD && oldfd != newfd)
+		close_internal(oldfd);
 	return 0;
 }
 

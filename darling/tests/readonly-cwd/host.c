@@ -72,10 +72,15 @@ int darling_readonly_native_path(void)
 	return operation_error ? operation_error :
 		(route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE ? 0 : -EOPNOTSUPP);
 }
+static int search_error, failed_close;
 long linux_syscall(long a, long b, long c, long d, long e, long f, int number)
 {
 	(void)b; (void)c; (void)d; (void)e; (void)f;
 	++native_calls;
+	if (number == SYS_faccessat2) {
+		if (a != 88 || strcmp((const char*)b, ".") || c != X_OK || d != AT_EACCESS) abort();
+		return -search_error;
+	}
 	if (number == SYS_chdir) {
 		const char* path = (const char*)a;
 		size_t length = strlen(path);
@@ -92,12 +97,12 @@ long sys_open_nocancel(const char* path, int flags, unsigned int mode)
 	if (strcmp(path, expected)) abort();
 	return 77;
 }
-long sys_dup(int fd) { return fd + 1; }
 long sys_fcntl_nocancel(int fd, int command, long argument)
 {
-	(void)fd; (void)command; (void)argument;
-	return 0;
+	if (command != F_DUPFD_CLOEXEC || argument) abort();
+	return fd < 0 ? -EBADF : 88;
 }
+long sys_close_nocancel(int fd) { if (fd != 88) abort(); ++failed_close; return 0; }
 long close_internal(int fd) { (void)fd; ++closes; return 0; }
 
 int main(int argc, char** argv)
@@ -171,8 +176,26 @@ int main(int argc, char** argv)
 		"Native fchdir preserves native operation behavior");
 	check(sys_pthread_chdir(expected) == 0 && get_perthread_wd() == 77 && native_opens == 1,
 		"Native thread cwd preserves existing descriptor-backed state");
+	check(sys_pthread_fchdir(-2) == -EBADF && get_perthread_wd() == 77 && !closes && !failed_close,
+		"invalid descriptor preserves the old directory");
+	search_error = ENOTDIR;
+	check(sys_pthread_fchdir(5) == errno_linux_to_bsd(-ENOTDIR) && get_perthread_wd() == 77 &&
+		!closes && failed_close == 1, "non-directory releases only the failed duplicate");
+	search_error = EACCES;
+	check(sys_pthread_fchdir(5) == errno_linux_to_bsd(-EACCES) && get_perthread_wd() == 77 &&
+		!closes && failed_close == 2, "denied search preserves the old directory");
+	search_error = 0;
 	check(sys_pthread_fchdir(-1) == 0 && get_perthread_wd() == LINUX_AT_FDCWD && closes == 1,
 		"Native thread clear closes its native reference");
+	check(sys_pthread_fchdir(-1) == -EBADF && closes == 1, "clearing an absent override fails");
+	check(sys_pthread_fchdir(5) == 0 && get_perthread_wd() == 88 &&
+		sys_pthread_fchdir(-1) == 0 && closes == 2, "valid retained directory can be cleared");
+	// The old private number was released outside the cwd wrapper. The
+	// duplicate can reclaim it and must not be closed as the retired cwd.
+	set_perthread_wd(88);
+	check(sys_pthread_fchdir(5) == 0 && get_perthread_wd() == 88 && closes == 2,
+		"reused descriptor number keeps the newly retained directory open");
+	check(sys_pthread_fchdir(-1) == 0 && closes == 3, "reused directory closes once on reset");
 	struct vchroot_expand_args allowed = {0};
 	allowed.dfd = LINUX_AT_FDCWD;
 	strcpy(allowed.path, "/private");
