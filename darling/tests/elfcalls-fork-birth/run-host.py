@@ -21,11 +21,8 @@ def main():
         raise ValueError('selected route lacks build admission guard')
     start = wrapper.index('const struct elf_calls* native_fork_operations(void)')
     accessor = wrapper[start:wrapper.index('\n}', start) + 2]
-    selected_accessor = ''
     selected_endpoint = ''
     if args.selected:
-        start = wrapper.index('int native_fork_resource_operations(void)')
-        selected_accessor = wrapper[start:wrapper.index('\n}', start) + 2]
         start = fork.index('static int selected_child_endpoint(const char* name)')
         selected_endpoint = fork[start:fork.index('\n}', start) + 2]
     start = fork.rindex('#ifdef DARLING_TEST_FORK_BIRTH')
@@ -50,7 +47,6 @@ def main():
     with tempfile.TemporaryDirectory(prefix='darling-fork-birth-') as temporary:
         work = Path(temporary)
         (work / 'accessor.inc').write_text(accessor + '\n')
-        (work / 'selected-accessor.inc').write_text(selected_accessor + '\n')
         (work / 'selected-endpoint.inc').write_text(selected_endpoint + '\n')
         (work / 'parent.inc').write_text(parent + '\n')
         (work / 'route.inc').write_text(route + '\n')
@@ -77,8 +73,6 @@ def main():
         if result or not args.selected:
             return result
         selected = [args.cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror',
-                    '-I' + str(args.root.resolve() / 'src/startup/mldr/elfcalls'),
-                    '-DACCESSOR_INC="' + str(work / 'selected-accessor.inc') + '"',
                     '-DENDPOINT_INC="' + str(work / 'selected-endpoint.inc') + '"',
                     str(Path(__file__).with_name('selected-host.c')), '-o', str(work / 'selected-test')]
         subprocess.run(selected, check=True, timeout=30)

@@ -126,24 +126,32 @@ long sys_fork(void)
 #ifdef DARLING_TEST_SELECTED_FORK_CHANNELS
 	int selected = route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
 	int initial_child_fd = -1, replacement_child_fd = -1;
+	int reservation_fd = -1;
 	if (selected) {
 		initial_child_fd = selected_child_endpoint("DARLING_SELECTED_FORK_INITIAL_MEMORY_OWNER_FD");
 		replacement_child_fd = selected_child_endpoint("DARLING_SELECTED_FORK_REPLACEMENT_MEMORY_OWNER_FD");
-		if (initial_child_fd < 0 || replacement_child_fd < 0 || initial_child_fd == replacement_child_fd ||
-				!native_fork_resource_operations())
+		if (initial_child_fd < 0 || replacement_child_fd < 0 || initial_child_fd == replacement_child_fd)
 			return errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
-		ret = dserver_rpc_fork_prepare_selected(initial_child_fd, replacement_child_fd, &operation);
+		ret = dserver_rpc_fork_prepare_selected(initial_child_fd, replacement_child_fd,
+				&operation, &reservation_fd);
 		unsetenv("DARLING_SELECTED_FORK_INITIAL_MEMORY_OWNER_FD");
 		unsetenv("DARLING_SELECTED_FORK_REPLACEMENT_MEMORY_OWNER_FD");
-		if (ret) {
-			close_internal(initial_child_fd);
-			close_internal(replacement_child_fd);
-		}
+		close_internal(initial_child_fd);
+		close_internal(replacement_child_fd);
 	} else
 #endif
 	ret = dserver_rpc_fork_prepare(&operation);
-	if (ret || !operation)
+	if (ret || !operation
+#ifdef DARLING_TEST_SELECTED_FORK_CHANNELS
+			|| (selected && reservation_fd < 0)
+#endif
+			) {
+#ifdef DARLING_TEST_SELECTED_FORK_CHANNELS
+		if (selected && reservation_fd >= 0) close_internal(reservation_fd);
+		if (selected && operation) dserver_rpc_fork_cancel(operation);
+#endif
 		return errno_linux_to_bsd(ret < 0 ? ret : -LINUX_EPROTO);
+	}
 #endif
 	psynch_inproc_prefork(&psynch_sigmask);
 
@@ -154,16 +162,16 @@ long sys_fork(void)
 	// the cached thread ID). The child code below and the RPC socket refresh
 	// in the loader both use the host allocator.
 #ifdef ORDINARY_FORK_OPERATIONS
-	ret =
-#ifdef DARLING_TEST_SELECTED_FORK_CHANNELS
-		selected ? ELFCALL(loader, native_fork_with_child_resources)(&parent_channel, initial_child_fd, replacement_child_fd) :
-#endif
-		ELFCALL(loader, native_fork_with_child_handle)(&parent_channel);
+	ret = ELFCALL(loader, native_fork_with_child_handle)(&parent_channel);
 #else
 	ret = native_fork();
 #endif
 	if (ret != 0)
 		psynch_inproc_postfork_parent(&psynch_sigmask);
+#ifdef DARLING_TEST_SELECTED_FORK_CHANNELS
+	if (selected && ret != 0)
+		close_internal(reservation_fd);
+#endif
 
 	if (ret < 0) {
 #ifdef ORDINARY_FORK_OPERATIONS
@@ -219,8 +227,16 @@ long sys_fork(void)
 
 		int dummy_stack_variable;
 #ifdef ORDINARY_FORK_OPERATIONS
-		int checkin = dserver_rpc_fork_checkin(forker_pid, operation,
+		int checkin =
+#ifdef DARLING_TEST_SELECTED_FORK_CHANNELS
+			selected ? dserver_rpc_fork_checkin_selected(forker_pid, operation, reservation_fd,
+				(uint64_t)(uintptr_t)&dummy_stack_variable, newReadFd) :
+#endif
+			dserver_rpc_fork_checkin(forker_pid, operation,
 				(uint64_t)(uintptr_t)&dummy_stack_variable, newReadFd);
+#ifdef DARLING_TEST_SELECTED_FORK_CHANNELS
+		if (selected) close_internal(reservation_fd);
+#endif
 		if (checkin != 0) {
 #else
 		int checkin = dserver_rpc_checkin(true, forker_pid, &dummy_stack_variable, newReadFd);
