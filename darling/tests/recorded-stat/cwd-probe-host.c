@@ -17,6 +17,7 @@
 int __darling_test_cwd_path_stat(size_t page);
 
 static unsigned checks, failures, opens, closes, fstats, native_cwds, native_guards;
+static int thread_directory, false_clear;
 static int open_refused, metadata_mismatch, metadata_error, close_error, guard_allowed;
 static const int fixture_fd = 37;
 #if defined(DARLING_TEST_PUBLIC_DIRECTORY)
@@ -35,6 +36,7 @@ static void check(int condition, const char* label)
 
 static void reset(void)
 {
+	thread_directory = false_clear = 0;
 	opens = closes = fstats = native_cwds = native_guards = 0;
 	metadata_mismatch = metadata_error = close_error = guard_allowed = 0;
 #if defined(DARLING_TEST_PUBLIC_DIRECTORY)
@@ -75,7 +77,12 @@ long sys_chdir(const char* path)
 	if (!strcmp(path, "config")) return errno_linux_to_bsd(-LINUX_ENOTDIR);
 	return 0;
 }
-long sys_pthread_chdir(const char* path) { return sys_chdir(path); }
+long sys_pthread_chdir(const char* path)
+{
+	long result = sys_chdir(path);
+	if (!result) thread_directory = 1;
+	return result;
+}
 long sys_fchdir(int fd)
 {
 #if defined(DARLING_TEST_PUBLIC_DIRECTORY)
@@ -86,7 +93,17 @@ long sys_fchdir(int fd)
 	return errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
 #endif
 }
-long sys_pthread_fchdir(int fd) { return fd == -1 ? 0 : sys_fchdir(fd); }
+long sys_pthread_fchdir(int fd)
+{
+	if (fd == -1) {
+		if (!thread_directory && !false_clear) return errno_linux_to_bsd(-LINUX_EBADF);
+		thread_directory = 0;
+		return 0;
+	}
+	long result = sys_fchdir(fd);
+	if (!result) thread_directory = 1;
+	return result;
+}
 long sys_stat64(const char* path, darling_stat64_t* value)
 {
 	selected_stat(value);
@@ -200,6 +217,9 @@ long sys_fcntl_nocancel(int fd, int command, long argument)
 int main(void)
 {
 	const int failure = errno_linux_to_bsd(-LINUX_EIO);
+	reset(); false_clear = 1;
+	check(__darling_test_cwd_path_stat(4096) == failure && !opens,
+		"an absent override must fail to reset before opening the fixture");
 	reset();
 	check(__darling_test_cwd_path_stat(4096) == 0,
 		"actual cwd probe accepts the selected profile's plain-open contract");

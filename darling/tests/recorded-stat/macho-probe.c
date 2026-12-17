@@ -341,7 +341,7 @@ int __darling_test_cwd_path_stat(size_t page)
 	long directory = -1;
 	darling_stat64_t directory_status;
 #endif
-	if (sys_pthread_fchdir(-1) || sys_chdir("/") ||
+	if (sys_pthread_fchdir(-1) != errno_linux_to_bsd(-LINUX_EBADF) || sys_chdir("/") ||
 		sys_stat64("/private/config", &absolute) || sys_chdir("/private") ||
 		sys_stat64("config", &relative) || sys_stat("config", &legacy) ||
 		relative.st_ino != absolute.st_ino || relative.st_dev != absolute.st_dev ||
@@ -422,7 +422,8 @@ cleanup:
 	if (directory >= 0 && sys_close_nocancel((int)directory))
 		result = errno_linux_to_bsd(-LINUX_EIO);
 #endif
-	if (sys_pthread_fchdir(-1) || sys_chdir("/"))
+	long reset = sys_pthread_fchdir(-1);
+	if (sys_chdir("/") || (!result && reset != errno_linux_to_bsd(-LINUX_EBADF)))
 		return errno_linux_to_bsd(-LINUX_EIO);
 	return result;
 }
