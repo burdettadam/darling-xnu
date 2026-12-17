@@ -65,6 +65,17 @@ bool __darling_guest_arm64_hwcaps(uint64_t caps[2])
 }
 #endif
 
+#if defined(DARLING_TEST_ORDINARY_FORK_OPERATIONS) && !defined(VARIANT_DYLD)
+const struct elf_calls* native_fork_operations(void)
+{
+	// Neither a legacy table nor an emulated guest table promises this pair.
+	if (!ELFCALLS_HAS_FIELD(native_fork_child_pidfd) ||
+			!_elfcalls->native_fork_with_child_handle || !_elfcalls->native_fork_child_pidfd)
+		return NULL;
+	return _elfcalls;
+}
+#endif
+
 int native_fork(void)
 {
 #if defined(__aarch64__)

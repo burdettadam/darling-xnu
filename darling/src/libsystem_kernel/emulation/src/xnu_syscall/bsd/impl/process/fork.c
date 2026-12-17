@@ -34,6 +34,33 @@
 
 extern _libkernel_functions_t _libkernel_functions;
 
+#if defined(DARLING_TEST_ORDINARY_FORK_OPERATIONS) && !defined(VARIANT_DYLD)
+#define ORDINARY_FORK_OPERATIONS 1
+
+static void wait_for_fork_child(const struct elf_calls* loader, uint64_t operation,
+		int child, int channel)
+{
+	// The loader consumes the channel. Keep the resulting child reference
+	// across interrupted waits without reopening the numeric PID.
+	int pidfd = ELFCALL(loader, native_fork_child_pidfd)(channel);
+	if (pidfd >= 0) {
+		int result = guard_table_add(pidfd, guard_flag_prevent_close | guard_flag_close_on_fork, NULL);
+		if (result == 0) {
+			do {
+				result = dserver_rpc_fork_wait(operation, child, pidfd);
+			} while (result == -LINUX_EINTR);
+			guard_table_remove(pidfd);
+		}
+		close_internal(pidfd);
+		if (result == 0)
+			return;
+	}
+	// Native creation succeeded. Preserve the real PID for waitpid even
+	// when registration failed or the child exited before checking in.
+	dserver_rpc_fork_cancel(operation);
+}
+#endif
+
 #if defined(__x86_64__) || defined(__i386__)
 // The ___fork stub reserves stack space of its own before it enters
 // __darling_bsd_syscall, so this function is not entered with the stack
@@ -60,6 +87,16 @@ long sys_fork(void)
 	// reaper as its parent, so it names the process that forked it itself.
 	int forker_pid = (int)LINUX_SYSCALL0(__NR_getpid);
 
+#ifdef ORDINARY_FORK_OPERATIONS
+	const struct elf_calls* loader = native_fork_operations();
+	if (!loader)
+		return errno_linux_to_bsd(-LINUX_ENOSYS);
+	uint64_t operation = 0;
+	int parent_channel = -1;
+	ret = dserver_rpc_fork_prepare(&operation);
+	if (ret || !operation)
+		return errno_linux_to_bsd(ret < 0 ? ret : -LINUX_EPROTO);
+#endif
 	psynch_inproc_prefork(&psynch_sigmask);
 
 	// Fork through the host libc rather than with a raw syscall. Its fork()
@@ -68,13 +105,20 @@ long sys_fork(void)
 	// longer exist, and updates the thread state the host libc keeps (such as
 	// the cached thread ID). The child code below and the RPC socket refresh
 	// in the loader both use the host allocator.
+#ifdef ORDINARY_FORK_OPERATIONS
+	ret = ELFCALL(loader, native_fork_with_child_handle)(&parent_channel);
+#else
 	ret = native_fork();
+#endif
 	if (ret != 0)
 		psynch_inproc_postfork_parent(&psynch_sigmask);
 
-	if (ret < 0)
+	if (ret < 0) {
+#ifdef ORDINARY_FORK_OPERATIONS
+		dserver_rpc_fork_cancel(operation);
+#endif
 		ret = errno_linux_to_bsd(ret);
-	else if (ret == 0)
+	} else if (ret == 0)
 	{
 		// in the child
 		psynch_inproc_postfork_child(&psynch_sigmask);
@@ -122,18 +166,26 @@ long sys_fork(void)
 		}
 
 		int dummy_stack_variable;
+#ifdef ORDINARY_FORK_OPERATIONS
+		int checkin = dserver_rpc_fork_checkin(forker_pid, operation,
+				(uint64_t)(uintptr_t)&dummy_stack_variable, newReadFd);
+		if (checkin != 0) {
+#else
 		int checkin = dserver_rpc_checkin(true, forker_pid, &dummy_stack_variable, newReadFd);
 		if (checkin == -LINUX_ESRCH) {
+#endif
 			// Registration was refused. The normal abort path uses guest signal
 			// RPCs, which require a registered task. Exit the native child directly.
 			LINUX_SYSCALL1(__NR_exit_group, 127);
 			__builtin_trap();
 		}
+#ifndef ORDINARY_FORK_OPERATIONS
 		if (checkin < 0) {
 			// we can't do ANYTHING if darlingserver fails to acknowledge us
 			__simple_printf("Failed to checkin with darlingserver after fork\n");
 			__simple_abort();
 		}
+#endif
 		if (bsdthread_registered())
 			set_thread_handles(_pthread_getspecific_direct(_PTHREAD_TSD_SLOT_PTHREAD_SELF));
 
@@ -156,8 +208,12 @@ long sys_fork(void)
 		// checks in with darlingserver, so we must not return before that.
 		// Only a fork that created a child waits: no child checks in after a
 		// failed one.
+#ifdef ORDINARY_FORK_OPERATIONS
+		wait_for_fork_child(loader, operation, ret, parent_channel);
+#else
 		while (dserver_rpc_fork_wait_for_child() == -LINUX_EINTR)
 			;
+#endif
 	}
 
 #if defined(__ppc__)

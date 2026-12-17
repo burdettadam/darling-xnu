@@ -17,6 +17,12 @@ void native_exit(int ec);
 
 long native_sysconf(int name);
 int native_fork(void);
+#if defined(DARLING_TEST_ORDINARY_FORK_OPERATIONS) && !defined(VARIANT_DYLD)
+#if !defined(DARLING_ELFCALLS_HAS_NATIVE_FORK_HANDLE)
+#error "Ordinary fork operations require the matching mldr child handle callbacks"
+#endif
+const struct elf_calls* native_fork_operations(void);
+#endif
 #if defined(__aarch64__)
 bool __darling_guest_arm64_hwcaps(uint64_t caps[2]);
 #endif
