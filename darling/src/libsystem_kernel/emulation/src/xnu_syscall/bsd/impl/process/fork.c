@@ -1,6 +1,11 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/process/fork.h>
 
 #include <_libkernel_init.h>
+#ifdef DARLING_TEST_SELECTED_FORK_CHANNELS
+#include <stdlib.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#endif
 
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
@@ -33,6 +38,24 @@
 #include <darlingserver/rpc.h>
 
 extern _libkernel_functions_t _libkernel_functions;
+
+#ifdef DARLING_TEST_SELECTED_FORK_CHANNELS
+static int selected_child_endpoint(const char* name)
+{
+	const char* text = getenv(name);
+	if (!text || !*text) return -1;
+	char* end;
+	long value = strtol(text, &end, 10);
+	if (*end || value < 0 || value > 0x7fffffff) return -1;
+	int fd = (int)value, type = 0;
+	socklen_t length = sizeof(type);
+	if (fcntl(fd, F_GETFD) < 0 ||
+			getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) < 0 ||
+			length != sizeof(type) || type != SOCK_SEQPACKET)
+		return -1;
+	return fd;
+}
+#endif
 
 #if defined(DARLING_TEST_ORDINARY_FORK_OPERATIONS) && !defined(VARIANT_DYLD)
 #define ORDINARY_FORK_OPERATIONS 1
@@ -78,7 +101,11 @@ long sys_fork(void)
 	/* Selected child admission needs its own native birth binding, memory
 	 * owner and installation completion. Refuse before native creation while
 	 * that contract is unavailable, before taking any fork bookkeeping lock. */
-	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE)
+	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE
+#ifdef DARLING_TEST_SELECTED_FORK_CHANNELS
+			&& route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED
+#endif
+			)
 		return errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
 #endif
 	int wdfd = get_perthread_wd();
@@ -93,6 +120,24 @@ long sys_fork(void)
 		return errno_linux_to_bsd(-LINUX_ENOSYS);
 	uint64_t operation = 0;
 	int parent_channel = -1;
+#ifdef DARLING_TEST_SELECTED_FORK_CHANNELS
+	int selected = route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
+	int initial_child_fd = -1, replacement_child_fd = -1;
+	if (selected) {
+		initial_child_fd = selected_child_endpoint("DARLING_SELECTED_FORK_INITIAL_MEMORY_OWNER_FD");
+		replacement_child_fd = selected_child_endpoint("DARLING_SELECTED_FORK_REPLACEMENT_MEMORY_OWNER_FD");
+		if (initial_child_fd < 0 || replacement_child_fd < 0 || initial_child_fd == replacement_child_fd ||
+				!native_fork_resource_operations())
+			return errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+		ret = dserver_rpc_fork_prepare_selected(initial_child_fd, replacement_child_fd, &operation);
+		unsetenv("DARLING_SELECTED_FORK_INITIAL_MEMORY_OWNER_FD");
+		unsetenv("DARLING_SELECTED_FORK_REPLACEMENT_MEMORY_OWNER_FD");
+		if (ret) {
+			close_internal(initial_child_fd);
+			close_internal(replacement_child_fd);
+		}
+	} else
+#endif
 	ret = dserver_rpc_fork_prepare(&operation);
 	if (ret || !operation)
 		return errno_linux_to_bsd(ret < 0 ? ret : -LINUX_EPROTO);
@@ -106,7 +151,11 @@ long sys_fork(void)
 	// the cached thread ID). The child code below and the RPC socket refresh
 	// in the loader both use the host allocator.
 #ifdef ORDINARY_FORK_OPERATIONS
-	ret = ELFCALL(loader, native_fork_with_child_handle)(&parent_channel);
+	ret =
+#ifdef DARLING_TEST_SELECTED_FORK_CHANNELS
+		selected ? ELFCALL(loader, native_fork_with_child_resources)(&parent_channel, initial_child_fd, replacement_child_fd) :
+#endif
+		ELFCALL(loader, native_fork_with_child_handle)(&parent_channel);
 #else
 	ret = native_fork();
 #endif

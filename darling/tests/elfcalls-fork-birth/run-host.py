@@ -20,7 +20,21 @@ def main():
     end = fork.index('#endif', start) + len('#endif')
     parent = fork[start:end]
     start = fork.rindex('#if ', 0, fork.index('uint32_t route = UINT32_MAX'))
-    route = fork[start:fork.index('#endif', start) + len('#endif')]
+    lines = fork[start:].splitlines(keepends=True)
+    depth = 0
+    end_line = 0
+    for index, line in enumerate(lines):
+        directive = line.lstrip()
+        if directive.startswith(('#if ', '#ifdef ', '#ifndef ')):
+            depth += 1
+        elif directive.startswith('#endif'):
+            depth -= 1
+            if depth == 0:
+                end_line = index + 1
+                break
+    if not end_line:
+        raise ValueError('unbalanced route guard')
+    route = ''.join(lines[:end_line])
     with tempfile.TemporaryDirectory(prefix='darling-fork-birth-') as temporary:
         work = Path(temporary)
         (work / 'accessor.inc').write_text(accessor + '\n')

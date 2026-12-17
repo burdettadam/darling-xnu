@@ -79,6 +79,13 @@ const struct elf_calls* native_fork_operations(void)
 #endif
 	return _elfcalls;
 }
+#ifdef DARLING_TEST_SELECTED_FORK_CHANNELS
+int native_fork_resource_operations(void)
+{
+	return ELFCALLS_HAS_FIELD(native_fork_with_child_resources) &&
+		_elfcalls->native_fork_with_child_resources != NULL;
+}
+#endif
 #endif
 
 int native_fork(void)
