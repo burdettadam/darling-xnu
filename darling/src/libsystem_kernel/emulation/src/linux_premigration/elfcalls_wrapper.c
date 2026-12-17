@@ -72,6 +72,11 @@ const struct elf_calls* native_fork_operations(void)
 	if (!ELFCALLS_HAS_FIELD(native_fork_child_pidfd) ||
 			!_elfcalls->native_fork_with_child_handle || !_elfcalls->native_fork_child_pidfd)
 		return NULL;
+#ifdef DARLING_TEST_FORK_BIRTH
+	if (!ELFCALLS_HAS_FIELD(native_fork_cancel_child_handle) ||
+			!_elfcalls->native_fork_cancel_child_handle)
+		return NULL;
+#endif
 	return _elfcalls;
 }
 #endif

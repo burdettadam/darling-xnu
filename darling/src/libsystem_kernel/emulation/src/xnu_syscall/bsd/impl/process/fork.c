@@ -209,7 +209,16 @@ long sys_fork(void)
 		// Only a fork that created a child waits: no child checks in after a
 		// failed one.
 #ifdef ORDINARY_FORK_OPERATIONS
-		wait_for_fork_child(loader, operation, ret, parent_channel);
+		int ready = 0;
+#ifdef DARLING_TEST_FORK_BIRTH
+		ready = dserver_rpc_fork_parent_ready(operation);
+#endif
+		if (ready == 0)
+			wait_for_fork_child(loader, operation, ret, parent_channel);
+		else {
+			dserver_rpc_fork_cancel(operation);
+			ELFCALL(loader, native_fork_cancel_child_handle)(parent_channel);
+		}
 #else
 		while (dserver_rpc_fork_wait_for_child() == -LINUX_EINTR)
 			;
