@@ -9,6 +9,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--root', required=True, type=Path)
     parser.add_argument('--baseline-header', type=Path)
+    parser.add_argument('--selected', action='store_true')
     parser.add_argument('--cc', default='cc')
     args = parser.parse_args()
     checkout = Path(__file__).resolve().parents[3]
@@ -16,6 +17,13 @@ def main():
     fork = (checkout / 'darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/fork.c').read_text()
     start = wrapper.index('const struct elf_calls* native_fork_operations(void)')
     accessor = wrapper[start:wrapper.index('\n}', start) + 2]
+    selected_accessor = ''
+    selected_endpoint = ''
+    if args.selected:
+        start = wrapper.index('int native_fork_resource_operations(void)')
+        selected_accessor = wrapper[start:wrapper.index('\n}', start) + 2]
+        start = fork.index('static int selected_child_endpoint(const char* name)')
+        selected_endpoint = fork[start:fork.index('\n}', start) + 2]
     start = fork.rindex('#ifdef DARLING_TEST_FORK_BIRTH')
     end = fork.index('#endif', start) + len('#endif')
     parent = fork[start:end]
@@ -38,6 +46,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix='darling-fork-birth-') as temporary:
         work = Path(temporary)
         (work / 'accessor.inc').write_text(accessor + '\n')
+        (work / 'selected-accessor.inc').write_text(selected_accessor + '\n')
+        (work / 'selected-endpoint.inc').write_text(selected_endpoint + '\n')
         (work / 'parent.inc').write_text(parent + '\n')
         (work / 'route.inc').write_text(route + '\n')
         command = [args.cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror',
@@ -59,7 +69,16 @@ def main():
                    '-DPARENT_INC="' + str(work / 'parent.inc') + '"',
                    str(Path(__file__).with_name('default-host.c')), '-o', str(work / 'default-test')]
         subprocess.run(default, check=True, timeout=30)
-        return subprocess.run([str(work / 'default-test')], timeout=15).returncode
+        result = subprocess.run([str(work / 'default-test')], timeout=15).returncode
+        if result or not args.selected:
+            return result
+        selected = [args.cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                    '-I' + str(args.root.resolve() / 'src/startup/mldr/elfcalls'),
+                    '-DACCESSOR_INC="' + str(work / 'selected-accessor.inc') + '"',
+                    '-DENDPOINT_INC="' + str(work / 'selected-endpoint.inc') + '"',
+                    str(Path(__file__).with_name('selected-host.c')), '-o', str(work / 'selected-test')]
+        subprocess.run(selected, check=True, timeout=30)
+        return subprocess.run([str(work / 'selected-test')], timeout=15).returncode
 
 if __name__ == '__main__':
     raise SystemExit(main())
