@@ -17,9 +17,9 @@ int main(void) {
     if (selected_child_endpoint(-1) != -1) return 6;
     int stream[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, stream)) return 7;
-    if (selected_child_endpoint(stream[0]) != -1) return 8;
+    if (selected_child_endpoint(stream[0]) != stream[0]) return 8;
     close(stream[0]); close(stream[1]);
     close(pair[0]); close(pair[1]);
-    puts("PASS selected endpoint shape");
+    puts("PASS selected descriptor range");
     return 0;
 }

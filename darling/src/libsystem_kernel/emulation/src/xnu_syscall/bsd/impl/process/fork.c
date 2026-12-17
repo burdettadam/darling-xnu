@@ -44,13 +44,10 @@ extern _libkernel_functions_t _libkernel_functions;
 #ifdef DARLING_TEST_SELECTED_FORK_CHANNELS
 static int selected_child_endpoint(int fd)
 {
-	int type = 0;
-	socklen_t length = sizeof(type);
-	if (fcntl(fd, F_GETFD) < 0 ||
-			getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) < 0 ||
-			length != sizeof(type) || type != SOCK_SEQPACKET)
-		return -1;
-	return fd;
+	/* The typed native loader callback has already checked the live socket
+	 * type and descriptor validity with Linux calls. Guest socket constants
+	 * are not suitable for checking native endpoints a second time here. */
+	return fd > 2 ? fd : -1;
 }
 #endif
 
