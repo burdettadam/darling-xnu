@@ -26,7 +26,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/psynch/psynch_inproc.h>
 #include <darling/emulation/xnu_syscall/mach/impl/mach_sq.h>
 
-#if defined(DARLING_TEST_PUBLIC_PATH_QUERIES) && !defined(VARIANT_DYLD)
+#if (defined(DARLING_TEST_PUBLIC_PATH_QUERIES) || defined(DARLING_TEST_FORK_BIRTH)) && !defined(VARIANT_DYLD)
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
 #endif
 
@@ -70,7 +70,7 @@ __attribute__((force_align_arg_pointer))
 long sys_fork(void)
 {
 	int ret;
-#if defined(DARLING_TEST_PUBLIC_PATH_QUERIES) && !defined(VARIANT_DYLD)
+#if (defined(DARLING_TEST_PUBLIC_PATH_QUERIES) || defined(DARLING_TEST_FORK_BIRTH)) && !defined(VARIANT_DYLD)
 	uint32_t route = UINT32_MAX;
 	ret = darling_readonly_file_route(&route);
 	if (ret)

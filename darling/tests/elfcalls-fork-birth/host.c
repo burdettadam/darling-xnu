@@ -26,6 +26,19 @@ static void wait_for_fork_child(const struct elf_calls* loader, uint64_t operati
 #define dserver_rpc_fork_parent_ready ready
 #define dserver_rpc_fork_cancel cancel
 
+#define DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE 0
+#define DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED 1
+#define LINUX_EOPNOTSUPP EOPNOTSUPP
+static int selected_route, route_calls, creations;
+static int darling_readonly_file_route(uint32_t* route) { ++route_calls; *route = selected_route; return 0; }
+static int errno_linux_to_bsd(int error) { return error; }
+static int route_before_fork(void) {
+	int ret;
+#include ROUTE_INC
+	++creations;
+	return 0;
+}
+
 static int sequence(struct elf_calls* loader) {
 	uint64_t operation = 7;
 	int ret = 55, parent_channel = 9;
@@ -47,6 +60,12 @@ int main(void) {
 	_elfcalls = &table;
 	_elfcalls_size = offsetof(struct elf_calls, native_fork_cancel_child_handle);
 	int failed = check(native_fork_operations() == NULL, "short table refuses appended callback");
+	selected_route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
+	failed += check(route_before_fork() == -EOPNOTSUPP && route_calls == 1 && creations == 0,
+		"managed route refused before native creation");
+	selected_route = DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE;
+	failed += check(route_before_fork() == 0 && route_calls == 2 && creations == 1,
+		"native route reaches ordinary creation");
 	_elfcalls_size = sizeof(table);
 	failed += check(native_fork_operations() == &table, "complete table accepted");
 	table.native_fork_cancel_child_handle = NULL;
