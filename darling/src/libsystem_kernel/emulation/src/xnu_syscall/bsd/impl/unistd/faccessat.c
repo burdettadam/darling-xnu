@@ -20,7 +20,10 @@ static long native_faccessat(int fd, const char* filename, int amode, int flag)
 	int ret;
 
 	struct vchroot_expand_args vc;
-	int linux_flags;
+	int linux_flags = 0;
+
+	if (flag & ~(BSD_AT_SYMLINK_NOFOLLOW | BSD_AT_EACCESS))
+		return -EINVAL;
 
 	// XNU reports a bad path pointer as EFAULT (Darwin's libsystem calls access(NULL, 0))
 	if (filename == 0)
@@ -34,6 +37,7 @@ static long native_faccessat(int fd, const char* filename, int amode, int flag)
 		(flag & BSD_AT_SYMLINK_NOFOLLOW) ? 0 : VCHROOT_FOLLOW);
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
+
 
 	ret = vchroot_expand(&vc);
 	if (ret < 0)
@@ -52,6 +56,7 @@ static long native_faccessat(int fd, const char* filename, int amode, int flag)
 	} else {
 		ret = LINUX_SYSCALL(__NR_faccessat, vc.dfd, vc.path, amode);
 	}
+
 
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);

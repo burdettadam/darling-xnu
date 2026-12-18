@@ -18,6 +18,7 @@ extern __SIZE_TYPE__ strlen(const char* str);
 extern char* (strcpy)(char* dst, const char* src);
 
 static long native_readlinkat(int fd, const char* path, char* buf, __SIZE_TYPE__ count)
+
 {
 	long ret;
 	struct vchroot_expand_args vc;

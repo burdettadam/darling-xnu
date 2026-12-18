@@ -51,6 +51,7 @@ long sys_read_nocancel(int fd, void* mem, size_t len)
 }
 
 static long native_read_common(int fd, void* mem, size_t len, bool cancelable)
+
 {
 	long ret;
 	long bpf_ret;

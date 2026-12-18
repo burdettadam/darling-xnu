@@ -110,6 +110,7 @@ set(linux_premigration_sources
 	src/linux_premigration/ext/uname.c
 	src/linux_premigration/misc/ioctl.c
 	src/linux_premigration/resources/dserver-rpc-defs.c
+	src/linux_premigration/resources/dserver-rpc-ring.c
 	src/linux_premigration/signal/arm64_insn_emu.c
 	src/linux_premigration/signal/arm64_insn_table.c
 	src/linux_premigration/signal/arm64_insn_table_crypto.c
@@ -207,6 +208,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/impl/ioctl/ioctl.c
 	src/xnu_syscall/bsd/impl/kqueue/kevent.c
 	src/xnu_syscall/bsd/impl/kqueue/kevent64.c
+	src/xnu_syscall/bsd/impl/kqueue/kevent_id.c
 	src/xnu_syscall/bsd/impl/kqueue/kevent_qos.c
 	src/xnu_syscall/bsd/impl/kqueue/kqueue.c
 	src/xnu_syscall/bsd/impl/misc/abort_with_payload.c
@@ -216,6 +218,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/impl/misc/csrctl.c
 	src/xnu_syscall/bsd/impl/misc/fileport_makefd.c
 	src/xnu_syscall/bsd/impl/misc/fileport_makeport.c
+	src/xnu_syscall/bsd/impl/bsdthread/work_interval_ctl.c
 	src/xnu_syscall/bsd/impl/misc/fsctl.c
 	src/xnu_syscall/bsd/impl/misc/fsgetpath.c
 	src/xnu_syscall/bsd/impl/misc/getentropy.c

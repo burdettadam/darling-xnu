@@ -38,6 +38,7 @@
 #endif
 
 #include <darlingserver/rpc.h>
+#include <darling/emulation/linux_premigration/resources/dserver-rpc-ring.h>
 
 extern _libkernel_functions_t _libkernel_functions;
 
@@ -107,6 +108,7 @@ long sys_fork(void)
 	// The child may check in after this process has died, when the kernel already reports the container's
 	// reaper as its parent, so it names the process that forked it itself.
 	int forker_pid = (int)LINUX_SYSCALL0(__NR_getpid);
+	int forker_tid = (int)LINUX_SYSCALL0(__NR_gettid);
 
 #ifdef ORDINARY_FORK_OPERATIONS
 	const struct elf_calls* loader = native_fork_operations();
@@ -187,6 +189,7 @@ long sys_fork(void)
 	} else if (ret == 0)
 	{
 		// in the child
+		dserver_ring_postfork_child();
 		psynch_inproc_postfork_child(&psynch_sigmask);
 		mach_sq_postfork_child();
 
@@ -205,7 +208,7 @@ long sys_fork(void)
 		guard_table_postfork_child();
 		nofile_limit_postfork_child();
 		bpf_device_postfork_child();
-		workq_postfork_child();
+		workq_postfork_child(forker_tid);
 #if defined(TEST) || !defined(VARIANT_DYLD)
 		extern void vchroot_icase_postfork_child(void);
 		vchroot_icase_postfork_child();
@@ -260,6 +263,7 @@ long sys_fork(void)
 			__simple_abort();
 		}
 #endif
+		dserver_ring_postfork_checkin();
 		if (bsdthread_registered())
 			set_thread_handles(_pthread_getspecific_direct(_PTHREAD_TSD_SLOT_PTHREAD_SELF));
 

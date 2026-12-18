@@ -10,10 +10,19 @@
 #include <mach-o/loader.h>
 #include <mach-o/fat.h>
 
+// Older Mach-O headers do not define the 64-bit universal file magics.
+#ifndef FAT_MAGIC_64
+#define FAT_MAGIC_64 0xcafebabfu
+#endif
+#ifndef FAT_CIGAM_64
+#define FAT_CIGAM_64 0xbfbafecau
+#endif
+
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/common/linux_abi.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/duct_errno.h>
+
 #include <darling/emulation/conversion/fcntl/open.h>
 #include <darling/emulation/conversion/fcntl/fcntl.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
@@ -183,12 +192,14 @@ static void retire_exec_checkout(const dserver_exec_transition_t* transition)
 static int relocate_exec_descriptor(int* descriptor) {
 	if (*descriptor >= 3)
 		return 0;
+
 	int replacement;
 	do {
 		replacement = LINUX_SYSCALL(__NR_fcntl, *descriptor, LINUX_F_DUPFD_CLOEXEC, 3);
 	} while (replacement == -LINUX_EINTR);
 	if (replacement < 0)
 		return replacement;
+
 	close_internal(*descriptor);
 	*descriptor = replacement;
 	return 0;
@@ -211,7 +222,9 @@ static int capture_standard_descriptors(int descriptors[3], uint32_t flags[3]) {
 	return 0;
 }
 
-long sys_execve(const char* fname, const char** argvp, const char** envp)
+long sys_execve_with_spawn_options(const char* fname, const char** argvp, const char** envp,
+		const bool* materialize, uint64_t ports_ticket, const void* requirement, size_t requirement_size)
+
 {
 	int ret;
 	static const char* empty_envp[] = { NULL };
@@ -230,6 +243,7 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 	const char* path_to_exec = vc.path;
 	int fd = -1;
 	int environment_fd = -1;
+
 	bool is_script = false;
 	bool is_macho = false;
 	bool selected_exec = false;
@@ -245,6 +259,7 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 	char mldr_environment_env[sizeof(DSERVER_EXEC_ENVIRONMENT_ENV_PREFIX) + DSERVER_EXEC_ENVIRONMENT_TEXT_SIZE] = DSERVER_EXEC_ENVIRONMENT_ENV_PREFIX;
 	char android_ld_env[3 * 4096] = { '\0' };
 	char mldr_bprefs_env[64] = { '\0' };
+	char classic_process_path_env[4096 + 16] = { '\0' };
 	size_t selected_root_length = 0;
 
 #if defined(DARLING_TEST_PUBLIC_PATH_QUERIES) && !defined(VARIANT_DYLD)
@@ -275,6 +290,7 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 		// Carry its sealed source through the existing loader handoff; neither
 		// pathname expansion nor a public descriptor read may reopen it.
 		selected_exec = true;
+
 		is_macho = true;
 	}
 #endif
@@ -341,6 +357,11 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 			uint32_t magic = *(uint32_t*)shebang;
 			is_macho = magic == MH_MAGIC || magic == MH_CIGAM || magic == MH_MAGIC_64 || magic == MH_CIGAM_64 || magic == FAT_MAGIC || magic == FAT_CIGAM;
 		}
+		if (requirement_size && !is_macho) {
+			close_internal(fd);
+			LINUX_SYSCALL(__NR_kill, LINUX_SYSCALL(__NR_getpid), 9);
+			return -EPERM;
+		}
 
 		// Preserve upstream's classic-app launcher on the native route. The
 		// selected managed route above only admits its direct thin image.
@@ -365,6 +386,10 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 					classic_argvp[1] = fname;
 					classic_argvp[2] = NULL;
 					argvp = classic_argvp;
+					if (fname[0] == '/' && strlen(fname) < 4096 &&
+						env_value(envp, "CFProcessPath") == NULL)
+						__simple_snprintf(classic_process_path_env,
+							sizeof(classic_process_path_env) - 1, "CFProcessPath=%s", fname);
 					strcpy(vc.path, launcher.path);
 					is_macho = true;
 				} else close_internal(launcher_fd);
@@ -513,7 +538,8 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 		}
 
 		const int new_env_count = (have_nofile_env ? 4 : 3) + add_android_ld +
-			(fd >= 0) + 2 * selected_exec + add_bprefs;
+			(fd >= 0) + 2 * selected_exec + add_bprefs + (classic_process_path_env[0] != 0);
+
 
 		// allocate a new envp and env0, env1 (+1 for trailing NULL)
 		modenvp = (const char**)__builtin_alloca(sizeof(void*) * (len + new_env_count + 1));
@@ -548,6 +574,8 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 		}
 		if (add_bprefs)
 			modenvp[env_idx++] = mldr_bprefs_env;
+		if (add_process_path)
+			modenvp[env_idx++] = classic_process_path_env;
 
 		// append original env vars
 		if (envp) {
@@ -616,10 +644,24 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 		}
 	}
 
-	// Transfer independent references to the listener and, for direct Mach-O,
-	// the exact classified image. The local image remains owned until exec.
-	ret = dserver_rpc_checkout(dserver_execve_pipe[0], is_script || is_macho, fd,
-		&exec_transition.attempt, &exec_transition.process_identity);
+	// The selected route keeps its source-bound image in the same checkout as
+	// spawn options. Ordinary routes retain the same transition identity.
+	bool managed = is_script || is_macho;
+	bool checkout_with_options = managed && (materialize || ports_ticket || requirement_size);
+	uint64_t exec_generation = 0;
+	if (ports_ticket && !managed)
+		ret = -LINUX_ENOTSUP;
+	else if (selected_exec && checkout_with_options)
+		ret = dserver_rpc_selected_spawn_exec_checkout(dserver_execve_pipe[0], fd,
+			materialize ? *materialize : -1, ports_ticket, (void*)requirement, requirement_size,
+			&exec_transition.attempt, &exec_transition.process_identity, &exec_generation);
+	else if (checkout_with_options)
+		ret = dserver_rpc_spawn_exec_checkout(dserver_execve_pipe[0],
+			materialize ? *materialize : -1, ports_ticket, (void*)requirement, requirement_size,
+			&exec_generation, &exec_transition.attempt, &exec_transition.process_identity);
+	else
+		ret = dserver_rpc_checkout(dserver_execve_pipe[0], managed, fd,
+			&exec_transition.attempt, &exec_transition.process_identity);
 	if (ret < 0) {
 		// A transport error may follow server preparation. Cancellation uses
 		// this call's pipe and cannot retire another image's operation.
@@ -628,6 +670,7 @@ long sys_execve(const char* fname, const char** argvp, const char** envp)
 		close_internal(dserver_execve_pipe[1]);
 		if (fd >= 0) close_internal(fd);
 		if (environment_fd >= 0) close_internal(environment_fd);
+
 		return errno_linux_to_bsd(ret);
 	}
 
@@ -783,5 +826,12 @@ exec_failed:
 	if ((is_script || is_macho) && exec_signals_restored)
 		retire_exec_checkout(&exec_transition);
 
+	if (checkout_with_options)
+		dserver_rpc_spawn_exec_cancel(exec_generation);
 	return ret;
+}
+
+long sys_execve(const char* fname, const char** argvp, const char** envp)
+{
+	return sys_execve_with_spawn_options(fname, argvp, envp, NULL, 0, NULL, 0);
 }

@@ -47,6 +47,7 @@ int oflags_bsd_to_linux(int flags)
 int setfl_bsd_to_linux(int flags)
 {
 	// O_ASYNC is a mutable status flag set through fcntl, not open.
+
 	return oflags_bsd_to_linux(flags) | ((flags & BSD_O_ASYNC) ? LINUX_O_ASYNC : 0);
 }
 
@@ -68,10 +69,12 @@ int oflags_linux_to_bsd(int flags)
 		bsd_flags |= BSD_O_ASYNC;
 	// Linux full synchronization includes the data-only bit. Test the
 	// entire mask first and report the effective mode as one Darwin flag.
+
 	if ((flags & LINUX_O_SYNC) == LINUX_O_SYNC)
 		bsd_flags |= BSD_O_SYNC;
 	else if (flags & LINUX_O_DSYNC)
 		bsd_flags |= BSD_O_DSYNC;
+
 	if (flags & LINUX_O_CREAT)
 		bsd_flags |= BSD_O_CREAT;
 	if (flags & LINUX_O_TRUNC)

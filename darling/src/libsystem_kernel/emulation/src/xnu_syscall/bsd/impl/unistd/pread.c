@@ -26,6 +26,7 @@ long sys_pread_nocancel(int fd, void* mem, size_t len, long long ofs)
 }
 
 static long native_pread_common(int fd, void* mem, size_t len, long long ofs, bool cancelable)
+
 {
 	long ret;
 
