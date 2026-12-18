@@ -16,6 +16,8 @@
 // controlling terminal, sets the signal as the case says, and forks a child that inherits it,
 // moves into its own process group (now in the background, and not orphaned, as its parent is
 // in another group of the session) and makes the call. An alarm turns a hang into a failure.
+// Ignored dispositions must also survive exec (execve(2)); the two exec cases check the
+// reported action and that the signal is unblocked before exercising the terminal operation.
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -115,6 +117,7 @@ static int leader(int master, const char* slave_name, enum op op, enum dispositi
 	if (pid < 0)
 		return 1;
 	if (pid == 0 && how == IGNORED_EXEC) {
+		alarm(5);
 		if (dup2(tty, STDIN_FILENO) == -1)
 			_exit(6);
 		execl(self, self, op == READ ? "--exec-read" : "--exec-foreground", (char*) NULL);
