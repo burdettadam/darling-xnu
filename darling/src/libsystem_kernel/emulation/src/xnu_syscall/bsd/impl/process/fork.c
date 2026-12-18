@@ -284,9 +284,11 @@ long sys_fork(void)
 		// failed one.
 #ifdef ORDINARY_FORK_OPERATIONS
 #ifdef DARLING_TEST_FORK_BIRTH
-		if (dserver_rpc_fork_parent_ready(operation) == 0)
+		int ready_status = dserver_rpc_fork_parent_ready(operation);
+		if (ready_status == 0)
 			wait_for_fork_child(loader, operation, ret, parent_channel);
 		else {
+			__simple_printf("Fork parent ready error=%d\n", ready_status);
 			dserver_rpc_fork_cancel(operation);
 			ELFCALL(loader, native_fork_cancel_child_handle)(parent_channel);
 		}

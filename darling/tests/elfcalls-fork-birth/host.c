@@ -25,6 +25,7 @@ static void wait_for_fork_child(const struct elf_calls* loader, uint64_t operati
 }
 #define dserver_rpc_fork_parent_ready ready
 #define dserver_rpc_fork_cancel cancel
+#define __simple_printf(...) ((void)0)
 
 #define DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE 0
 #define DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED 1
