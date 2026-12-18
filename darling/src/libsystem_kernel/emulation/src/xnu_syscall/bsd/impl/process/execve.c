@@ -359,7 +359,7 @@ long sys_execve_with_spawn_options(const char* fname, const char** argvp, const 
 		}
 		if (requirement_size && !is_macho) {
 			close_internal(fd);
-			LINUX_SYSCALL(__NR_kill, LINUX_SYSCALL(__NR_getpid), 9);
+			LINUX_SYSCALL(__NR_kill, LINUX_SYSCALL0(__NR_getpid), 9);
 			return -EPERM;
 		}
 
@@ -537,8 +537,9 @@ long sys_execve_with_spawn_options(const char* fname, const char** argvp, const 
 			while (envp[len]) len++;
 		}
 
+		const int add_process_path = classic_process_path_env[0] != 0;
 		const int new_env_count = (have_nofile_env ? 4 : 3) + add_android_ld +
-			(fd >= 0) + 2 * selected_exec + add_bprefs + (classic_process_path_env[0] != 0);
+			(fd >= 0) + 2 * selected_exec + add_bprefs + add_process_path;
 
 
 		// allocate a new envp and env0, env1 (+1 for trailing NULL)
