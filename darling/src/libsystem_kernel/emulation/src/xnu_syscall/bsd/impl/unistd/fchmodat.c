@@ -1,7 +1,11 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/fchmodat.h>
 
 #include <sys/errno.h>
+#include <sys/stat.h>
+#include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/common_at.h>
+#include <darling/emulation/conversion/stat/common.h>
+#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/file_metadata.h>
 
