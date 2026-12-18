@@ -276,14 +276,18 @@ long sys_execve_with_spawn_options(const char* fname, const char** argvp, const 
 			return -ENOENT;
 		ret = darling_readonly_exec_probe();
 #if defined(DARLING_TEST_SELECTED_FORK_CHANNELS) && !defined(VARIANT_DYLD)
-		__simple_printf("Selected managed exec stage=capability result=%d\n", ret);
+		// Stdout carries the actor's JSON protocol. Successful calls must
+		// also leave the fixture's expected stderr transcript untouched.
+		if (ret < 0)
+			__simple_fprintf(2, "Selected managed exec stage=capability result=%d\n", ret);
 #endif
 		if (ret < 0)
 			return errno_linux_to_bsd(ret);
 		uint64_t image_size = 0;
 		ret = darling_readonly_prepare_exec(vc.path, (size_t)path_length, &fd, &image_size);
 #if defined(DARLING_TEST_SELECTED_FORK_CHANNELS) && !defined(VARIANT_DYLD)
-		__simple_printf("Selected managed exec stage=prepare result=%d\n", ret);
+		if (ret < 0)
+			__simple_fprintf(2, "Selected managed exec stage=prepare result=%d\n", ret);
 #endif
 		if (ret < 0)
 			return errno_linux_to_bsd(ret);
@@ -670,8 +674,8 @@ long sys_execve_with_spawn_options(const char* fname, const char** argvp, const 
 		ret = dserver_rpc_checkout(dserver_execve_pipe[0], managed, fd,
 			&exec_transition.attempt, &exec_transition.process_identity);
 #if defined(DARLING_TEST_SELECTED_FORK_CHANNELS) && !defined(VARIANT_DYLD)
-	if (selected_exec)
-		__simple_printf("Selected managed exec stage=checkout result=%d\n", ret);
+	if (selected_exec && ret < 0)
+		__simple_fprintf(2, "Selected managed exec stage=checkout result=%d\n", ret);
 #endif
 	if (ret < 0) {
 		// A transport error may follow server preparation. Cancellation uses
@@ -705,6 +709,9 @@ long sys_execve_with_spawn_options(const char* fname, const char** argvp, const 
 		int standard[3];
 		uint32_t standard_flags[3];
 		ret = capture_standard_descriptors(standard, standard_flags);
+#if defined(DARLING_TEST_SELECTED_FORK_CHANNELS) && !defined(VARIANT_DYLD)
+		const char* stage = ret == 0 ? "bind" : "standard-descriptors";
+#endif
 		if (ret == 0)
 			ret = dserver_rpc_exec_startup(exec_transition.process_identity, exec_transition.attempt,
 				fd, environment_fd, standard[0], standard[1], standard[2],
@@ -713,7 +720,8 @@ long sys_execve_with_spawn_options(const char* fname, const char** argvp, const 
 				&version, &disposition, &root_length, (uint8_t*)runtime_root,
 				&plan_kind, &plan_mask, &plan[0], &plan[1], &plan[2]);
 #if defined(DARLING_TEST_SELECTED_FORK_CHANNELS) && !defined(VARIANT_DYLD)
-		__simple_printf("Selected managed exec stage=bind result=%d\n", ret);
+		if (ret < 0)
+			__simple_fprintf(2, "Selected managed exec stage=%s result=%d\n", stage, ret);
 #endif
 		// Bind never changes the predecessor's standard slots. Only the
 		// post-exec loader may receive an owned native disposition plan.
