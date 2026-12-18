@@ -58,6 +58,16 @@ extern bool isspace(char c);
 
 extern void _xtrace_execve_inject(const char*** envp_ptr);
 
+#if defined(DARLING_TEST_SELECTED_FORK_CHANNELS) && defined(DARLING_TEST_PUBLIC_PATH_QUERIES) && !defined(VARIANT_DYLD)
+static void selected_exec_stage(const char* phase, int result)
+{
+	/* Native stderr remains available when guest startup streams have retired. */
+	__simple_printf("Selected managed exec stage=%s result=%d\n", phase, result);
+}
+#else
+#define selected_exec_stage(phase, result) ((void)0)
+#endif
+
 static inline bool istext(char c)
 {
 	return c >= 0x20 && c < 0x7F;
@@ -275,10 +285,12 @@ long sys_execve_with_spawn_options(const char* fname, const char** argvp, const 
 		if (!path_length)
 			return -ENOENT;
 		ret = darling_readonly_exec_probe();
+		selected_exec_stage("capability", ret);
 		if (ret < 0)
 			return errno_linux_to_bsd(ret);
 		uint64_t image_size = 0;
 		ret = darling_readonly_prepare_exec(vc.path, (size_t)path_length, &fd, &image_size);
+		selected_exec_stage("prepare", ret);
 		if (ret < 0)
 			return errno_linux_to_bsd(ret);
 		ret = relocate_exec_descriptor(&fd);
@@ -663,6 +675,8 @@ long sys_execve_with_spawn_options(const char* fname, const char** argvp, const 
 	else
 		ret = dserver_rpc_checkout(dserver_execve_pipe[0], managed, fd,
 			&exec_transition.attempt, &exec_transition.process_identity);
+	if (selected_exec)
+		selected_exec_stage("checkout", ret);
 	if (ret < 0) {
 		// A transport error may follow server preparation. Cancellation uses
 		// this call's pipe and cannot retire another image's operation.
@@ -702,6 +716,7 @@ long sys_execve_with_spawn_options(const char* fname, const char** argvp, const 
 				dserver_exec_startup_bind, sizeof(runtime_root),
 				&version, &disposition, &root_length, (uint8_t*)runtime_root,
 				&plan_kind, &plan_mask, &plan[0], &plan[1], &plan[2]);
+		selected_exec_stage("bind", ret);
 		// Bind never changes the predecessor's standard slots. Only the
 		// post-exec loader may receive an owned native disposition plan.
 		bool unexpected_plan = plan_kind != dserver_exec_standard_plan_none || plan_mask ||
