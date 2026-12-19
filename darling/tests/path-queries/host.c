@@ -93,6 +93,34 @@ int dserver_rpc_readonly_filesystem_status(uint32_t* version, uint32_t* capacity
     *limit = DSERVER_READONLY_FILESYSTEM_READ_LIMIT; *capabilities = caps;
     return 0;
 }
+static unsigned development_requests;
+static int development_error, development_malformed;
+int dserver_rpc_development_filesystem_path_stat(uint32_t length, const uint8_t* path,
+    uint32_t policy, uint32_t* kind, uint32_t* present, int32_t* device,
+    uint64_t* inode, uint64_t* links, uint64_t* size, uint64_t* blocks512,
+    uint64_t* block_size, uint32_t* uid, uint32_t* gid, uint32_t* permissions,
+    uint32_t* flags, uint32_t* generation, int64_t* access_seconds,
+    int32_t* access_nanoseconds, int64_t* modification_seconds,
+    int32_t* modification_nanoseconds, int64_t* change_seconds,
+    int32_t* change_nanoseconds, int64_t* birth_seconds,
+    int32_t* birth_nanoseconds)
+{
+    ++development_requests;
+    if (length != 8 || memcmp(path, "/managed", length) ||
+        (policy != DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW &&
+         policy != DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN)) return -EINVAL;
+    if (development_error) return development_error;
+    *kind = DARLING_RECORDED_KIND_REGULAR;
+    *present = DARLING_RECORDED_STAT_BASE;
+    *device = 1; *inode = 7; *links = 1; *size = 12; *blocks512 = 1;
+    *block_size = development_malformed ? 0 : 4096;
+    *uid = 0; *gid = 0; *permissions = 0644; *flags = 0; *generation = 0;
+    *access_seconds = 0; *access_nanoseconds = 0;
+    *modification_seconds = 0; *modification_nanoseconds = 0;
+    *change_seconds = 0; *change_nanoseconds = 0;
+    *birth_seconds = 0; *birth_nanoseconds = 0;
+    return 0;
+}
 int dserver_rpc_readonly_filesystem_cwd(uint32_t operation, uint32_t length, const uint8_t* path, uint32_t* route)
 {
     ++routes;
@@ -301,6 +329,23 @@ int main(void)
 #else
     check(routes == 0, "default and dyld wrappers keep the old route");
 #endif
+    struct darling_recorded_path_stat selected = {.kind = 93};
+    development_error = -ENXIO;
+    check(darling_development_path_stat_guest("/managed", (size_t)sysconf(_SC_PAGESIZE),
+          DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW, &selected) == -ENXIO &&
+          selected.kind == 93 && development_requests == 1,
+          "unselected writable request refuses without changing output");
+    development_error = 0;
+    check(darling_development_path_stat_guest("/managed", (size_t)sysconf(_SC_PAGESIZE),
+          DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN, &selected) == 0 &&
+          selected.kind == DARLING_RECORDED_KIND_REGULAR && selected.fields.uid == 0 &&
+          selected.fields.inode == 7 && development_requests == 2,
+          "selected writable request returns one checked tuple");
+    selected.kind = 93; development_malformed = 1;
+    check(darling_development_path_stat_guest("/managed", (size_t)sysconf(_SC_PAGESIZE),
+          DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW, &selected) == -EBADMSG &&
+          selected.kind == 93 && development_requests == 3,
+          "malformed writable reply cannot publish metadata");
     printf("path queries: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
 }

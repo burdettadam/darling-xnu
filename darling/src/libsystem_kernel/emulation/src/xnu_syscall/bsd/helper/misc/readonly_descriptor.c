@@ -1202,8 +1202,11 @@ int darling_readonly_set_node_status_flags(const struct darling_readonly_operand
 	return node_status_flags(operand, DSERVER_READONLY_FILESYSTEM_FLAGS_SET, selected, NULL);
 }
 
-int darling_readonly_path_stat_guest(const char* path, size_t native_page_size,
-	uint32_t final_symlink, struct darling_recorded_path_stat* output)
+typedef __typeof__(dserver_rpc_readonly_filesystem_path_stat) path_stat_rpc_signature;
+
+static int selected_path_stat_guest(const char* path, size_t native_page_size,
+	uint32_t final_symlink, struct darling_recorded_path_stat* output, int development,
+	path_stat_rpc_signature* rpc)
 {
 	if (final_symlink != DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW &&
 		final_symlink != DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN)
@@ -1218,12 +1221,13 @@ int darling_readonly_path_stat_guest(const char* path, size_t native_page_size,
 		return -LINUX_ENOENT;
 	if (captured[0] != '/')
 		return -LINUX_EINVAL;
-	int result = probe_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_TYPED_PATH_STAT);
+	int result = development ? probe_required_capabilities(0) :
+		probe_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_TYPED_PATH_STAT);
 	if (result < 0)
 		return result;
 	struct darling_recorded_path_stat selected = {0};
 	struct darling_recorded_regular_stat* values = &selected.fields;
-	result = dserver_rpc_readonly_filesystem_path_stat((uint32_t)length,
+	result = rpc((uint32_t)length,
 		(const uint8_t*)captured, final_symlink, &selected.kind,
 		&values->present, &values->device, &values->inode,
 		&values->links, &values->size, &values->blocks512,
@@ -1238,6 +1242,20 @@ int darling_readonly_path_stat_guest(const char* path, size_t native_page_size,
 		return -LINUX_EBADMSG;
 	*output = selected;
 	return 0;
+}
+
+int darling_readonly_path_stat_guest(const char* path, size_t native_page_size,
+	uint32_t final_symlink, struct darling_recorded_path_stat* output)
+{
+	return selected_path_stat_guest(path, native_page_size, final_symlink, output, 0,
+		dserver_rpc_readonly_filesystem_path_stat);
+}
+
+int darling_development_path_stat_guest(const char* path, size_t native_page_size,
+	uint32_t final_symlink, struct darling_recorded_path_stat* output)
+{
+	return selected_path_stat_guest(path, native_page_size, final_symlink, output, 1,
+		dserver_rpc_development_filesystem_path_stat);
 }
 
 static int path_stat_dispatch(const char* path, size_t length,

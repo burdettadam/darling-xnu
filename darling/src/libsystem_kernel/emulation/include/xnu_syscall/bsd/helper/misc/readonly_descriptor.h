@@ -227,6 +227,12 @@ int darling_readonly_regular_path_stat_guest(const char* path, size_t native_pag
 int darling_readonly_path_stat_guest(const char* path, size_t native_page_size,
 	uint32_t final_symlink, struct darling_recorded_path_stat* output);
 
+/* The selected writable Process attachment uses the same bounded typed
+ * projection. Absence or refusal is terminal; this helper makes no native
+ * routing decision and does not activate a public stat syscall. */
+int darling_development_path_stat_guest(const char* path, size_t native_page_size,
+	uint32_t final_symlink, struct darling_recorded_path_stat* output);
+
 /* One authenticated namespace decision and, for Managed, typed metadata.
  * path is a trusted, already captured NUL-terminated string of length bytes.
  * Native is an explicit server result, never an interpretation of an error.
