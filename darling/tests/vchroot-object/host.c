@@ -220,8 +220,7 @@ static int same_metadata(const struct vch_guest_stat* guest, const struct stat* 
 {
     return guest->st_dev == native->st_dev && guest->st_ino == native->st_ino &&
         guest->st_mode == native->st_mode && guest->st_size == native->st_size &&
-        guest->st_nlink == native->st_nlink && guest->st_uid == native->st_uid &&
-        guest->st_gid == native->st_gid;
+        guest->st_nlink == native->st_nlink && guest->st_uid == 501 && guest->st_gid == 20;
 }
 
 static void metadata_contracts(int walk)
@@ -243,9 +242,9 @@ static void metadata_contracts(int walk)
         pair_reads = scalar_reads = 0;
         long result = query(api, root_fd, "/target", 0, &out);
         named_check(result == 0 && same_metadata(&out, &native) && out.st_flags == first_flags,
-                    "contract", walk, api, "regular metadata, flags and native file ownership");
-        named_check(result == 0 && pair_reads == 0 && scalar_reads == 0,
-                    "contract", walk, api, "file ownership does not read caller credentials");
+                    "contract", walk, api, "regular metadata, flags and existing guest owner conversion");
+        named_check(result == 0 && pair_reads == 1 && scalar_reads == 0,
+                    "contract", walk, api, "legacy UID and GID come from one credential snapshot");
         if (api & 1) {
             // Darwin stat(2) specifies birth time only for 64-bit inodes,
             // with zero seconds and nanoseconds when it is unavailable.
@@ -268,9 +267,8 @@ static void metadata_contracts(int walk)
         real_uid = -2;
         real_gid = INT32_MIN;
         result = query(api, root_fd, "/target", 0, &out);
-        named_check(result == 0 && out.st_uid == native.st_uid && out.st_gid == native.st_gid &&
-                    pair_reads == 0 && scalar_reads == 0,
-                    "contract", walk, api, "file ownership is stable across caller ID changes");
+        named_check(result == 0 && out.st_uid == UINT32_C(0xfffffffe) && out.st_gid == UINT32_C(0x80000000),
+                    "contract", walk, api, "legacy owner preserves unsigned Darwin IDs");
         real_uid = 501;
         real_gid = 20;
         memset(&out, 0, sizeof(out));

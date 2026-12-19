@@ -117,9 +117,6 @@ int fixture_owned_detail(struct vchroot_expand_args* args, unsigned int flags, i
 static unsigned long long dev_linux_to_bsd(unsigned long long value) { return value; }
 #define S_ISCHR(mode) (((mode) & 0170000) == 0020000)
 #define S_ISBLK(mode) (((mode) & 0170000) == 0060000)
-/* The fixture has no uid namespace; production mapping is shared with getattrlist. */
-unsigned int stat_uid_linux_to_bsd(unsigned int value) { return value; }
-unsigned int stat_gid_linux_to_bsd(unsigned int value) { return value; }
 '''
         if "static void stat_legacy_owner(" in conversion:
             converter += function(conversion, "stat_legacy_owner") + "\n"

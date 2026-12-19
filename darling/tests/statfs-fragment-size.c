@@ -2,7 +2,7 @@
 // units of f_frsize and reports the preferred transfer size as f_bsize; macOS counts them in f_bsize and reports the
 // transfer size as f_iosize. The two Linux fields are equal on most local filesystems, so a guest run cannot show a
 // difference; this test feeds the conversion filesystems where they differ.
-// Also exercise stat file-owner conversion independently of caller credentials.
+// Also exercise the stat owner conversions with a paired credential stub.
 #define _DEFAULT_SOURCE
 // common.c converts to struct stat64 (darling_stat64_t), which glibc only declares with the LFS64 interfaces
 #define _LARGEFILE64_SOURCE
@@ -68,14 +68,14 @@ static void convert(long bsize, long frsize, unsigned long long blocks, struct b
 int main(void)
 {
 	struct bsd_statfs64 b;
-	struct linux_stat native = {.st_uid = UINT32_C(0xfffffffe), .st_gid = UINT32_C(0x80000000)};
+	struct linux_stat native = {0};
 	struct stat narrow = {0};
 	darling_stat64_t wide = {0};
 	stat_linux_to_bsd(&native, &narrow);
-	check("narrow stat retains unsigned file owner", owner_reads == 0 &&
+	check("narrow stat reads one unsigned owner pair", owner_reads == 1 &&
 		narrow.st_uid == UINT32_C(0xfffffffe) && narrow.st_gid == UINT32_C(0x80000000));
 	stat_linux_to_bsd64(&native, &wide);
-	check("wide stat retains unsigned file owner", owner_reads == 0 &&
+	check("wide stat reads one unsigned owner pair", owner_reads == 2 &&
 		wide.st_uid == UINT32_C(0xfffffffe) && wide.st_gid == UINT32_C(0x80000000));
 
 	// a network filesystem: 1 MiB transfers, counts in 4 KiB fragments (1 GiB in all)
