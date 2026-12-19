@@ -87,13 +87,25 @@ unsigned int stat_gid_linux_to_bsd(unsigned int gid)
 	return stat_id_linux_to_bsd(gid, "/proc/self/gid_map", &cached);
 }
 
+static void stat_native_owner(const struct linux_stat* native, uint32_t* uid, uint32_t* gid)
+{
+	stat_legacy_owner(uid, gid);
+	// A native root-owned object remains root-owned for every guest caller.
+	// Keep the namespace translation used by getattrlist for ID zero while
+	// retaining the legacy prefix behavior for other native IDs.
+	if (native->st_uid == 0)
+		*uid = stat_uid_linux_to_bsd(0);
+	if (native->st_gid == 0)
+		*gid = stat_gid_linux_to_bsd(0);
+}
+
 void stat_linux_to_bsd(const struct linux_stat* lstat, struct stat* stat)
 {
 	stat->st_dev = lstat->st_dev;
 	stat->st_mode = lstat->st_mode;
 	stat->st_nlink = lstat->st_nlink;
 	stat->st_ino = lstat->st_ino;
-	stat_legacy_owner(&stat->st_uid, &stat->st_gid);
+	stat_native_owner(lstat, &stat->st_uid, &stat->st_gid);
 	if (S_ISCHR(lstat->st_mode) || S_ISBLK(lstat->st_mode))
 		stat->st_rdev = dev_linux_to_bsd(lstat->st_rdev);
 	else
@@ -116,7 +128,7 @@ void stat_linux_to_bsd64(const struct linux_stat* lstat, darling_stat64_t* stat)
 	stat->st_mode = lstat->st_mode;
 	stat->st_nlink = lstat->st_nlink;
 	stat->st_ino = lstat->st_ino;
-	stat_legacy_owner(&stat->st_uid, &stat->st_gid);
+	stat_native_owner(lstat, &stat->st_uid, &stat->st_gid);
 	if (S_ISCHR(lstat->st_mode) || S_ISBLK(lstat->st_mode))
 		stat->st_rdev = dev_linux_to_bsd(lstat->st_rdev);
 	else

@@ -28,6 +28,7 @@ int fixture_legacy_expand(struct vchroot_expand_args*);
 int fixture_owned_resolve(struct vchroot_expand_args*, unsigned int);
 int fixture_owned_detail(struct vchroot_expand_args*, unsigned int, int*);
 int fixture_has_owned(void);
+int fixture_convert_owner(uint32_t, uint32_t, int, uint32_t*, uint32_t*);
 
 static unsigned int checks, failures;
 static char prefix[4096], outside[4096], victim[4096], retired[4096];
@@ -544,6 +545,17 @@ int main(int argc, char** argv)
 {
     require(argc == 2, "private fixture directory argument");
     alarm(15);
+    for (int wide = 0; wide != 2; ++wide) {
+        uint32_t uid, gid;
+        require(fixture_convert_owner(0, 0, wide, &uid, &gid) == 0,
+                "convert native root-owned metadata");
+        check(uid == 0 && gid == 0, wide ? "stat64 keeps native root ownership" :
+              "stat keeps native root ownership");
+        require(fixture_convert_owner(1000, 1000, wide, &uid, &gid) == 0,
+                "convert ordinary native metadata");
+        check(uid == 501 && gid == 20, wide ? "stat64 retains prefix owner fallback" :
+              "stat retains prefix owner fallback");
+    }
     path_join(prefix, sizeof(prefix), argv[1], "prefix");
     path_join(outside, sizeof(outside), argv[1], "outside");
     require(mkdir(prefix, 0700) == 0 && mkdir(outside, 0700) == 0, "create private prefix and host-export trees");

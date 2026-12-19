@@ -117,11 +117,27 @@ int fixture_owned_detail(struct vchroot_expand_args* args, unsigned int flags, i
 static unsigned long long dev_linux_to_bsd(unsigned long long value) { return value; }
 #define S_ISCHR(mode) (((mode) & 0170000) == 0020000)
 #define S_ISBLK(mode) (((mode) & 0170000) == 0060000)
+unsigned int stat_uid_linux_to_bsd(unsigned int uid) { return uid; }
+unsigned int stat_gid_linux_to_bsd(unsigned int gid) { return gid; }
 '''
         if "static void stat_legacy_owner(" in conversion:
             converter += function(conversion, "stat_legacy_owner") + "\n"
+        if "static void stat_native_owner(" in conversion:
+            converter += function(conversion, "stat_native_owner") + "\n"
         converter += "\n".join(function(conversion, name) for name in (
             "stat_linux_to_bsd", "stat_linux_to_bsd64", "stat_set_flags", "stat_set_flags64"))
+        converter += '''
+int fixture_convert_owner(uint32_t native_uid, uint32_t native_gid, int wide,
+                          uint32_t* uid, uint32_t* gid) {
+    struct linux_stat native = {.st_uid = native_uid, .st_gid = native_gid};
+    struct vch_guest_stat result = {0};
+    if (wide) stat_linux_to_bsd64(&native, (darling_stat64_t*)&result);
+    else stat_linux_to_bsd(&native, &result);
+    *uid = result.st_uid;
+    *gid = result.st_gid;
+    return 0;
+}
+'''
         if "void stat_set_birthtime64(" in conversion:
             converter += function(conversion, "stat_set_birthtime64")
         (work / "conversion.c").write_text(converter)
