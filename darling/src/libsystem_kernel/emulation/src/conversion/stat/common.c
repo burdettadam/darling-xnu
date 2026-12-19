@@ -14,17 +14,6 @@
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/conversion/stat/common.h>
 #include <darling/emulation/conversion/stat/dev.h>
-#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getuid.h>
-
-// The legacy fallback reports the caller's real IDs. Read both from one
-// credential snapshot and preserve the full unsigned Darwin ID range.
-static void stat_legacy_owner(uint32_t* uid, uint32_t* gid)
-{
-	int32_t real_uid, real_gid;
-	__getrealuidgid(&real_uid, &real_gid);
-	*uid = (uint32_t) real_uid;
-	*gid = (uint32_t) real_gid;
-}
 
 static unsigned int mapped_namespace_root(const char* path)
 {
@@ -93,7 +82,8 @@ void stat_linux_to_bsd(const struct linux_stat* lstat, struct stat* stat)
 	stat->st_mode = lstat->st_mode;
 	stat->st_nlink = lstat->st_nlink;
 	stat->st_ino = lstat->st_ino;
-	stat_legacy_owner(&stat->st_uid, &stat->st_gid);
+	stat->st_uid = stat_uid_linux_to_bsd(lstat->st_uid);
+	stat->st_gid = stat_gid_linux_to_bsd(lstat->st_gid);
 	if (S_ISCHR(lstat->st_mode) || S_ISBLK(lstat->st_mode))
 		stat->st_rdev = dev_linux_to_bsd(lstat->st_rdev);
 	else
@@ -116,7 +106,8 @@ void stat_linux_to_bsd64(const struct linux_stat* lstat, darling_stat64_t* stat)
 	stat->st_mode = lstat->st_mode;
 	stat->st_nlink = lstat->st_nlink;
 	stat->st_ino = lstat->st_ino;
-	stat_legacy_owner(&stat->st_uid, &stat->st_gid);
+	stat->st_uid = stat_uid_linux_to_bsd(lstat->st_uid);
+	stat->st_gid = stat_gid_linux_to_bsd(lstat->st_gid);
 	if (S_ISCHR(lstat->st_mode) || S_ISBLK(lstat->st_mode))
 		stat->st_rdev = dev_linux_to_bsd(lstat->st_rdev);
 	else

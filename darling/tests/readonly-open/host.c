@@ -27,6 +27,14 @@
 #include <darling/emulation/conversion/fcntl/open.h>
 #include <darling/emulation/conversion/fcntl/fcntl.h>
 #include <darling/emulation/conversion/stat/common.h>
+
+unsigned long long __simple_atoi(const char* value, const char** end)
+{
+	char* parsed;
+	unsigned long long result = strtoull(value, &parsed, 10);
+	if (end) *end = parsed;
+	return result;
+}
 #include <darling/emulation/common/guarded/table.h>
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
