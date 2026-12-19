@@ -410,6 +410,7 @@ static long native_fcntl_common(int fd, int state_fd, int cmd, long arg, bool ca
 	int ret, linux_cmd = cmd_bsd_to_linux(cmd);
 	struct bsd_flock* guest_lock = NULL;
 	struct linux_flock native_lock;
+	struct linux_flock64 ofd_lock;
 
 	switch (cmd)
 	{
@@ -461,6 +462,14 @@ static long native_fcntl_common(int fd, int state_fd, int cmd, long arg, bool ca
 			guest_lock = (struct bsd_flock*)arg;
 			flock_bsd_to_linux(&native_lock, guest_lock);
 			arg = (long)&native_lock;
+			break;
+		case F_OFD_SETLK:
+		case F_OFD_SETLKW:
+		case F_OFD_GETLK:
+		case F_OFD_GETLKPID:
+			guest_lock = (struct bsd_flock*)arg;
+			flock_bsd_to_linux64(&ofd_lock, guest_lock);
+			arg = (long)&ofd_lock;
 			break;
 
 		case F_PREALLOCATE:
@@ -531,6 +540,10 @@ static long native_fcntl_common(int fd, int state_fd, int cmd, long arg, bool ca
 				guest_lock->l_pid = native_lock.l_pid;
 			}
 
+			break;
+		case F_OFD_GETLK:
+		case F_OFD_GETLKPID:
+			flock_linux64_to_bsd(guest_lock, &ofd_lock);
 			break;
 		case F_DUPFD:
 		case F_DUPFD_CLOEXEC:

@@ -17,6 +17,9 @@
 #include <sys/wait.h>
 #include <signal.h>
 #include <unistd.h>
+#include <time.h>
+#include <darling/emulation/xnu_syscall/mach/impl/mach_time.h>
+#include <darling/emulation/linux_premigration/ext/darling-nanosleep.h>
 #include <_libkernel_init.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/common_at.h>
@@ -68,6 +71,21 @@ static int last_received = -1, last_captured = -1, readers[64], reader_count;
 static char captured_path[4096];
 static char* mutate_path;
 static int bpf_expected = -1, bpf_observed = -1;
+/* Native timing boundary for the production fcntl timed-lock path.
+ * Guest signal and cancellation handling run in the Darling guest. */
+uint64_t darling_monotonic_ns(void)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) abort();
+    return (uint64_t)now.tv_sec * 1000000000ULL + now.tv_nsec;
+}
+
+int __darling_nanosleep(int cancelable, int64_t seconds, int32_t nanos)
+{
+    struct timespec interval = { .tv_sec = seconds, .tv_nsec = nanos };
+    return clock_nanosleep(CLOCK_MONOTONIC, 0, &interval, NULL);
+}
+
 static int cancellation;
 static long copy_limit = -1;
 static uint64_t reader_positions[64];
@@ -151,6 +169,9 @@ int __simple_snprintf(char* output, size_t size, const char* format, ...)
 int dserver_rpc_console_open(int* output) { return -EOPNOTSUPP; }
 int dserver_rpc_cs_verify_image(int fd, uint64_t start, uint32_t* status, uint32_t* flags,
     uint64_t* limit, uint32_t* page, bool* library) { return -EOPNOTSUPP; }
+int dserver_rpc_cs_verify_simulator_loader(int fd, uint64_t image_offset, uint64_t offset,
+    uint64_t size, uint64_t* signed_end) { abort(); }
+int dserver_rpc_cs_verify_dyld_cache(int fd, uint64_t offset, uint64_t size) { abort(); }
 uint32_t cs_own_policy(void) { return 0; }
 long darling_fstore_passthrough(int fd, unsigned long command, void* data) { return bsd(-EOPNOTSUPP); }
 static unsigned native_path_calls;
@@ -743,6 +764,36 @@ static void native_region_locks(int fd)
         sys_lseek(fd, start, SEEK_SET) == start && region_observed(fd, start, 0),
         "unlock from the beginning releases the high region for retry");
     check(sys_lseek(fd, saved, SEEK_SET) == saved, "restore the fixture's original offset");
+}
+
+static void native_ofd_locks(int fd)
+{
+    enum { set = 90, wait = 91, query = 92, query_pid = 94 };
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    int other = open(path, O_RDWR | O_CLOEXEC);
+    check(other >= 0, "open an independent file description for OFD contention");
+    if (other < 0) return;
+    struct bsd_flock lock = { .l_type = 3, .l_whence = SEEK_SET,
+        .l_start = (1LL << 33) + 17, .l_len = 3, .l_pid = 123 };
+    struct bsd_flock original = lock;
+    check(sys_fcntl(fd, set, (long)&lock) == 0 && lock.l_pid == original.l_pid,
+        "OFD set translates a Darwin lock without modifying the caller");
+    check(sys_fcntl_nocancel(other, set, (long)&lock) == bsd(-EAGAIN),
+        "an independently opened descriptor conflicts with the OFD lock");
+    for (int cmd = query; cmd <= query_pid; cmd += 2) {
+        struct bsd_flock probe = original;
+        probe.l_type = 1;
+        check(sys_fcntl(other, cmd, (long)&probe) == 0 && probe.l_type == 3 &&
+            probe.l_start == original.l_start && probe.l_len == original.l_len &&
+            probe.l_whence == SEEK_SET && probe.l_pid == -1,
+            "OFD query returns the high conflicting range in Darwin layout");
+    }
+    lock.l_type = 2;
+    check(sys_fcntl(fd, set, (long)&lock) == 0 &&
+        sys_fcntl(other, wait, (long)&original) == 0,
+        "OFD unlock allows a blocking request on the second description");
+    check(close(other) == 0, "close independent OFD description");
 }
 
 static void native_parity(int fd)
@@ -1389,6 +1440,7 @@ int main(int argc, char** argv)
     namespace_route = DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE;
     native_parity(native);
     native_region_locks(native);
+    native_ofd_locks(native);
     native_sync_flags(native);
     native_async_flags();
     native_pair_creation(false);

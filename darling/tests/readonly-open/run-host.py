@@ -73,6 +73,11 @@ with tempfile.TemporaryDirectory(prefix="darling-readonly-open-") as temporary:
     override = work / "override/darling/emulation/linux_premigration"
     override.mkdir(parents=True)
     (override / "elfcalls_wrapper.h").write_text("long native_sysconf(int name);\n")
+    # fcntl uses the private monotonic clock, without calling Mach traps.
+    mach = work / "include/mach"
+    mach.mkdir()
+    (mach / "mach_time.h").write_text("typedef struct mach_timebase_info *mach_timebase_info_t;\n")
+    (mach / "kern_return.h").write_text("typedef int kern_return_t;\n")
     csops = work / "override/darling/emulation/xnu_syscall/bsd/impl/misc"
     csops.mkdir(parents=True)
     (csops / "csops.h").write_text("#include <stdint.h>\n#include <darlingserver/rpc-supplement.h>\nuint32_t cs_own_policy(void);\n")
