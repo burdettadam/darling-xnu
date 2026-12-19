@@ -963,9 +963,11 @@ pack:
 				continue;
 			}
 		} else if (width->bit == 0x00008000) {
-			*((uint32_t*)next) = stat_uid_linux_to_bsd(fileStat.st_uid);
+			// Recorded owners already use Darwin IDs. Only native stat
+			// results need the Linux user namespace translation.
+			*((uint32_t*)next) = recorded ? fileStat.st_uid : stat_uid_linux_to_bsd(fileStat.st_uid);
 		} else if (width->bit == 0x00010000) {
-			*((uint32_t*)next) = stat_gid_linux_to_bsd(fileStat.st_gid);
+			*((uint32_t*)next) = recorded ? fileStat.st_gid : stat_gid_linux_to_bsd(fileStat.st_gid);
 		} else if (width->bit == 0x00020000) {
 			*((uint32_t*)next) = fileStat.st_mode;
 		} else if (width->bit == 0x00040000) {

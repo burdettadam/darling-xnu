@@ -30,6 +30,17 @@ static _Noreturn void fixture_failure(int line)
 #define fixture_abort() fixture_failure(__LINE__)
 
 static int synthetic_stat;
+/* Model a single-ID namespace at the native conversion boundary. */
+static int map_namespace_root;
+unsigned int stat_uid_linux_to_bsd(unsigned int uid)
+{
+    return map_namespace_root && uid == 0 ? 501 : uid;
+}
+unsigned int stat_gid_linux_to_bsd(unsigned int gid)
+{
+    return map_namespace_root && gid == 0 ? 20 : gid;
+}
+
 static const uint32_t scalar_values[] = { 0x13579bdf, 0x2468ace0, S_IFREG | 06751 };
 static struct {
     int active, object, after_stat, unlink_original, directory;
@@ -68,8 +79,8 @@ long linux_syscall(long a1, long a2, long a3, long a4, long a5, long a6, int nr)
      * IDs match. The ordinary live-file run never enables this substitution. */
     if (result == 0 && synthetic_stat && (nr == SYS_fstat || nr == SYS_newfstatat)) {
         struct stat* st = (struct stat*)(nr == SYS_fstat ? a2 : a3);
-        st->st_uid = scalar_values[0];
-        st->st_gid = scalar_values[1];
+        st->st_uid = map_namespace_root ? 0 : scalar_values[0];
+        st->st_gid = map_namespace_root ? 0 : scalar_values[1];
         st->st_mode = scalar_values[2];
     }
     if (result >= 0 && observation.active && observation.pin >= 0 &&
@@ -222,6 +233,17 @@ static int scalar_input_fixture(void)
             }
         }
     }
+    map_namespace_root = 1;
+    struct attrlist owners = { .bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_OWNERID | ATTR_CMN_GRPID };
+    uint32_t mapped[3] = {0};
+    ++checks;
+    if (fgetattrlist(fd, &owners, mapped, sizeof(mapped), 0) ||
+        mapped[0] != sizeof(mapped) || mapped[1] != 501 || mapped[2] != 20) {
+        puts("FAIL: native namespace owners must be translated");
+        ++failures;
+    }
+    map_namespace_root = 0;
     synthetic_stat = 0;
     if (close(fd) != 0 || unlink(path) != 0) ++failures;
     printf("getattrlist synthetic stat input: %u checks, %u failures\n", checks, failures);
@@ -503,6 +525,8 @@ int darling_readonly_attribute_status(int fd, int by_path, const char* path, int
         return -EBADF;
     seen_flags = flags;
     *output = (struct darling_attribute_status){1, 301, 0x100000002ULL, 701, 702, 0100751, 16, 2};
+    if (map_namespace_root)
+        output->uid = output->gid = 0;
     return 0;
 }
 long darling_copyin_counted(void* out, const void* in, size_t count)
@@ -531,6 +555,14 @@ static void recorded_attributes(void)
     memset(data, 0, sizeof(data));
     object_check(fgetattrlist(12345, &list, data, sizeof(data), 0) == 0 &&
         !memcmp(data, expected, sizeof(data)), "selected descriptor matches path");
+    map_namespace_root = 1;
+    expected[7] = expected[8] = 0;
+    object_check(getattrlist("/recorded", &list, data, sizeof(data), 0) == 0 &&
+        !memcmp(data, expected, sizeof(data)), "recorded path retains guest root IDs");
+    memset(data, 0xff, sizeof(data));
+    object_check(fgetattrlist(12345, &list, data, sizeof(data), 0) == 0 &&
+        !memcmp(data, expected, sizeof(data)), "recorded descriptor retains guest root IDs");
+    map_namespace_root = 0;
     list.commonattr = ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE | 0x00040000U | 0x02000000U;
     uint32_t identity[] = {24, 301, 1, 16, 2, 1};
     object_check(getattrlist("/recorded", &list, data, sizeof(data), 0) == 0 &&
