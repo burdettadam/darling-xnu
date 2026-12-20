@@ -275,6 +275,48 @@ int __darling_test_unattached_stat(size_t page)
 	return 0;
 }
 
+#ifdef DSERVER_TEST_ATTACHED_STAT
+VISIBLE
+int __darling_test_attached_stat(size_t page)
+{
+	int result = __darling_test_unattached_stat(page);
+	if (result)
+		return result;
+	result = dserver_rpc_test_attached_stat();
+	if (result)
+		return result;
+	uint32_t version = 0, capacity = 0, limit = 0, caps = 0;
+	if (dserver_rpc_readonly_filesystem_status(&version, &capacity, &limit, &caps) ||
+		version != DSERVER_READONLY_FILESYSTEM_PROTOCOL_VERSION ||
+		capacity != DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY || limit != DSERVER_READONLY_FILESYSTEM_READ_LIMIT ||
+		caps != DSERVER_READONLY_FILESYSTEM_CAP_DEVELOPMENT_PATH_STAT)
+		return 4;
+	struct stat legacy;
+	darling_stat64_t wide, parent;
+	const uint32_t follow = DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW;
+	const uint32_t retain = DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN;
+	if ((result = darling_development_typed_stat_guest("/source", page, retain, &legacy)) ||
+		(result = darling_development_typed_stat64_guest("/alias", page, follow, &wide)) ||
+		(result = darling_development_typed_stat64_guest("/", page, retain, &parent)))
+		return result;
+	if (legacy.st_uid != 60010 || legacy.st_gid != 60020 || legacy.st_mode != (S_IFREG | 0644) ||
+		legacy.st_nlink != 2 || !legacy.st_ino || legacy.st_size != 7 ||
+		wide.st_uid != legacy.st_uid || wide.st_gid != legacy.st_gid || wide.st_mode != legacy.st_mode ||
+		wide.st_ino != legacy.st_ino || wide.st_dev != legacy.st_dev ||
+		wide.st_nlink != legacy.st_nlink || wide.st_size != legacy.st_size)
+		return 5;
+	if (parent.st_uid != 60010 || parent.st_gid != 60020 || parent.st_mode != (S_IFDIR | 0755) ||
+		!parent.st_ino || parent.st_ino == wide.st_ino || parent.st_dev != wide.st_dev)
+		return 6;
+	darling_stat64_t prior;
+	__builtin_memcpy(&prior, &wide, sizeof(wide));
+	if (darling_development_typed_stat64_guest("/opt/ownership", page, follow, &wide) != -LINUX_ENOENT ||
+		__builtin_memcmp(&prior, &wide, sizeof(wide)))
+		return 7;
+	return 0;
+}
+#endif
+
 VISIBLE
 int __darling_test_typed_path_stat(size_t page)
 {
