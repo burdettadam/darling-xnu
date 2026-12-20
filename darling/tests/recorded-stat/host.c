@@ -160,6 +160,16 @@ int darling_readonly_path_stat_guest(const char* path, size_t page, uint32_t pol
 	return result;
 }
 
+static unsigned development_calls;
+static uint32_t development_policy;
+int darling_development_path_stat_guest(const char* path, size_t page, uint32_t policy,
+	struct darling_recorded_path_stat* output)
+{
+	++development_calls;
+	development_policy = policy;
+	return darling_readonly_path_stat_guest(path, page, policy, output);
+}
+
 static uint32_t path_route, path_policy;
 static int path_error, native_path_flags;
 static unsigned path_calls, native_path_calls;
@@ -504,6 +514,24 @@ int main(void)
 	source_kind = 99;
 	check(darling_readonly_typed_stat64_guest("/object", 4096, 0, &wide) == -EINVAL &&
 		!memcmp(&wide_old, &wide, sizeof(wide)), "invalid type never reaches guest copyout");
+	source_kind = DARLING_RECORDED_KIND_DIRECTORY;
+	source_values.uid = 60010;
+	source_values.gid = 60020;
+	source_values.permissions = 0700;
+	check(darling_development_typed_stat_guest("/home", 4096, 0, &legacy) == 0 &&
+		development_calls == 1 && development_policy == 0 && legacy.st_uid == 60010 &&
+		legacy.st_gid == 60020 && legacy.st_mode == (S_IFDIR | 0700) &&
+		darling_development_typed_stat64_guest("/home", 4096, 2, &wide) == 0 &&
+		development_calls == 2 && development_policy == 2 && wide.st_uid == legacy.st_uid &&
+		wide.st_gid == legacy.st_gid && wide.st_mode == legacy.st_mode && wide.st_ino == legacy.st_ino,
+		"development attachment delivers recorded directory ownership through both layouts");
+	memcpy(&wide_old, &wide, sizeof(wide));
+	source_error = -ESTALE;
+	check(darling_development_typed_stat64_guest("/home", 4096, 0, &wide) == -ESTALE &&
+		development_calls == 3 && !memcmp(&wide_old, &wide, sizeof(wide)),
+		"stale development attachment preserves guest output");
+	source_error = 0;
+	source_values = values();
 	path_dispatch_controls();
 	printf("recorded stat projection and delivery: %u checks, %u failures\n", checks, failures);
 	return failures ? 1 : 0;

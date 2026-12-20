@@ -36,6 +36,12 @@ int darling_readonly_typed_stat_guest(const char* path, size_t native_page_size,
 int darling_readonly_typed_stat64_guest(const char* path, size_t native_page_size,
 	uint32_t final_symlink, darling_stat64_t* output);
 
+/* Explicit development attachment only. No public routing or native fallback. */
+int darling_development_typed_stat_guest(const char* path, size_t native_page_size,
+	uint32_t final_symlink, struct stat* output);
+int darling_development_typed_stat64_guest(const char* path, size_t native_page_size,
+	uint32_t final_symlink, darling_stat64_t* output);
+
 /* Dormant path dispatch for the isolated public stat/lstat candidate. Copy
  * the guest pathname once, then receive an explicit authenticated Native or
  * Managed result. Native callbacks consume only that captured pathname and
