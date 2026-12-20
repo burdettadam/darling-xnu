@@ -159,6 +159,14 @@ void kqueue_dup(int from, int to) { }
 void select_fd_closed(int fd) { }
 void sockopt_extra_closed(int fd) { }
 long __real_ioctl(int fd, int command, void* argument) { return -ENOTTY; }
+unsigned long long __simple_atoi(const char* input, const char** end)
+{
+	char* next;
+	unsigned long long value = strtoull(input, &next, 10);
+	if (end)
+		*end = next;
+	return value;
+}
 void __simple_printf(const char* format, ...) { abort(); }
 void __simple_kprintf(const char* format, ...) { abort(); }
 void __simple_abort(void) { abort(); }
