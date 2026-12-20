@@ -313,6 +313,15 @@ int __darling_test_attached_stat(size_t page)
 	if (darling_development_typed_stat64_guest("/opt/ownership", page, follow, &wide) != -LINUX_ENOENT ||
 		__builtin_memcmp(&prior, &wide, sizeof(wide)))
 		return 7;
+	if ((result = darling_development_typed_stat_guest("/sudoers", page, retain, &legacy)) ||
+		(result = darling_development_typed_stat64_guest("/sudoers", page, follow, &wide)))
+		return result;
+	if (legacy.st_uid || legacy.st_gid || legacy.st_mode != (S_IFREG | 0440) ||
+		legacy.st_nlink != 1 || !legacy.st_ino || legacy.st_size <= 0 ||
+		wide.st_uid || wide.st_gid || wide.st_mode != legacy.st_mode || wide.st_nlink != 1 ||
+		wide.st_ino != legacy.st_ino || wide.st_ino == prior.st_ino || wide.st_ino == parent.st_ino ||
+		wide.st_dev != parent.st_dev || wide.st_size != legacy.st_size)
+		return 8;
 	return 0;
 }
 #endif
