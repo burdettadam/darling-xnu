@@ -321,6 +321,29 @@ static int check_attached_stat(size_t page, int resume)
 		wide.st_ino != legacy.st_ino || wide.st_ino == prior.st_ino || wide.st_ino == parent.st_ino ||
 		wide.st_dev != parent.st_dev || wide.st_size != legacy.st_size)
 		return 8;
+	static const struct { const char *path; unsigned mode; } state[] = {
+		{"/private/etc/sudoers", S_IFREG | 0440},
+		{"/private/etc/sudoers.d", S_IFDIR | 0750},
+		{"/private/var/db/sudo", S_IFDIR | 0711},
+		{"/private/var/db/sudo/lectured", S_IFDIR | 0700},
+		{"/private/var/run/sudo", S_IFDIR | 0711},
+	};
+	uint64_t seen[3 + sizeof(state) / sizeof(state[0])] = {parent.st_ino, prior.st_ino, wide.st_ino};
+	for (unsigned i = 0; i < sizeof(state) / sizeof(state[0]); ++i) {
+		if ((result = darling_development_typed_stat_guest(state[i].path, page, retain, &legacy)) ||
+			(result = darling_development_typed_stat64_guest(state[i].path, page, follow, &wide)))
+			return result;
+		if (legacy.st_uid || legacy.st_gid || wide.st_uid || wide.st_gid ||
+			legacy.st_mode != state[i].mode || wide.st_mode != legacy.st_mode ||
+			!wide.st_ino || wide.st_ino != legacy.st_ino ||
+			legacy.st_dev != parent.st_dev || wide.st_dev != parent.st_dev ||
+			(S_ISREG(wide.st_mode) && (wide.st_nlink != 1 || legacy.st_nlink != 1 ||
+				wide.st_size <= 0 || legacy.st_size != wide.st_size)))
+			return 9 + i;
+		for (unsigned j = 0; j < 3 + i; ++j)
+			if (seen[j] == wide.st_ino) return 14 + i;
+		seen[3 + i] = wide.st_ino;
+	}
 	return dserver_rpc_test_finish_stat();
 }
 
