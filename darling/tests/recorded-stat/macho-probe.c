@@ -276,13 +276,12 @@ int __darling_test_unattached_stat(size_t page)
 }
 
 #ifdef DSERVER_TEST_ATTACHED_STAT
-VISIBLE
-int __darling_test_attached_stat(size_t page)
+static int check_attached_stat(size_t page, int resume)
 {
 	int result = __darling_test_unattached_stat(page);
 	if (result)
 		return result;
-	result = dserver_rpc_test_attached_stat();
+	result = resume ? dserver_rpc_test_resumed_stat() : dserver_rpc_test_attached_stat();
 	if (result)
 		return result;
 	uint32_t version = 0, capacity = 0, limit = 0, caps = 0;
@@ -322,7 +321,19 @@ int __darling_test_attached_stat(size_t page)
 		wide.st_ino != legacy.st_ino || wide.st_ino == prior.st_ino || wide.st_ino == parent.st_ino ||
 		wide.st_dev != parent.st_dev || wide.st_size != legacy.st_size)
 		return 8;
-	return 0;
+	return dserver_rpc_test_finish_stat();
+}
+
+VISIBLE
+int __darling_test_attached_stat(size_t page)
+{
+	return check_attached_stat(page, 0);
+}
+
+VISIBLE
+int __darling_test_resumed_stat(size_t page)
+{
+	return check_attached_stat(page, 1);
 }
 #endif
 
