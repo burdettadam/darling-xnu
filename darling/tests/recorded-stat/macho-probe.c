@@ -249,6 +249,33 @@ cleanup:
 }
 
 VISIBLE
+int __darling_test_unattached_stat(size_t page)
+{
+	uint32_t version = 0, capacity = 0, limit = 0, caps = 0;
+	int result = dserver_rpc_readonly_filesystem_status(&version, &capacity, &limit, &caps);
+	if (result || version != DSERVER_READONLY_FILESYSTEM_PROTOCOL_VERSION ||
+		capacity != DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY || limit != DSERVER_READONLY_FILESYSTEM_READ_LIMIT ||
+		!(caps & DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH) ||
+		(caps & (DSERVER_READONLY_FILESYSTEM_CAP_DEVELOPMENT_PATH_STAT | DSERVER_READONLY_FILESYSTEM_CAP_TYPED_PATH_STAT)))
+		return 1;
+	// An existing public pathname must not provide a fallback for private queries.
+	const char* path = "/opt/ownership";
+	struct stat legacy, original;
+	darling_stat64_t wide, prior;
+	__builtin_memset(&legacy, 0x5a, sizeof(legacy));
+	__builtin_memcpy(&original, &legacy, sizeof(legacy));
+	__builtin_memset(&wide, 0xa5, sizeof(wide));
+	__builtin_memcpy(&prior, &wide, sizeof(wide));
+	if (darling_development_typed_stat_guest(path, page, DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN,
+			&legacy) != -LINUX_EOPNOTSUPP || __builtin_memcmp(&original, &legacy, sizeof(legacy)))
+		return 2;
+	if (darling_development_typed_stat64_guest(path, page, DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW,
+			&wide) != -LINUX_EOPNOTSUPP || __builtin_memcmp(&prior, &wide, sizeof(wide)))
+		return 3;
+	return 0;
+}
+
+VISIBLE
 int __darling_test_typed_path_stat(size_t page)
 {
 	struct stat legacy;
