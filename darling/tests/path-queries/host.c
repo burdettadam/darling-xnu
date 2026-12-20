@@ -330,6 +330,11 @@ int main(void)
     check(routes == 0, "default and dyld wrappers keep the old route");
 #endif
     struct darling_recorded_path_stat selected = {.kind = 93};
+    check(darling_development_path_stat_guest("/managed", (size_t)sysconf(_SC_PAGESIZE),
+          DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW, &selected) == -EOPNOTSUPP &&
+          selected.kind == 93 && development_requests == 0,
+          "peer without development stat cannot receive the appended request");
+    caps = DSERVER_READONLY_FILESYSTEM_CAP_DEVELOPMENT_PATH_STAT;
     development_error = -ENXIO;
     check(darling_development_path_stat_guest("/managed", (size_t)sysconf(_SC_PAGESIZE),
           DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW, &selected) == -ENXIO &&

@@ -1221,7 +1221,7 @@ static int selected_path_stat_guest(const char* path, size_t native_page_size,
 		return -LINUX_ENOENT;
 	if (captured[0] != '/')
 		return -LINUX_EINVAL;
-	int result = development ? probe_required_capabilities(0) :
+	int result = development ? probe_required_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_DEVELOPMENT_PATH_STAT) :
 		probe_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_TYPED_PATH_STAT);
 	if (result < 0)
 		return result;
