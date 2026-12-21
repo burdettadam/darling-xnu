@@ -250,6 +250,28 @@ int darling_readonly_native_path(void)
     if (route_error) return route_error;
     return namespace_route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE ? 0 : -EOPNOTSUPP;
 }
+#if defined(DARLING_TEST_PUBLIC_PATH_QUERIES)
+static unsigned write_queries;
+int darling_readonly_access_path(const char* path, size_t length, uint32_t mode, uint32_t basis, uint32_t policy)
+{
+    ++write_queries;
+    if (length != strlen(path) || basis != DSERVER_READONLY_FILESYSTEM_CREDENTIAL_EFFECTIVE ||
+        policy != DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW) abort();
+    if (!strcmp(path, "missing")) return -ENOENT;
+    if (!strcmp(path, "/regular") && mode == 6) return 0;
+    if (!strcmp(path, "regular") && mode == 2) return -EROFS;
+    abort();
+}
+int darling_readonly_access_at(int directory, const char* path, size_t length, uint32_t mode,
+    uint32_t basis, uint32_t policy)
+{
+    ++write_queries;
+    if (directory != -17 || length != strlen(path) || strcmp(path, "regular") || mode != 2 ||
+        basis != DSERVER_READONLY_FILESYSTEM_CREDENTIAL_EFFECTIVE ||
+        policy != DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW) abort();
+    return -EBADF;
+}
+#endif
 int darling_readonly_open_cwd(const char* path, size_t length, uint32_t policy,
     struct darling_readonly_operand* operand, struct darling_readonly_metadata* metadata)
 {
@@ -1018,8 +1040,20 @@ static void regular_file_controls(int native)
     check(sys_open_nocancel("regular", BSD_O_CLOEXEC | GUEST_O_SYNC, 0) == bsd(-EOPNOTSUPP) &&
         sys_open_nocancel("regular", BSD_O_CLOEXEC | GUEST_O_DSYNC, 0) == bsd(-EOPNOTSUPP) &&
         opens == before, "managed opens still reject unsupported synchronization before acquiring a lease");
-    check(sys_open_nocancel("regular", BSD_O_WRONLY, 0) == bsd(-EOPNOTSUPP) &&
-        sys_open_nocancel("regular", BSD_O_CREAT, 0600) == bsd(-EOPNOTSUPP) &&
+#if defined(DARLING_TEST_PUBLIC_PATH_QUERIES)
+    check(sys_open_nocancel("regular", BSD_O_WRONLY, 0) == bsd(-EROFS) &&
+        sys_open_nocancel("regular", BSD_O_WRONLY | BSD_O_CLOEXEC, 0) == bsd(-EROFS) &&
+        sys_open_nocancel("missing", BSD_O_WRONLY, 0) == bsd(-ENOENT) &&
+        sys_openat_nocancel(-17, "regular", BSD_O_WRONLY, 0) == bsd(-EBADF) &&
+        sys_openat_nocancel(-17, "/regular", BSD_O_RDWR, 0) == bsd(-EROFS) &&
+        sys_open_nocancel("regular", BSD_O_WRONLY | BSD_O_CREAT, 0600) == bsd(-EOPNOTSUPP) &&
+        write_queries == 5 && opens == before && native_calls == calls,
+        "managed write opens retain lookup errors and never acquire a descriptor");
+#else
+    check(sys_open_nocancel("regular", BSD_O_WRONLY, 0) == bsd(-EOPNOTSUPP),
+        "without path queries managed write opens remain unsupported");
+#endif
+    check(sys_open_nocancel("regular", BSD_O_CREAT, 0600) == bsd(-EOPNOTSUPP) &&
 #if defined(DARLING_TEST_PUBLIC_DIRECTORY)
         sys_openat_nocancel(native, "regular", 0, 0) == bsd(-EBADF) && opens == before,
         "unsupported access flags and unregistered relative anchors create no lease");
