@@ -349,6 +349,16 @@ static void selfInfo(void) {
 		info.pbsi_ruid == 501 && info.pbsi_uid == 502 && info.pbsi_svuid == 503 &&
 		info.pbsi_rgid == 20 && info.pbsi_gid == 21 && info.pbsi_svgid == 22 &&
 		rpc_calls == 2, "self metadata uses namespace IDs and registered credentials without guest procfs");
+#if PROCESS_INFO_SELF == 2
+	int error;
+	struct kinfo_proc_chain* record = load(KERN_PROC_PID, 42, &error);
+	CHECK(record && !error && record->kinfo.kp_proc.p_pid == 42 &&
+		record->kinfo.kp_eproc.e_ppid == 17 && record->kinfo.kp_eproc.e_pgid == 23 &&
+		record->kinfo.kp_eproc.e_pcred.p_svuid == 503 &&
+		record->kinfo.kp_eproc.e_pcred.p_svgid == 22 && rpc_calls == 4,
+		"sysctl self preserves registered IDs without guest procfs");
+	free(record);
+#endif
 	rpc_error = -EPERM;
 	CHECK(_proc_pidinfo_shortbsdinfo(42, &info, sizeof(info)) == -EPERM,
 		"self lookup still requires the server process record");

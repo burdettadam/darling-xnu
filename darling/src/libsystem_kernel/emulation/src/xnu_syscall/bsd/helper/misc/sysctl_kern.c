@@ -221,22 +221,33 @@ static int read_proc_boottime(unsigned long* seconds)
 // kern.boottime twice for every CLOCK_MONOTONIC query, so keep the last
 // btime and only go back to /proc/stat when the current offset has left
 // the second that btime describes.
-static bool boottime_cache_valid(unsigned long seconds)
+static unsigned long clock_boot_seconds(void)
 {
 	struct timespec boot, real;
+	if (LINUX_SYSCALL(__NR_clock_gettime, LINUX_CLOCK_BOOTTIME, &boot) < 0 ||
+		LINUX_SYSCALL(__NR_clock_gettime, LINUX_CLOCK_REALTIME, &real) < 0)
+		return 0;
+	long long offset = (long long)real.tv_sec - boot.tv_sec - (real.tv_nsec < boot.tv_nsec);
+	return offset > 0 ? (unsigned long)offset : 0;
+}
 
-	if (seconds == 0)
-		return false;
-	if (LINUX_SYSCALL(__NR_clock_gettime, LINUX_CLOCK_BOOTTIME, &boot) < 0)
-		return false;
-	if (LINUX_SYSCALL(__NR_clock_gettime, LINUX_CLOCK_REALTIME, &real) < 0)
-		return false;
-
-	long long offset_ns = (long long)(real.tv_sec - boot.tv_sec) * 1000000000LL
-		+ (real.tv_nsec - boot.tv_nsec);
-	long long cached_ns = (long long)seconds * 1000000000LL;
-
-	return offset_ns >= cached_ns && offset_ns < cached_ns + 1000000000LL;
+int proc_boot_time(unsigned long* seconds)
+{
+	unsigned long cached = __atomic_load_n(&boottime_cache, __ATOMIC_RELAXED);
+	unsigned long observed = clock_boot_seconds();
+	if (!cached || cached != observed) {
+		int err = read_proc_boottime(&cached);
+		if (err < 0) {
+			// A managed filesystem may have no /proc/stat. Use the same
+			// whole-second offset that validates the cached Linux btime.
+			if (!observed || (err != -ENOENT && err != -ENOTSUP && err != -ENOTDIR))
+				return err;
+			cached = observed;
+		}
+		__atomic_store_n(&boottime_cache, cached, __ATOMIC_RELAXED);
+	}
+	*seconds = cached;
+	return 0;
 }
 
 sysctl_handler(handle_boottime)
@@ -251,14 +262,10 @@ sysctl_handler(handle_boottime)
 	if (*oldlen < sizeof(struct bsd_timeval))
 		return -EINVAL;
 
-	unsigned long seconds = __atomic_load_n(&boottime_cache, __ATOMIC_RELAXED);
-	if (!boottime_cache_valid(seconds))
-	{
-		int err = read_proc_boottime(&seconds);
-		if (err < 0)
-			return err;
-		__atomic_store_n(&boottime_cache, seconds, __ATOMIC_RELAXED);
-	}
+	unsigned long seconds;
+	int err = proc_boot_time(&seconds);
+	if (err < 0)
+		return err;
 
 	struct bsd_timeval* value = old;
 	value->tv_sec = seconds;

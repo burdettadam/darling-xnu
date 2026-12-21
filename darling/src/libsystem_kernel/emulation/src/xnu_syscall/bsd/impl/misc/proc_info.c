@@ -495,32 +495,6 @@ static long _proc_pidinfo_pidthreadinfo(int32_t pid, uint64_t thread_handle, voi
 	return sizeof(*info);
 }
 
-// A managed guest need not expose procfs. For the calling process only,
-// sample Linux's own fixed metadata file into private storage. Its numeric
-// IDs may use the procfs mount's namespace and must not become guest IDs.
-static long read_self_stat(char* output, size_t capacity)
-{
-	long fd;
-	do {
-		fd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, "/proc/self/stat",
-			LINUX_O_RDONLY | LINUX_O_CLOEXEC | LINUX_O_NOFOLLOW, 0);
-	} while (fd == -LINUX_EINTR);
-	if (fd < 0)
-		return errno_linux_to_bsd(fd);
-
-	long size;
-	do {
-		size = LINUX_SYSCALL(__NR_read, fd, output, capacity - 1);
-	} while (size == -LINUX_EINTR);
-	LINUX_SYSCALL(__NR_close, fd);
-	if (size < 0)
-		return errno_linux_to_bsd(size);
-	if (!size || output[size - 1] != '\n')
-		return -EIO;
-	output[size] = 0;
-	return 0;
-}
-
 static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsize)
 {
 	char path[64], stat[1024];
@@ -542,7 +516,7 @@ static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsiz
 
 	bool self = pid == sys_getpid();
 	if (self) {
-		result = read_self_stat(stat, sizeof(stat));
+		result = proc_read_self_stat(stat, sizeof(stat));
 		if (result < 0)
 			return result;
 	} else {

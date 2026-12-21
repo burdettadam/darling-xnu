@@ -5,6 +5,8 @@
 #include <stdint.h>
 
 // Utility functions for parsing Linux procfs /proc/XX/stat
+long proc_read_self_stat(char* output, unsigned long capacity);
+int proc_boot_time(unsigned long* seconds);
 bool read_string(const char* path, char* dst, int maxlen);
 const char* next_stat_elem(char** buf);
 void skip_stat_elems(char** buf, int count);

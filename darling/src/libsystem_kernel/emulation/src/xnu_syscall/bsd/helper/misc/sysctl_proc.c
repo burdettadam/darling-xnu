@@ -1,6 +1,10 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/sysctl_proc.h>
 
 #include <sys/sysctl.h>
+#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getpid.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getppid.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getpgid.h>
 #include <sys/errno.h>
 #include <stdbool.h>
 
@@ -18,6 +22,8 @@
 #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/host_platform.h>
 #include <darling/emulation/conversion/errno.h>
+#include <darling/emulation/conversion/common_at.h>
+#include <darling/emulation/conversion/duct_errno.h>
 
 #include <darlingserver/rpc.h>
 #include <darlingserver/rpc-supplement.h>
@@ -408,43 +414,39 @@ bool proc_stat_tty(char** buf, uint32_t* device, uint32_t* foreground)
 	return true;
 }
 
+// A managed guest need not expose procfs. For the calling process only,
+// sample Linux's own fixed metadata file into private storage. Its numeric
+// IDs may use the procfs mount's namespace and must not become guest IDs.
+long proc_read_self_stat(char* output, unsigned long capacity)
+{
+	long fd;
+	do {
+		fd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, "/proc/self/stat",
+			LINUX_O_RDONLY | LINUX_O_CLOEXEC | LINUX_O_NOFOLLOW, 0);
+	} while (fd == -LINUX_EINTR);
+	if (fd < 0)
+		return errno_linux_to_bsd(fd);
+
+	long size;
+	do {
+		size = LINUX_SYSCALL(__NR_read, fd, output, capacity - 1);
+	} while (size == -LINUX_EINTR);
+	LINUX_SYSCALL(__NR_close, fd);
+	if (size < 0)
+		return errno_linux_to_bsd(size);
+	if (!size || output[size - 1] != '\n')
+		return -EIO;
+	output[size] = 0;
+	return 0;
+}
+
 bool proc_start_time(uint64_t starttime, uint64_t* sec, uint64_t* usec)
 {
-	// The host's boot time does not change: /proc/stat is read once per process, not once per process listed
-	static uint64_t btime, ticks_per_sec;
-
-	if (__atomic_load_n(&btime, __ATOMIC_ACQUIRE) == 0)
-	{
-		struct rdline_buffer rbuf;
-		int statfd = sys_open_nocancel("/proc/stat", BSD_O_RDONLY, 0);
-
-		if (statfd < 0)
-			return false;
-
-		_readline_init(&rbuf);
-
-		uint64_t found = 0;
-		const char* line = NULL;
-
-		while ((line = _readline(statfd, &rbuf)) != NULL)
-		{
-			if (strncmp(line, "btime ", 6) == 0)
-			{
-				found = __simple_atoi(line + 6, NULL);
-				break;
-			}
-		}
-
-		close_internal(statfd);
-
-		// if we see `line == NULL`, we didn't break out early, so we didn't see "btime"
-		if (line == NULL)
-			return false;
-
-		ticks_per_sec = native_sysconf(_SC_CLK_TCK);
-		__atomic_store_n(&btime, found, __ATOMIC_RELEASE);
-	}
-
+	unsigned long btime;
+	long ticks = native_sysconf(_SC_CLK_TCK);
+	if (ticks <= 0 || proc_boot_time(&btime) < 0)
+		return false;
+	uint64_t ticks_per_sec = ticks;
 	*sec = btime + starttime / ticks_per_sec;
 	*usec = (starttime % ticks_per_sec) * 1000000 / ticks_per_sec;
 	return true;
@@ -478,8 +480,14 @@ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag, 
 		goto retnull;
 	}
 
-	if (!read_string(path, stat, sizeof(stat)))
+	bool self = what == KERN_PROC_PID && flag == sys_getpid();
+	if (self) {
+		*error = proc_read_self_stat(stat, sizeof(stat));
+		if (*error < 0)
+			goto retnull;
+	} else if (!read_string(path, stat, sizeof(stat))) {
 		goto retnull;
+	}
 
 	statptr = stat;
 	skip_stat_elems(&statptr, 1); // skip pid
@@ -517,11 +525,20 @@ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag, 
 
 	// ppid
 	READELEM();
-	kinfo->kinfo.kp_eproc.e_ppid = __simple_atoi(elem, NULL);
+	kinfo->kinfo.kp_eproc.e_ppid = self ? sys_getppid() : __simple_atoi(elem, NULL);
 
 	// pgid
 	READELEM();
-	kinfo->kinfo.kp_eproc.e_pgid = __simple_atoi(elem, NULL);
+	if (self) {
+		long group = sys_getpgid(0);
+		if (group < 0) {
+			*error = group;
+			goto retnull;
+		}
+		kinfo->kinfo.kp_eproc.e_pgid = group;
+	} else {
+		kinfo->kinfo.kp_eproc.e_pgid = __simple_atoi(elem, NULL);
+	}
 
 	// sid
 	READELEM();
@@ -536,6 +553,11 @@ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag, 
 	if (!proc_stat_tty(&statptr, &device, &foreground))
 		goto retnull;
 	kinfo->kinfo.kp_eproc.e_tdev = device;
+	// Do not expose a foreground group from an outer PID namespace.
+	if (self && foreground && __simple_atoi(stat, NULL) != flag) {
+		*error = -ENOTSUP;
+		goto retnull;
+	}
 	kinfo->kinfo.kp_eproc.e_tpgid = foreground;
 	if (device != (uint32_t)-1)
 		kinfo->kinfo.kp_proc.p_flag |= P_CONTROLT;

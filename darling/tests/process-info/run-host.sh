@@ -25,7 +25,10 @@ extract() {
         ' "$file"
     done
 }
-if grep -q '^static long read_self_stat(' "$proc_info"; then
+if grep -q '^long proc_read_self_stat(' "$sysctl_proc"; then
+    extract "$sysctl_proc" proc_read_self_stat > "$work/short.inc"
+    echo '#define PROCESS_INFO_SELF 2' >> "$work/short.inc"
+elif grep -q '^static long read_self_stat(' "$proc_info"; then
     extract "$proc_info" read_self_stat > "$work/short.inc"
     echo '#define PROCESS_INFO_SELF 1' >> "$work/short.inc"
 else
