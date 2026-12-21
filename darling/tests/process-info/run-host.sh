@@ -25,7 +25,13 @@ extract() {
         ' "$file"
     done
 }
-extract "$proc_info" _proc_pidinfo_shortbsdinfo > "$work/short.inc"
+if grep -q '^static long read_self_stat(' "$proc_info"; then
+    extract "$proc_info" read_self_stat > "$work/short.inc"
+    echo '#define PROCESS_INFO_SELF 1' >> "$work/short.inc"
+else
+    : > "$work/short.inc"
+fi
+extract "$proc_info" _proc_pidinfo_shortbsdinfo >> "$work/short.inc"
 if grep -q '^static void _proc_bsdinfo_credentials(' "$proc_info"; then
     extract "$proc_info" _proc_bsdinfo_credentials > "$work/bsdcredentials.inc"
 else

@@ -111,6 +111,25 @@ static long _proc_pidinfo_taskinfo(int32_t pid, void* buffer, int32_t size) {
 	return sizeof(struct proc_taskinfo);
 }
 
+// Exercise the fixed self stat reader with the real Linux procfs. The
+// fixture's PID, parent and group deliberately differ from the host.
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#define LINUX_AT_FDCWD AT_FDCWD
+#define LINUX_O_RDONLY O_RDONLY
+#define LINUX_O_CLOEXEC O_CLOEXEC
+#define LINUX_O_NOFOLLOW O_NOFOLLOW
+#define LINUX_EINTR EINTR
+#define LINUX_SYSCALL(number, ...) test_##number(__VA_ARGS__)
+#define test___NR_openat openat
+#define test___NR_read read
+#define test___NR_close close
+static int self_pid;
+static long sys_getpid(void) { return self_pid; }
+static long sys_getppid(void) { return 17; }
+static long sys_getpgid(int pid) { return pid == 0 ? 23 : -EINVAL; }
+
 #include PARSER_INC
 #include SHORT_INFO_INC
 #undef READELEM
@@ -319,7 +338,26 @@ static void controllingTerminal(void) {
 		"full record drops stale terminal flags after detaching during the query");
 }
 
+static void selfInfo(void) {
+#ifdef PROCESS_INFO_SELF
+	struct proc_bsdshortinfo info;
+	reset();
+	self_pid = 42;
+	proc_readable = false;
+	CHECK(_proc_pidinfo_shortbsdinfo(42, &info, sizeof(info)) == sizeof(info) &&
+		info.pbsi_pid == 42 && info.pbsi_ppid == 17 && info.pbsi_pgid == 23 &&
+		info.pbsi_ruid == 501 && info.pbsi_uid == 502 && info.pbsi_svuid == 503 &&
+		info.pbsi_rgid == 20 && info.pbsi_gid == 21 && info.pbsi_svgid == 22 &&
+		rpc_calls == 2, "self metadata uses namespace IDs and registered credentials without guest procfs");
+	rpc_error = -EPERM;
+	CHECK(_proc_pidinfo_shortbsdinfo(42, &info, sizeof(info)) == -EPERM,
+		"self lookup still requires the server process record");
+	self_pid = 0;
+#endif
+}
+
 int main(void) {
+	selfInfo();
 	shortInfo(); combinedInfo(); sysctlInfo();
 	controllingTerminal();
 	printf("%u process adapter checks, %u failures\n", checks, failures);

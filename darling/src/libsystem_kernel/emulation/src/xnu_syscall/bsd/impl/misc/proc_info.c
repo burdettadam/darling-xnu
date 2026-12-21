@@ -29,6 +29,8 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getuid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getgid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getpid.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getppid.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getpgid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/stat.h>
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/signal/kill.h>
@@ -493,6 +495,32 @@ static long _proc_pidinfo_pidthreadinfo(int32_t pid, uint64_t thread_handle, voi
 	return sizeof(*info);
 }
 
+// A managed guest need not expose procfs. For the calling process only,
+// sample Linux's own fixed metadata file into private storage. Its numeric
+// IDs may use the procfs mount's namespace and must not become guest IDs.
+static long read_self_stat(char* output, size_t capacity)
+{
+	long fd;
+	do {
+		fd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, "/proc/self/stat",
+			LINUX_O_RDONLY | LINUX_O_CLOEXEC | LINUX_O_NOFOLLOW, 0);
+	} while (fd == -LINUX_EINTR);
+	if (fd < 0)
+		return errno_linux_to_bsd(fd);
+
+	long size;
+	do {
+		size = LINUX_SYSCALL(__NR_read, fd, output, capacity - 1);
+	} while (size == -LINUX_EINTR);
+	LINUX_SYSCALL(__NR_close, fd);
+	if (size < 0)
+		return errno_linux_to_bsd(size);
+	if (!size || output[size - 1] != '\n')
+		return -EIO;
+	output[size] = 0;
+	return 0;
+}
+
 static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsize)
 {
 	char path[64], stat[1024];
@@ -512,9 +540,16 @@ static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsiz
 
 	memset(buffer, 0, sizeof(*info));
 
-	__simple_sprintf(path, "/proc/%d/stat", pid);
-	if (!read_string(path, stat, sizeof(stat)))
-		return -ESRCH;
+	bool self = pid == sys_getpid();
+	if (self) {
+		result = read_self_stat(stat, sizeof(stat));
+		if (result < 0)
+			return result;
+	} else {
+		__simple_sprintf(path, "/proc/%d/stat", pid);
+		if (!read_string(path, stat, sizeof(stat)))
+			return -ESRCH;
+	}
 
 	info->pbsi_pid = pid;
 
@@ -552,11 +587,18 @@ static long _proc_pidinfo_shortbsdinfo(int32_t pid, void* buffer, int32_t bufsiz
 
 	// ppid
 	READELEM();
-	info->pbsi_ppid = __simple_atoi(elem, NULL);
+	info->pbsi_ppid = self ? sys_getppid() : __simple_atoi(elem, NULL);
 
 	// pgid
 	READELEM();
-	info->pbsi_pgid = __simple_atoi(elem, NULL);
+	if (self) {
+		long group = sys_getpgid(0);
+		if (group < 0)
+			return group;
+		info->pbsi_pgid = group;
+	} else {
+		info->pbsi_pgid = __simple_atoi(elem, NULL);
+	}
 
 	skip_stat_elems(&statptr, 1); // session
 	uint32_t device, foreground;
