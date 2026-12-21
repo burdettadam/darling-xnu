@@ -419,6 +419,8 @@ bool proc_stat_tty(char** buf, uint32_t* device, uint32_t* foreground)
 // IDs may use the procfs mount's namespace and must not become guest IDs.
 long proc_read_self_stat(char* output, unsigned long capacity)
 {
+	if (!output || capacity < 2)
+		return -EINVAL;
 	long fd;
 	do {
 		fd = LINUX_SYSCALL(__NR_openat, LINUX_AT_FDCWD, "/proc/self/stat",
@@ -578,6 +580,9 @@ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag, 
 	{
 		kinfo->kinfo.kp_proc.p_starttime.tv_sec = start_sec;
 		kinfo->kinfo.kp_proc.p_starttime.tv_usec = start_usec;
+	} else if (self) {
+		*error = -EIO;
+		goto retnull;
 	}
 
 	result = dserver_rpc_process_info(kinfo->kinfo.kp_proc.p_pid,

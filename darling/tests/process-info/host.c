@@ -83,7 +83,9 @@ static long __simple_atoi(const char* value, const char** end) {
 static bool darling_process_name(int pid, char* output, unsigned long size) {
 	(void)pid; snprintf(output, size, "%s", "fixture"); return true;
 }
+static bool start_time_failure;
 static bool proc_start_time(uint64_t ticks, uint64_t* sec, uint64_t* usec) {
+	if (start_time_failure) return false;
 	*sec = ticks; *usec = 0; return true;
 }
 static bool read_string(const char* path, char* output, int capacity) {
@@ -358,6 +360,13 @@ static void selfInfo(void) {
 		record->kinfo.kp_eproc.e_pcred.p_svgid == 22 && rpc_calls == 4,
 		"sysctl self preserves registered IDs without guest procfs");
 	free(record);
+	start_time_failure = true;
+	record = load(KERN_PROC_PID, 42, &error);
+	CHECK(!record && error == -EIO, "self query cannot report an unavailable start time as zero");
+	free(record);
+	start_time_failure = false;
+	char byte = 0;
+	CHECK(proc_read_self_stat(&byte, 1) == -EINVAL && !byte, "self stat rejects an undersized destination");
 #endif
 	rpc_error = -EPERM;
 	CHECK(_proc_pidinfo_shortbsdinfo(42, &info, sizeof(info)) == -EPERM,
