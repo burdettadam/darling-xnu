@@ -344,6 +344,17 @@ static int check_attached_stat(size_t page, int resume)
 			if (seen[j] == wide.st_ino) return 14 + i;
 		seen[3 + i] = wide.st_ino;
 	}
+	if ((result = darling_development_typed_stat_guest("/ordinary", page, retain, &legacy)) ||
+		(result = darling_development_typed_stat64_guest("/ordinary", page, follow, &wide)))
+		return result;
+	if (legacy.st_uid != 1000 || legacy.st_gid != 1000 || legacy.st_mode != (S_IFREG | 0640) ||
+		legacy.st_size != 11 || legacy.st_nlink != 1 || !legacy.st_ino ||
+		wide.st_uid != legacy.st_uid || wide.st_gid != legacy.st_gid || wide.st_mode != legacy.st_mode ||
+		wide.st_size != legacy.st_size || wide.st_nlink != legacy.st_nlink || wide.st_ino != legacy.st_ino ||
+		wide.st_dev != parent.st_dev || legacy.st_dev != parent.st_dev)
+		return 19;
+	for (unsigned i = 0; i < sizeof(seen) / sizeof(seen[0]); ++i)
+		if (seen[i] == wide.st_ino) return 20;
 	return dserver_rpc_test_finish_stat();
 }
 
