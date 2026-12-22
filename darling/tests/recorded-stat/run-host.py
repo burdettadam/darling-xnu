@@ -59,21 +59,24 @@ with tempfile.TemporaryDirectory(prefix="darling-recorded-stat-") as temp:
                     "-DDARLING_TEST_PATH_STAT_DISPATCH=1", "-DDARLING_TEST_CWD_DISPATCH=1",
                     "-fsyntax-only", str(here / "macho-probe.c"),
                     str(emulation / "src/xnu_syscall/bsd/helper/stat/readonly_guest_stat.c")], check=True)
-    binary = work / "test"
-    subprocess.run([compiler] + flags + ["-DDARLING_TEST_PATH_STAT_DISPATCH=1",
-                    str(emulation / "src/conversion/stat/recorded.c"),
+    sources = [str(emulation / "src/conversion/stat/recorded.c"),
                     str(emulation / "src/common/user_memory.c"),
                     str(emulation / "src/xnu_syscall/bsd/helper/stat/readonly_guest_stat.c"),
                     str(emulation / "src/xnu_syscall/bsd/impl/stat/stat.c"),
                     str(emulation / "src/xnu_syscall/bsd/impl/stat/lstat.c"),
-                    str(here / "host.c"), str(errno_object),
-                    "-o", str(binary)], check=True)
+                    str(here / "host.c"), str(errno_object)]
     wrappers = [str(emulation / "src/xnu_syscall/bsd/impl/stat/" / name)
                 for name in ("stat.c", "lstat.c")]
     native_binary = work / "native-test"
-    for variant in ([], ["-DVARIANT_DYLD=1", "-DDARLING_TEST_PATH_STAT_DISPATCH=1"]):
+    for variant in ([], ["-DVARIANT_DYLD=1", "-DDARLING_TEST_PATH_STAT_DISPATCH=1"],
+                    ["-DVARIANT_DYLD=1", "-DDARLING_MANAGED_PATH_STAT=1"]):
         print("public stat wrapper variant: " + ("dyld" if variant else "default"), flush=True)
         subprocess.run([compiler] + flags + variant + wrappers +
                        [str(here / "public-native.c"), "-o", str(native_binary)], check=True)
         subprocess.run([str(native_binary)], check=True)
-    subprocess.run([str(binary)], check=True)
+    for define in ("DARLING_MANAGED_PATH_STAT", "DARLING_TEST_PATH_STAT_DISPATCH"):
+        print("public stat wrapper variant: " + define, flush=True)
+        binary = work / define
+        subprocess.run([compiler] + flags + ["-D" + define + "=1"] + sources +
+                       ["-o", str(binary)], check=True)
+        subprocess.run([str(binary)], check=True)

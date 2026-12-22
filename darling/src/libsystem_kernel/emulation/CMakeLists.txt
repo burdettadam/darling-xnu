@@ -492,6 +492,7 @@ include_directories(
 # Only the isolated signed initial-image test build opts in. Never add the
 # probe to emulation_dyld or the default production library.
 option(DARLING_TEST_READONLY_STAT_PROBE "Build fixed-path private stat investigation probe" OFF)
+option(DARLING_MANAGED_PATH_STAT "Use Server-selected stat/lstat routing without the test probe" OFF)
 option(DARLING_TEST_PATH_STAT_DISPATCH "Exercise public stat/lstat with authenticated namespace dispatch" OFF)
 option(DARLING_TEST_CWD_DISPATCH "Exercise authenticated cwd and relative stat in the isolated guest profile" OFF)
 option(DARLING_TEST_PUBLIC_FILE_OPEN "Compile the dormant public open and descriptor metadata candidate" OFF)
@@ -542,6 +543,9 @@ if(DARLING_TEST_READONLY_STAT_PROBE)
 endif()
 add_darling_object_library(emulation ${emulation_sources} ${readonly_stat_probe_sources})
 add_darling_object_library(emulation_dyld ${emulation_sources})
+if(DARLING_MANAGED_PATH_STAT)
+	target_compile_definitions(emulation PRIVATE DARLING_MANAGED_PATH_STAT=1)
+endif()
 if(DARLING_TEST_PATH_STAT_DISPATCH)
 	target_compile_definitions(emulation PRIVATE DARLING_TEST_PATH_STAT_DISPATCH=1)
 endif()

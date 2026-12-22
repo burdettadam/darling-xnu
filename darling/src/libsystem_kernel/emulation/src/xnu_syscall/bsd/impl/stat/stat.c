@@ -7,7 +7,8 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/fstatat.h>
 #include <darling/emulation/common/bsdthread/per_thread_wd.h>
 
-#if defined(DARLING_TEST_PATH_STAT_DISPATCH) && !defined(VARIANT_DYLD)
+#if !defined(VARIANT_DYLD) && (defined(DARLING_MANAGED_PATH_STAT) || defined(DARLING_TEST_PATH_STAT_DISPATCH))
+#define DISPATCH_PATH_STAT 1
 #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/stat/readonly_guest_stat.h>
 #include <darlingserver/readonly-filesystem-protocol.h>
@@ -26,7 +27,7 @@ static long native_stat64(const char* path, darling_stat64_t* output)
 
 long sys_stat(const char* path, struct stat* stat)
 {
-#if defined(DARLING_TEST_PATH_STAT_DISPATCH) && !defined(VARIANT_DYLD)
+#ifdef DISPATCH_PATH_STAT
 	return darling_readonly_stat_path_dispatch_bsd(path, (size_t)native_sysconf(LINUX_SC_PAGESIZE),
 		DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW, stat, native_stat);
 #else
@@ -36,7 +37,7 @@ long sys_stat(const char* path, struct stat* stat)
 
 long sys_stat64(const char* path, darling_stat64_t* stat)
 {
-#if defined(DARLING_TEST_PATH_STAT_DISPATCH) && !defined(VARIANT_DYLD)
+#ifdef DISPATCH_PATH_STAT
 	return darling_readonly_stat64_path_dispatch_bsd(path, (size_t)native_sysconf(LINUX_SC_PAGESIZE),
 		DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW, stat, native_stat64);
 #else
