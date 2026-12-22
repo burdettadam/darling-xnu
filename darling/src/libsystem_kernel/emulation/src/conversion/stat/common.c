@@ -225,6 +225,18 @@ void stat_set_birthtime64(darling_stat64_t* stat, long long seconds, unsigned in
 	stat->st_birthtimespec.tv_nsec = nanoseconds;
 }
 
+void stat_set_guest_owner(struct stat* stat, unsigned int uid, unsigned int gid)
+{
+	stat->st_uid = uid;
+	stat->st_gid = gid;
+}
+
+void stat_set_guest_owner64(darling_stat64_t* stat, unsigned int uid, unsigned int gid)
+{
+	stat->st_uid = uid;
+	stat->st_gid = gid;
+}
+
 void stat_set_flags64(darling_stat64_t* stat, unsigned int flags)
 {
 	stat->st_flags = flags;

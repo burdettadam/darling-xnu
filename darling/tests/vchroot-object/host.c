@@ -542,6 +542,18 @@ static int descriptor_count(void)
     return count;
 }
 
+#ifdef OWNER_CONTROL
+static int owner_case;
+int dserver_rpc_legacy_held_owner(int fd, uint32_t* bound, uint32_t* uid, uint32_t* gid)
+{
+    require(fd == last_bound_fd && fcntl(fd, F_GETFD) >= 0, "owner query uses live resolved descriptor");
+    *bound = owner_case == 1;
+    *uid = owner_case ? 1234 : 0;
+    *gid = owner_case ? 5678 : 0;
+    return owner_case == 2 ? -EACCES : 0;
+}
+#endif
+
 int main(int argc, char** argv)
 {
     require(argc == 2, "private fixture directory argument");
@@ -603,6 +615,20 @@ int main(int argc, char** argv)
     strcpy(warm.path, "/target");
     require(fixture_legacy_expand(&warm) == 0, "warm existing process-owned root cache");
     int descriptors_before = descriptor_count();
+#ifdef OWNER_CONTROL
+    for (int api = 0; api < 6; ++api) {
+        struct vch_guest_stat out = {0};
+        owner_case = 1;
+        check(!query(api, root_fd, "/target", 0, &out) && out.st_uid == 1234 && out.st_gid == 5678,
+              "held ownership overrides native conversion");
+        for (owner_case = 2; owner_case <= 3; ++owner_case) {
+            out.st_uid = 88; out.st_gid = 99;
+            check(query(api, root_fd, "/target", 0, &out) < 0 && out.st_uid == 88 && out.st_gid == 99,
+                  "refusal and mixed native replies preserve guest output");
+        }
+    }
+    owner_case = 0;
+#endif
     for (int walk = 0; walk <= 1; ++walk) {
         owned_api_controls(walk);
         metadata_contracts(walk);

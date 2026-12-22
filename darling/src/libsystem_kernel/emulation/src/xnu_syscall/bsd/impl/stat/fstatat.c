@@ -19,14 +19,21 @@
 #define LINUX_SC_PAGESIZE 30
 #endif
 
+#if defined(DARLING_MANAGED_PATH_STAT) && !defined(VARIANT_DYLD)
+#include <darlingserver/rpc.h>
+#endif
+
+struct held_owner { uint32_t bound, uid, gid; };
+
 // Both stat ABIs use one held object for native metadata and BSD flags. A
 // pathname produced during compatibility expansion is never reopened after
 // vchroot_resolve has returned its descriptor.
 static int resolved_stat(int fd, const char* path, int flag,
-		struct linux_stat* lstat, unsigned int* bsd_flags, struct darling_birthtime* birth)
+		struct linux_stat* lstat, unsigned int* bsd_flags, struct darling_birthtime* birth, struct held_owner* owner)
 {
 	int ret;
 	int linux_flags;
+	*owner = (struct held_owner){0};
 
 	struct vchroot_expand_args vc;
 	ret = vchroot_prepare(&vc, atfd(fd), path,
@@ -56,6 +63,17 @@ static int resolved_stat(int fd, const char* path, int flag,
 #else
 	ret = LINUX_SYSCALL(__NR_fstat, object_fd, lstat);
 #endif
+#if defined(DARLING_MANAGED_PATH_STAT) && !defined(VARIANT_DYLD)
+	if (ret == 0) {
+		ret = dserver_rpc_legacy_held_owner(object_fd, &owner->bound, &owner->uid, &owner->gid);
+		if (ret > 0 || (ret == 0 && (owner->bound > 1 ||
+			(!owner->bound && (owner->uid || owner->gid)) ||
+			owner->uid == UINT32_MAX || owner->gid == UINT32_MAX))) {
+			LINUX_SYSCALL(__NR_close, object_fd);
+			return -EIO;
+		}
+	}
+#endif
 	if (ret == 0) {
 		*bsd_flags = darling_bsdflags_applies(lstat->st_mode) ? darling_bsdflags_get_fd(object_fd) : 0;
 		if (birth)
@@ -75,11 +93,13 @@ static int resolved_stat(int fd, const char* path, int flag,
 static long native_fstatat(int fd, const char* path, struct stat* stat, int flag)
 {
 	struct linux_stat lstat;
+	struct held_owner owner;
 	unsigned int bsd_flags;
-	int ret = resolved_stat(fd, path, flag, &lstat, &bsd_flags, NULL);
+	int ret = resolved_stat(fd, path, flag, &lstat, &bsd_flags, NULL, &owner);
 	if (ret < 0)
 		return ret;
 	stat_linux_to_bsd(&lstat, stat);
+	if (owner.bound) stat_set_guest_owner(stat, owner.uid, owner.gid);
 	stat_set_flags(stat, bsd_flags);
 	return 0;
 }
@@ -89,12 +109,14 @@ static long native_fstatat(int fd, const char* path, struct stat* stat, int flag
 static long native_fstatat64(int fd, const char* path, darling_stat64_t* stat, int flag)
 {
 	struct linux_stat lstat;
+	struct held_owner owner;
 	unsigned int bsd_flags;
 	struct darling_birthtime birth;
-	int ret = resolved_stat(fd, path, flag, &lstat, &bsd_flags, &birth);
+	int ret = resolved_stat(fd, path, flag, &lstat, &bsd_flags, &birth, &owner);
 	if (ret < 0)
 		return ret;
 	stat_linux_to_bsd64(&lstat, stat);
+	if (owner.bound) stat_set_guest_owner64(stat, owner.uid, owner.gid);
 	stat_set_birthtime64(stat, birth.seconds, birth.nanoseconds);
 	stat_set_flags64(stat, bsd_flags);
 	return 0;

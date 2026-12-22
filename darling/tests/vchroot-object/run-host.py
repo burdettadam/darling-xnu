@@ -138,6 +138,9 @@ int fixture_convert_owner(uint32_t native_uid, uint32_t native_gid, int wide,
     return 0;
 }
 '''
+        if "void stat_set_guest_owner(" in conversion:
+            for name in ("stat_set_guest_owner", "stat_set_guest_owner64"):
+                converter += function(conversion, name) + "\n"
         if "void stat_set_birthtime64(" in conversion:
             converter += function(conversion, "stat_set_birthtime64")
         (work / "conversion.c").write_text(converter)
@@ -157,10 +160,16 @@ int fixture_convert_owner(uint32_t native_uid, uint32_t native_gid, int wide,
 
         darwin = ["-isystem", str(work / "darwin-errno"), "-D__DARWIN_UNIX03=1", "-D__DARWIN_C_LEVEL=200809L"]
         compile_file(work / "errno.c", darwin + ["-Wno-override-init", "-Wno-sign-compare"])
+        if not args.baseline:
+            rpc = work / "override/darlingserver/rpc.h"
+            rpc.parent.mkdir(exist_ok=True)
+            rpc.write_text("int dserver_rpc_legacy_held_owner(int, uint32_t*, uint32_t*, uint32_t*);\n")
+            flags += ["-DOWNER_CONTROL"]
         for source in adapters:
+            owner = ["-DDARLING_MANAGED_PATH_STAT"] if not args.baseline and source.name == "fstatat.c" else []
             # The historical lstat body uses strcpy without including its
             # declaration; supply the host prototype, without changing it.
-            compile_file(source, darwin + ["-include", "string.h", "-Dvchroot_expand=observed_expand",
+            compile_file(source, darwin + owner + ["-include", "string.h", "-Dvchroot_expand=observed_expand",
                          "-Dvchroot_resolve=observed_resolve"])
         compile_file(work / "common-at.c", ["-Werror"])
         compile_file(work / "conversion.c", ["-Werror"])
