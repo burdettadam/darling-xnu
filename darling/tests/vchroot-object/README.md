@@ -21,8 +21,11 @@ source object can change while its descriptor remains open.
 
 ## Compatibility and authority boundary
 
-The shared stat converters read the querying process's real guest UID and
-GID from one credential snapshot. This fallback does not establish trusted image origin,
+The shared stat converters report the held native object's UID and GID
+through the same namespace translation as native getattrlist. Changing the
+querying guest process's credentials no longer changes an object's reported
+backing owner. This follows the file status contract (stat(2)), not a
+particular application. The fallback does not establish trusted image origin,
 guest ownership, an installation generation, access authority, a persistent
 object key, or a filesystem metadata format. It changes no backend or mount
 options. It does not implement the later common ownership/access/mutation
@@ -82,10 +85,11 @@ therefore do not prove Darwin ABI layout, a running Process credential snapshot,
 character/block-device conversion, full guest execution or mounted OverlayFS
 behavior.
 
-The 377 checks cover:
+The controls cover:
 
-- A single real UID/GID read for each conversion, including preservation
-  of high-bit IDs in both stat layouts.
+- Stable native UID/GID projection without reading caller credentials,
+  including independent owner/group translation and preservation of high-bit
+  IDs in both stat layouts.
 
 - Creation times for wide-inode queries on both resolver paths. Compare seconds
   and nanoseconds with Linux statx on the selected file. If the syscall is
@@ -99,7 +103,7 @@ The 377 checks cover:
   and native cwd, ordinary and `O_PATH` dirfds, and explicit host exports.
 - Native `/proc/self/fd` pipe magic links with final follow and nofollow,
   without opening the pipe for reading.
-- Existing guest owner conversion, public input errors, invalid-flag precedence
+- Native owner conversion, public input errors, invalid-flag precedence
   and the explicitly retained compatibility limitations above.
 - Rename or unlink plus filename replacement both immediately after binding and
   between native stat and BSD-flags observation. The helper must observe the

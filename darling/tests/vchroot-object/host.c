@@ -221,7 +221,8 @@ static int same_metadata(const struct vch_guest_stat* guest, const struct stat* 
 {
     return guest->st_dev == native->st_dev && guest->st_ino == native->st_ino &&
         guest->st_mode == native->st_mode && guest->st_size == native->st_size &&
-        guest->st_nlink == native->st_nlink && guest->st_uid == 501 && guest->st_gid == 20;
+        guest->st_nlink == native->st_nlink && guest->st_uid == native->st_uid &&
+        guest->st_gid == native->st_gid;
 }
 
 static void metadata_contracts(int walk)
@@ -244,8 +245,8 @@ static void metadata_contracts(int walk)
         long result = query(api, root_fd, "/target", 0, &out);
         named_check(result == 0 && same_metadata(&out, &native) && out.st_flags == first_flags,
                     "contract", walk, api, "regular metadata, flags and existing guest owner conversion");
-        named_check(result == 0 && pair_reads == 1 && scalar_reads == 0,
-                    "contract", walk, api, "legacy UID and GID come from one credential snapshot");
+        named_check(result == 0 && pair_reads == 0 && scalar_reads == 0,
+                    "contract", walk, api, "native owner projection never consults caller credentials");
         if (api & 1) {
             // Darwin stat(2) specifies birth time only for 64-bit inodes,
             // with zero seconds and nanoseconds when it is unavailable.
@@ -268,8 +269,8 @@ static void metadata_contracts(int walk)
         real_uid = -2;
         real_gid = INT32_MIN;
         result = query(api, root_fd, "/target", 0, &out);
-        named_check(result == 0 && out.st_uid == UINT32_C(0xfffffffe) && out.st_gid == UINT32_C(0x80000000),
-                    "contract", walk, api, "legacy owner preserves unsigned Darwin IDs");
+        named_check(result == 0 && same_metadata(&out, &native),
+                    "contract", walk, api, "owner stays stable when caller IDs change");
         real_uid = 501;
         real_gid = 20;
         memset(&out, 0, sizeof(out));
@@ -553,8 +554,23 @@ int main(int argc, char** argv)
               "stat keeps native root ownership");
         require(fixture_convert_owner(1000, 1000, wide, &uid, &gid) == 0,
                 "convert ordinary native metadata");
-        check(uid == 501 && gid == 20, wide ? "stat64 retains prefix owner fallback" :
-              "stat retains prefix owner fallback");
+        check(uid == 1000 && gid == 1000, wide ? "stat64 reports native file ownership" :
+              "stat reports native file ownership");
+        real_uid = -2;
+        real_gid = INT32_MIN;
+        require(fixture_convert_owner(1000, 1000, wide, &uid, &gid) == 0,
+                "convert the same object under different guest caller IDs");
+        check(uid == 1000 && gid == 1000, "caller changes do not change native ownership");
+        require(fixture_convert_owner(UINT32_C(0xfffffffe), UINT32_C(0x80000000),
+                wide, &uid, &gid) == 0, "convert high unsigned native ownership");
+        check(uid == UINT32_C(0xfffffffe) && gid == UINT32_C(0x80000000),
+              "native owner conversion preserves unsigned IDs");
+        require(fixture_convert_owner(0, 42, wide, &uid, &gid) == 0, "convert mixed native owner");
+        check(uid == 0 && gid == 42, "owner and group map independently");
+        require(fixture_convert_owner(42, 0, wide, &uid, &gid) == 0, "convert mixed native group");
+        check(uid == 42 && gid == 0, "group translation does not change owner");
+        real_uid = 501;
+        real_gid = 20;
     }
     path_join(prefix, sizeof(prefix), argv[1], "prefix");
     path_join(outside, sizeof(outside), argv[1], "outside");
