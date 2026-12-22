@@ -174,7 +174,7 @@ long darling_readonly_stat64_path_dispatch_bsd(const char* path, size_t native_p
 }
 
 #if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
-static int managed_at_stat(int directory, const char* captured, size_t length,
+int darling_managed_at_stat(int directory, const char* captured, size_t length,
 	int flags, struct darling_recorded_path_stat* values)
 {
 	if (flags & ~BSD_AT_SYMLINK_NOFOLLOW)
@@ -204,7 +204,7 @@ static int select_at_path(int directory, const char* path, size_t native_page_si
 		return result;
 	if (*route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
 		return -LINUX_EBADMSG;
-	return managed_at_stat(directory, captured, (size_t)length, flags, values);
+	return darling_managed_at_stat(directory, captured, (size_t)length, flags, values);
 }
 
 long darling_readonly_stat_at_dispatch_bsd(int directory, const char* path, size_t native_page_size,
@@ -334,7 +334,7 @@ int darling_readonly_attribute_status(int fd, int by_path, const char* path,
 			(size_t)native_sysconf(LINUX_SC_PAGESIZE));
 		if (length <= 0)
 			return length ? (int)length : -LINUX_ENOENT;
-		error = managed_at_stat(fd, captured, (size_t)length, at_flags, &values);
+		error = darling_managed_at_stat(fd, captured, (size_t)length, at_flags, &values);
 	} else {
 		struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
 		error = acquire_stat_operand(fd, STAT_FILES, &operand);

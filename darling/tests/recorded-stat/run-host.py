@@ -52,10 +52,10 @@ with tempfile.TemporaryDirectory(prefix="darling-recorded-stat-") as temp:
     subprocess.run([sys.executable, str(server / "scripts/generate-rpc-wrappers.py"),
                     str(work / "generated/darlingserver/rpc.h"), str(work / "rpc-internal.h"),
                     str(work / "rpc.c"), "darlingserver/rpc.h"], check=True)
-    subprocess.run([compiler] + flags + ["-I" + str(work / "generated"),
+    subprocess.run([compiler] + flags + ["-isystem", str(work / "generated"),
                     "-DDARLING_TEST_PATH_STAT_DISPATCH=1", "-fsyntax-only",
                     str(here / "macho-probe.c")], check=True)
-    subprocess.run([compiler] + flags + ["-I" + str(work / "generated"),
+    subprocess.run([compiler] + flags + ["-isystem", str(work / "generated"),
                     "-DDARLING_TEST_PATH_STAT_DISPATCH=1", "-DDARLING_TEST_CWD_DISPATCH=1",
                     "-fsyntax-only", str(here / "macho-probe.c"),
                     str(emulation / "src/xnu_syscall/bsd/helper/stat/readonly_guest_stat.c")], check=True)

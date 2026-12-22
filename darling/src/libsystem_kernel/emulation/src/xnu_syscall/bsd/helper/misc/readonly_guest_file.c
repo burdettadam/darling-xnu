@@ -151,17 +151,15 @@ long darling_readonly_open_dispatch_bsd(int directory, const char* path, size_t 
 	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
 		return errno_linux_to_bsd(-LINUX_EBADMSG);
 #if defined(DARLING_TEST_PUBLIC_PATH_QUERIES) && !defined(VARIANT_DYLD)
-	// Resolve plain write opens with the existing effective-credential query.
-	// Propagate lookup errors without obtaining a lease or opening a host path.
+	// Match Server openNode: reject directories before read-only regular files.
+	// A single typed lookup checks traversal without acquiring a data lease.
 	const int access_mode = flags & ~BSD_O_CLOEXEC;
 	if (access_mode == BSD_O_WRONLY || access_mode == BSD_O_RDWR) {
-		const uint32_t mode = access_mode == BSD_O_WRONLY ? 2 : 6; // W_OK or R_OK | W_OK
-		const uint32_t basis = DSERVER_READONLY_FILESYSTEM_CREDENTIAL_EFFECTIVE;
-		const uint32_t follow = DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW;
-		error = bsd_at_uses_dirfd(directory, captured) ?
-			darling_readonly_access_at(directory, captured, (size_t)length, mode, basis, follow) :
-			darling_readonly_access_path(captured, (size_t)length, mode, basis, follow);
-		return errno_linux_to_bsd(error < 0 ? error : -LINUX_EROFS);
+		struct darling_recorded_path_stat status;
+		error = darling_managed_at_stat(directory, captured, (size_t)length, 0, &status);
+		if (error) return errno_linux_to_bsd(error < 0 ? error : -LINUX_EBADMSG);
+		return errno_linux_to_bsd(status.kind == DARLING_RECORDED_KIND_DIRECTORY ?
+			-LINUX_EISDIR : -LINUX_EROFS);
 	}
 #endif
 	int allowed_flags = BSD_O_CLOEXEC | BSD_O_NOFOLLOW;

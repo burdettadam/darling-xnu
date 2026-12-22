@@ -251,26 +251,7 @@ int darling_readonly_native_path(void)
     return namespace_route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE ? 0 : -EOPNOTSUPP;
 }
 #if defined(DARLING_TEST_PUBLIC_PATH_QUERIES)
-static unsigned write_queries;
-int darling_readonly_access_path(const char* path, size_t length, uint32_t mode, uint32_t basis, uint32_t policy)
-{
-    ++write_queries;
-    if (length != strlen(path) || basis != DSERVER_READONLY_FILESYSTEM_CREDENTIAL_EFFECTIVE ||
-        policy != DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW) abort();
-    if (!strcmp(path, "missing")) return -ENOENT;
-    if (!strcmp(path, "/regular") && mode == 6) return 0;
-    if (!strcmp(path, "regular") && mode == 2) return -EROFS;
-    abort();
-}
-int darling_readonly_access_at(int directory, const char* path, size_t length, uint32_t mode,
-    uint32_t basis, uint32_t policy)
-{
-    ++write_queries;
-    if (directory != -17 || length != strlen(path) || strcmp(path, "regular") || mode != 2 ||
-        basis != DSERVER_READONLY_FILESYSTEM_CREDENTIAL_EFFECTIVE ||
-        policy != DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW) abort();
-    return -EBADF;
-}
+static unsigned write_path_stats;
 #endif
 int darling_readonly_open_cwd(const char* path, size_t length, uint32_t policy,
     struct darling_readonly_operand* operand, struct darling_readonly_metadata* metadata)
@@ -386,10 +367,20 @@ int darling_readonly_path_stat_cwd(const char* path, size_t length, uint32_t pol
 {
     if (strlen(path) != length || length >= sizeof(captured_path)) abort();
     memcpy(captured_path, path, length + 1); final_policy = policy;
+#if defined(DARLING_TEST_PUBLIC_PATH_QUERIES)
+    ++write_path_stats;
+    if (!strcmp(path, "missing")) return -ENOENT;
+    if (!strcmp(path, "denied")) return -EACCES;
+    if (!strcmp(path, "route-change")) {
+        *route = DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE;
+        return 0;
+    }
+#endif
     *route = namespace_route;
     memset(output, 0, sizeof(*output));
     if (*route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED) {
-        output->kind = DARLING_RECORDED_KIND_REGULAR;
+        output->kind = !strcmp(path, "/directory") || !strcmp(path, "subdir") ?
+            DARLING_RECORDED_KIND_DIRECTORY : DARLING_RECORDED_KIND_REGULAR;
         darling_readonly_regular_stat(NULL, &output->fields);
     }
     return 0;
@@ -1041,13 +1032,19 @@ static void regular_file_controls(int native)
         sys_open_nocancel("regular", BSD_O_CLOEXEC | GUEST_O_DSYNC, 0) == bsd(-EOPNOTSUPP) &&
         opens == before, "managed opens still reject unsupported synchronization before acquiring a lease");
 #if defined(DARLING_TEST_PUBLIC_PATH_QUERIES)
+    unsigned path_before = write_path_stats, at_before = node_at_stats;
     check(sys_open_nocancel("regular", BSD_O_WRONLY, 0) == bsd(-EROFS) &&
         sys_open_nocancel("regular", BSD_O_WRONLY | BSD_O_CLOEXEC, 0) == bsd(-EROFS) &&
         sys_open_nocancel("missing", BSD_O_WRONLY, 0) == bsd(-ENOENT) &&
         sys_openat_nocancel(-17, "regular", BSD_O_WRONLY, 0) == bsd(-EBADF) &&
         sys_openat_nocancel(-17, "/regular", BSD_O_RDWR, 0) == bsd(-EROFS) &&
         sys_open_nocancel("regular", BSD_O_WRONLY | BSD_O_CREAT, 0600) == bsd(-EOPNOTSUPP) &&
-        write_queries == 5 && opens == before && native_calls == calls,
+        sys_open_nocancel("denied", BSD_O_RDWR, 0) == bsd(-EACCES) &&
+        sys_open_nocancel("route-change", BSD_O_WRONLY, 0) == bsd(-EBADMSG) &&
+        sys_openat_nocancel(-17, "/directory", BSD_O_WRONLY, 0) == bsd(-EISDIR) &&
+        write_path_stats == path_before + 7 && node_at_stats == at_before + 1 &&
+        final_policy == DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW &&
+        opens == before && native_calls == calls,
         "managed write opens retain lookup errors and never acquire a descriptor");
 #else
     check(sys_open_nocancel("regular", BSD_O_WRONLY, 0) == bsd(-EOPNOTSUPP),
@@ -1165,6 +1162,13 @@ static void directory_controls(void)
 {
     namespace_route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
     int directory = (int)sys_open_nocancel("/directory", BSD_O_RDONLY, 0);
+#if defined(DARLING_TEST_PUBLIC_PATH_QUERIES)
+    unsigned leases = opens, anchored = node_at_stats, native_before = native_calls;
+    check(sys_openat_nocancel(directory, "subdir", BSD_O_RDWR | BSD_O_CLOEXEC, 0) == bsd(-EISDIR) &&
+        sys_openat_nocancel(directory, "child", BSD_O_WRONLY, 0) == bsd(-EROFS) &&
+        node_anchor == directory && node_at_stats == anchored + 2 && opens == leases && native_calls == native_before,
+        "write refusal uses the directory anchor and distinguishes regular files from directories");
+#endif
     int options = (int)sys_open_nocancel("/directory", BSD_O_DIRECTORY | BSD_O_NONBLOCK | BSD_O_CLOEXEC, 0);
     check(directory >= 0 && options >= 0 && fcntl(directory, F_GETFD) == 0 &&
         fcntl(options, F_GETFD) == FD_CLOEXEC &&
