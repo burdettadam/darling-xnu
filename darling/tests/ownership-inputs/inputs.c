@@ -112,6 +112,20 @@ void stat_linux_to_bsd64(const struct linux_stat* from, darling_stat64_t* to)
     memset(to, 0xa5, sizeof(*to));
 }
 
+/* This fixture has no managed ownership RPC. A projection here would
+ * unexpectedly substitute guest IDs during native object validation. */
+void stat_set_guest_owner(struct stat* stat, unsigned int uid, unsigned int gid)
+{
+    (void)stat; (void)uid; (void)gid;
+    abort();
+}
+
+void stat_set_guest_owner64(darling_stat64_t* stat, unsigned int uid, unsigned int gid)
+{
+    (void)stat; (void)uid; (void)gid;
+    abort();
+}
+
 void stat_set_flags(struct stat* stat, unsigned int flags)
 {
     (void)stat;
