@@ -1,6 +1,7 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/stat/fstatat.h>
 
 #include <sys/errno.h>
+#include <stdint.h>
 #include <string.h>
 
 #include <darling/emulation/conversion/stat/common.h>

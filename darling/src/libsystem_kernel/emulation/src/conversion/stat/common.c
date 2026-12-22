@@ -6,6 +6,7 @@
 
 // NOTE: in this case, platform-include/sys/stat.h is used
 #include <sys/stat.h>
+#include <stdint.h>
 
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/common/simple.h>

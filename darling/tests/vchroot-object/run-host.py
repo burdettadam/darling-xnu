@@ -123,7 +123,21 @@ unsigned int stat_gid_linux_to_bsd(unsigned int gid) { return gid; }
         if "static void stat_legacy_owner(" in conversion:
             converter += function(conversion, "stat_legacy_owner") + "\n"
         if "static void stat_native_owner(" in conversion:
-            converter += function(conversion, "stat_native_owner") + "\n"
+            owner = function(conversion, "stat_native_owner")
+            # The fixture's guest-stat.h supplies fixed-width types that the
+            # platform stat header may omit. Compile the helper without that
+            # implicit dependency before testing both layouts below.
+            if not args.baseline:
+                headers = re.findall(r"^#include <stdint\.h>$", conversion.split(owner)[0], re.M)
+                probe = "\n".join(headers) + """
+struct linux_stat { unsigned int st_uid, st_gid; };
+unsigned int stat_uid_linux_to_bsd(unsigned int);
+unsigned int stat_gid_linux_to_bsd(unsigned int);
+""" + owner
+                subprocess.run(shlex.split(args.cc) + ["-std=gnu11", "-ffreestanding",
+                               "-x", "c", "-fsyntax-only", "-"], input=probe,
+                               text=True, check=True, timeout=30)
+            converter += owner + "\n"
         converter += "\n".join(function(conversion, name) for name in (
             "stat_linux_to_bsd", "stat_linux_to_bsd64", "stat_set_flags", "stat_set_flags64"))
         converter += '''
