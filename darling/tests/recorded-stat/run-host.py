@@ -59,6 +59,13 @@ with tempfile.TemporaryDirectory(prefix="darling-recorded-stat-") as temp:
                     "-DDARLING_TEST_PATH_STAT_DISPATCH=1", "-DDARLING_TEST_CWD_DISPATCH=1",
                     "-fsyntax-only", str(here / "macho-probe.c"),
                     str(emulation / "src/xnu_syscall/bsd/helper/stat/readonly_guest_stat.c")], check=True)
+    attached = work / "attached"
+    (attached / "darlingserver").mkdir(parents=True)
+    subprocess.run([sys.executable, str(server / "scripts/generate-rpc-wrappers.py"),
+                    str(attached / "darlingserver/rpc.h"), str(attached / "rpc-internal.h"),
+                    str(attached / "rpc.c"), "darlingserver/rpc.h", "--test-attached-stat"], check=True)
+    subprocess.run([compiler] + flags + ["-isystem", str(attached),
+                    "-DDARLING_TEST_PATH_STAT_DISPATCH=1", "-fsyntax-only", str(here / "macho-probe.c")], check=True)
     sources = [str(emulation / "src/conversion/stat/recorded.c"),
                     str(emulation / "src/common/user_memory.c"),
                     str(emulation / "src/xnu_syscall/bsd/helper/stat/readonly_guest_stat.c"),

@@ -276,6 +276,42 @@ int __darling_test_unattached_stat(size_t page)
 }
 
 #ifdef DSERVER_TEST_ATTACHED_STAT
+#if defined(DARLING_TEST_PATH_STAT_DISPATCH) && !defined(DARLING_TEST_CWD_DISPATCH)
+static int check_public_writable_stat(void)
+{
+	static const char source[] = "/opt/darling-ownership-contracts/writable-stat-fixture/data/source";
+	static const char alias[] = "/opt/darling-ownership-contracts/writable-stat-fixture/data/alias";
+	struct stat narrow, retained;
+	darling_stat64_t wide, linked, prior;
+	if (sys_stat(source, &narrow) || sys_lstat(alias, &retained) ||
+		sys_stat64(source, &wide) || sys_lstat64(alias, &linked))
+		return 21;
+	if (narrow.st_uid != 60010 || narrow.st_gid != 60020 || narrow.st_mode != (S_IFREG | 0644) ||
+		narrow.st_nlink != 2 || narrow.st_size != 7 || !narrow.st_ino ||
+		retained.st_uid != narrow.st_uid || retained.st_gid != narrow.st_gid ||
+		retained.st_ino != narrow.st_ino || retained.st_dev != narrow.st_dev ||
+		retained.st_mode != narrow.st_mode || retained.st_size != narrow.st_size ||
+		retained.st_nlink != narrow.st_nlink)
+		return 22;
+	for (unsigned i = 0; i < 2; ++i) {
+		const darling_stat64_t* current = i ? &linked : &wide;
+		if (current->st_uid != narrow.st_uid || current->st_gid != narrow.st_gid ||
+			current->st_ino != narrow.st_ino || current->st_dev != narrow.st_dev ||
+			current->st_mode != narrow.st_mode || current->st_size != narrow.st_size ||
+			current->st_nlink != narrow.st_nlink)
+			return 23;
+	}
+	__builtin_memcpy(&prior, &wide, sizeof(wide));
+	if (sys_lstat64("/opt/darling-ownership-contracts/writable-stat-fixture/data/unlisted",
+			&wide) != errno_linux_to_bsd(-LINUX_ENOENT) ||
+		sys_stat64("/opt/darling-ownership-contracts/writable-stat-fixture/neighbor/source",
+			&wide) != errno_linux_to_bsd(-LINUX_EOPNOTSUPP) ||
+		__builtin_memcmp(&wide, &prior, sizeof(wide)))
+		return 24;
+	return 0;
+}
+#endif
+
 static int check_attached_stat(size_t page, int resume)
 {
 	int result = __darling_test_unattached_stat(page);
@@ -285,10 +321,14 @@ static int check_attached_stat(size_t page, int resume)
 	if (result)
 		return result;
 	uint32_t version = 0, capacity = 0, limit = 0, caps = 0;
+	uint32_t expected = DSERVER_READONLY_FILESYSTEM_CAP_DEVELOPMENT_PATH_STAT;
+#if defined(DARLING_TEST_PATH_STAT_DISPATCH) && !defined(DARLING_TEST_CWD_DISPATCH)
+	expected |= DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH;
+#endif
 	if (dserver_rpc_readonly_filesystem_status(&version, &capacity, &limit, &caps) ||
 		version != DSERVER_READONLY_FILESYSTEM_PROTOCOL_VERSION ||
 		capacity != DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY || limit != DSERVER_READONLY_FILESYSTEM_READ_LIMIT ||
-		caps != DSERVER_READONLY_FILESYSTEM_CAP_DEVELOPMENT_PATH_STAT)
+		caps != expected)
 		return 4;
 	struct stat legacy;
 	darling_stat64_t wide, parent;
@@ -355,6 +395,10 @@ static int check_attached_stat(size_t page, int resume)
 		return 19;
 	for (unsigned i = 0; i < sizeof(seen) / sizeof(seen[0]); ++i)
 		if (seen[i] == wide.st_ino) return 20;
+#if defined(DARLING_TEST_PATH_STAT_DISPATCH) && !defined(DARLING_TEST_CWD_DISPATCH)
+	if ((result = check_public_writable_stat()))
+		return result;
+#endif
 	return dserver_rpc_test_finish_stat();
 }
 
