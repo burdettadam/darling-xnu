@@ -35,6 +35,15 @@ def main():
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         print("BLOCKED: native metadata controls require Linux x86_64", flush=True)
         return 2
+    for managed in ([False] if args.baseline else [False, True]):
+        status = run_profile(args, managed)
+        if status:
+            return status
+    return 0
+
+
+def run_profile(args, managed):
+    print("Metadata profile:", "managed" if managed else "legacy", flush=True)
     here = Path(__file__).resolve().parent
     checkout = here.parents[2]
     emulation = checkout / "darling/src/libsystem_kernel/emulation"
@@ -131,6 +140,7 @@ unsigned int stat_gid_linux_to_bsd(unsigned int gid) { return gid; }
                 headers = re.findall(r"^#include <stdint\.h>$", conversion.split(owner)[0], re.M)
                 probe = "\n".join(headers) + """
 struct linux_stat { unsigned int st_uid, st_gid; };
+void __getrealuidgid(int32_t*, int32_t*);
 unsigned int stat_uid_linux_to_bsd(unsigned int);
 unsigned int stat_gid_linux_to_bsd(unsigned int);
 """ + owner
@@ -174,19 +184,19 @@ int fixture_convert_owner(uint32_t native_uid, uint32_t native_gid, int wide,
 
         darwin = ["-isystem", str(work / "darwin-errno"), "-D__DARWIN_UNIX03=1", "-D__DARWIN_C_LEVEL=200809L"]
         compile_file(work / "errno.c", darwin + ["-Wno-override-init", "-Wno-sign-compare"])
-        if not args.baseline:
+        if managed:
             rpc = work / "override/darlingserver/rpc.h"
             rpc.parent.mkdir(exist_ok=True)
             rpc.write_text("int dserver_rpc_legacy_held_owner(int, uint32_t*, uint32_t*, uint32_t*);\n")
             flags += ["-DOWNER_CONTROL"]
         for source in adapters:
-            owner = ["-DDARLING_MANAGED_PATH_STAT"] if not args.baseline and source.name == "fstatat.c" else []
+            owner = ["-DDARLING_MANAGED_PATH_STAT"] if managed and source.name == "fstatat.c" else []
             # The historical lstat body uses strcpy without including its
             # declaration; supply the host prototype, without changing it.
             compile_file(source, darwin + owner + ["-include", "string.h", "-Dvchroot_expand=observed_expand",
                          "-Dvchroot_resolve=observed_resolve"])
         compile_file(work / "common-at.c", ["-Werror"])
-        compile_file(work / "conversion.c", ["-Werror"])
+        compile_file(work / "conversion.c", ["-Werror"] + (["-DDARLING_MANAGED_PATH_STAT"] if managed else []))
         # These warnings predate this increment in the complete TEST-mode resolver.
         compile_file(work / "resolver.c", ["-Wno-unused-parameter", "-Wno-sign-compare", "-Wno-cpp"])
         compile_file(here / "host.c", ["-Werror"])

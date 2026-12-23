@@ -15,6 +15,10 @@
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/conversion/stat/common.h>
 #include <darling/emulation/conversion/stat/dev.h>
+#ifndef DARLING_MANAGED_PATH_STAT
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getuid.h>
+#endif
+
 static unsigned int mapped_namespace_root(const char* path)
 {
 	char map[64];
@@ -78,12 +82,21 @@ unsigned int stat_gid_linux_to_bsd(unsigned int gid)
 
 static void stat_native_owner(const struct linux_stat* native, uint32_t* uid, uint32_t* gid)
 {
+#ifdef DARLING_MANAGED_PATH_STAT
 	// File status describes the held object, not the querying process
 	// (stat(2)). Use the same native ID translation as getattrlist.
 	// This fallback reports backing ownership only; it supplies no guest
 	// ownership record, access authorization or executable privilege.
 	*uid = stat_uid_linux_to_bsd(native->st_uid);
 	*gid = stat_gid_linux_to_bsd(native->st_gid);
+#else
+	// Legacy prefixes use the caller's paired guest IDs for non-root
+	// backing files. Preserve namespace translation for each root field.
+	int32_t real_uid, real_gid;
+	__getrealuidgid(&real_uid, &real_gid);
+	*uid = native->st_uid ? (uint32_t)real_uid : stat_uid_linux_to_bsd(0);
+	*gid = native->st_gid ? (uint32_t)real_gid : stat_gid_linux_to_bsd(0);
+#endif
 }
 
 void stat_linux_to_bsd(const struct linux_stat* lstat, struct stat* stat)

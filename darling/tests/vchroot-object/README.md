@@ -21,11 +21,11 @@ source object can change while its descriptor remains open.
 
 ## Compatibility and authority boundary
 
-The shared stat converters report the held native object's UID and GID
-through the same namespace translation as native getattrlist. Changing the
-querying guest process's credentials no longer changes an object's reported
-backing owner. This follows the file status contract (stat(2)), not a
-particular application. The fallback does not establish trusted image origin,
+The default legacy prefix maps non-root backing IDs to one paired guest
+credential snapshot. Each root field retains its namespace translation.
+With DARLING_MANAGED_PATH_STAT enabled, the conversion instead reports
+the held object's backing IDs until a bound guest owner is available.
+Neither fallback establishes trusted image origin,
 guest ownership, an installation generation, access authority, a persistent
 object key, or a filesystem metadata format. It changes no backend or mount
 options. It does not implement the later common ownership/access/mutation
@@ -87,7 +87,8 @@ behavior.
 
 The controls cover:
 
-- Stable native UID/GID projection without reading caller credentials,
+- Legacy prefix mapping with a single paired credential read.
+- Managed native UID/GID projection without reading caller credentials,
   including independent owner/group translation and preservation of high-bit
   IDs in both stat layouts.
 

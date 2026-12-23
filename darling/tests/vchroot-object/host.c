@@ -221,8 +221,14 @@ static int same_metadata(const struct vch_guest_stat* guest, const struct stat* 
 {
     return guest->st_dev == native->st_dev && guest->st_ino == native->st_ino &&
         guest->st_mode == native->st_mode && guest->st_size == native->st_size &&
-        guest->st_nlink == native->st_nlink && guest->st_uid == native->st_uid &&
+        guest->st_nlink == native->st_nlink &&
+#ifdef OWNER_CONTROL
+        guest->st_uid == native->st_uid &&
         guest->st_gid == native->st_gid;
+#else
+        guest->st_uid == (native->st_uid ? (uint32_t)real_uid : 0) &&
+        guest->st_gid == (native->st_gid ? (uint32_t)real_gid : 0);
+#endif
 }
 
 static void metadata_contracts(int walk)
@@ -245,8 +251,13 @@ static void metadata_contracts(int walk)
         long result = query(api, root_fd, "/target", 0, &out);
         named_check(result == 0 && same_metadata(&out, &native) && out.st_flags == first_flags,
                     "contract", walk, api, "regular metadata, flags and existing guest owner conversion");
+#ifndef OWNER_CONTROL
+        named_check(result == 0 && pair_reads == 1 && scalar_reads == 0,
+                    "contract", walk, api, "legacy prefix reads one guest ID pair");
+#else
         named_check(result == 0 && pair_reads == 0 && scalar_reads == 0,
                     "contract", walk, api, "native owner projection never consults caller credentials");
+#endif
         if (api & 1) {
             // Darwin stat(2) specifies birth time only for 64-bit inodes,
             // with zero seconds and nanoseconds when it is unavailable.
@@ -270,7 +281,7 @@ static void metadata_contracts(int walk)
         real_gid = INT32_MIN;
         result = query(api, root_fd, "/target", 0, &out);
         named_check(result == 0 && same_metadata(&out, &native),
-                    "contract", walk, api, "owner stays stable when caller IDs change");
+                    "contract", walk, api, "owner projection matches the selected profile after caller change");
         real_uid = 501;
         real_gid = 20;
         memset(&out, 0, sizeof(out));
@@ -566,6 +577,13 @@ int main(int argc, char** argv)
               "stat keeps native root ownership");
         require(fixture_convert_owner(1000, 1000, wide, &uid, &gid) == 0,
                 "convert ordinary native metadata");
+#ifndef OWNER_CONTROL
+        check(uid == 501 && gid == 20, "legacy prefix uses paired guest IDs");
+        require(fixture_convert_owner(0, 42, wide, &uid, &gid) == 0, "convert mixed legacy owner");
+        check(uid == 0 && gid == 20, "legacy owner maps independently");
+        require(fixture_convert_owner(42, 0, wide, &uid, &gid) == 0, "convert mixed legacy group");
+        check(uid == 501 && gid == 0, "legacy group maps independently");
+#else
         check(uid == 1000 && gid == 1000, wide ? "stat64 reports native file ownership" :
               "stat reports native file ownership");
         real_uid = -2;
@@ -581,6 +599,7 @@ int main(int argc, char** argv)
         check(uid == 0 && gid == 42, "owner and group map independently");
         require(fixture_convert_owner(42, 0, wide, &uid, &gid) == 0, "convert mixed native group");
         check(uid == 42 && gid == 0, "group translation does not change owner");
+#endif
         real_uid = 501;
         real_gid = 20;
     }
