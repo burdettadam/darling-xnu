@@ -298,6 +298,36 @@ int darling_readonly_fstat64_dispatch(int fd, darling_stat64_t* output,
 
 enum descriptor_stat_profile { STAT_OPEN, STAT_PIPE, STAT_FILES };
 
+#if defined(DARLING_TEST_WRITABLE_PUBLIC_STAT) && !defined(VARIANT_DYLD)
+long darling_fixture_fstat_bsd(int fd, struct stat* output, darling_native_stat_bsd_fn native_stat)
+{
+	struct darling_recorded_path_stat record;
+	int selected = 0;
+	int error = darling_writable_fixture_fstat(fd, &selected, &record);
+	if (error)
+		return errno_linux_to_bsd(error);
+	if (!selected)
+		return native_stat(fd, fd, output);
+	struct stat candidate;
+	error = darling_recorded_path_stat_project(&record, &candidate);
+	return errno_linux_to_bsd(error ? error : copy_stat(output, &candidate, sizeof(candidate)));
+}
+
+long darling_fixture_fstat64_bsd(int fd, darling_stat64_t* output, darling_native_stat64_bsd_fn native_stat)
+{
+	struct darling_recorded_path_stat record;
+	int selected = 0;
+	int error = darling_writable_fixture_fstat(fd, &selected, &record);
+	if (error)
+		return errno_linux_to_bsd(error);
+	if (!selected)
+		return native_stat(fd, fd, output);
+	darling_stat64_t candidate;
+	error = darling_recorded_path_stat_project64(&record, &candidate);
+	return errno_linux_to_bsd(error ? error : copy_stat(output, &candidate, sizeof(candidate)));
+}
+#endif
+
 static int acquire_stat_operand(int fd, enum descriptor_stat_profile profile,
 	struct darling_readonly_operand* operand)
 {

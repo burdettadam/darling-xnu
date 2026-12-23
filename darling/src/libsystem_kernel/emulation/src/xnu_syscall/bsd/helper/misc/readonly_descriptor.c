@@ -55,11 +55,11 @@ static int valid_metadata(const struct darling_readonly_metadata* metadata)
 		(metadata->mode & ~UINT32_C(07777)) == 0;
 }
 
-static int probe_required_capabilities(uint32_t required)
+static int read_capabilities(uint32_t* capabilities)
 {
-	uint32_t version = 0, capacity = 0, limit = 0, capabilities = 0;
+	uint32_t version = 0, capacity = 0, limit = 0;
 	int result = dserver_rpc_readonly_filesystem_status(&version, &capacity,
-		&limit, &capabilities);
+		&limit, capabilities);
 	if (result < 0)
 		return result;
 	if (result != 0)
@@ -68,10 +68,18 @@ static int probe_required_capabilities(uint32_t required)
 	 * Do not cache admission or reinterpret an old server's missing features. */
 	if (version != DSERVER_READONLY_FILESYSTEM_PROTOCOL_VERSION ||
 		capacity != DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY ||
-		limit != DSERVER_READONLY_FILESYSTEM_READ_LIMIT ||
-		(capabilities & required) != required)
+		limit != DSERVER_READONLY_FILESYSTEM_READ_LIMIT)
 		return -LINUX_EOPNOTSUPP;
 	return 0;
+}
+
+static int probe_required_capabilities(uint32_t required)
+{
+	uint32_t capabilities = 0;
+	int result = read_capabilities(&capabilities);
+	if (result)
+		return result;
+	return (capabilities & required) == required ? 0 : -LINUX_EOPNOTSUPP;
 }
 
 static int probe_capabilities(uint32_t additional_capabilities)
@@ -1070,7 +1078,7 @@ int darling_readonly_regular_path_stat_guest(const char* path, size_t native_pag
 }
 
 static int node_stat(int descriptor, const char* path, size_t length, uint32_t final_symlink,
-	int with_path, struct darling_recorded_path_stat* output)
+	int with_path, int fixture, struct darling_recorded_path_stat* output)
 {
 	if (!output)
 		return -LINUX_EFAULT;
@@ -1084,7 +1092,7 @@ static int node_stat(int descriptor, const char* path, size_t length, uint32_t f
 			final_symlink != DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN)
 			return -LINUX_EINVAL;
 	}
-	int result = probe_required_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_DESCRIPTORS);
+	int result = fixture ? 0 : probe_required_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_DESCRIPTORS);
 	if (result)
 		return result;
 	struct darling_recorded_path_stat selected = {0};
@@ -1107,6 +1115,7 @@ static int node_stat(int descriptor, const char* path, size_t length, uint32_t f
 	if (result < 0)
 		return result;
 	if (result || !darling_recorded_path_stat_valid_transport(&selected) ||
+		(fixture && selected.kind != DSERVER_READONLY_FILESYSTEM_KIND_REGULAR) ||
 		(!with_path && selected.kind != DSERVER_READONLY_FILESYSTEM_KIND_REGULAR &&
 		 selected.kind != DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY))
 		return -LINUX_EBADMSG;
@@ -1118,14 +1127,35 @@ int darling_readonly_node_stat(const struct darling_readonly_operand* operand,
 	struct darling_recorded_path_stat* output)
 {
 	int result = managed_operand(operand);
-	return result ? result : node_stat(operand->fd, NULL, 0, 0, 0, output);
+	return result ? result : node_stat(operand->fd, NULL, 0, 0, 0, 0, output);
 }
 
 int darling_readonly_stat_at(int directory, const char* path, size_t length,
 	uint32_t final_symlink, struct darling_recorded_path_stat* output)
 {
-	return node_stat(directory, path, length, final_symlink, 1, output);
+	return node_stat(directory, path, length, final_symlink, 1, 0, output);
 }
+
+#if defined(DARLING_TEST_WRITABLE_PUBLIC_STAT) && !defined(VARIANT_DYLD)
+int darling_writable_fixture_fstat(int descriptor, int* selected, struct darling_recorded_path_stat* output)
+{
+	if (descriptor < 0)
+		return -LINUX_EBADF;
+	uint32_t capabilities = 0;
+	int error = read_capabilities(&capabilities);
+	if (error)
+		return error;
+	*selected = !!(capabilities & DSERVER_READONLY_FILESYSTEM_CAP_WRITABLE_FIXTURE_FSTAT);
+	if (!*selected)
+		return 0;
+	long retained = native_fcntl(descriptor, LINUX_F_DUPFD_CLOEXEC, 0);
+	if (retained < 0)
+		return (int)retained;
+	error = node_stat((int)retained, NULL, 0, 0, 0, 1, output);
+	LINUX_SYSCALL(__NR_close, retained);
+	return error;
+}
+#endif
 
 int darling_readonly_descriptor_cwd(int descriptor, uint32_t operation)
 {

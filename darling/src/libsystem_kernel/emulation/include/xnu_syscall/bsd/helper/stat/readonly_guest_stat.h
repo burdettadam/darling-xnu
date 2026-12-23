@@ -90,6 +90,8 @@ int darling_readonly_fstat64_dispatch(int fd, darling_stat64_t* output,
  * without an error-domain round trip for native callbacks. */
 typedef long (*darling_native_stat_bsd_fn)(int retained_fd, int state_fd, struct stat* output);
 typedef long (*darling_native_stat64_bsd_fn)(int retained_fd, int state_fd, darling_stat64_t* output);
+long darling_fixture_fstat_bsd(int fd, struct stat* output, darling_native_stat_bsd_fn native_stat);
+long darling_fixture_fstat64_bsd(int fd, darling_stat64_t* output, darling_native_stat64_bsd_fn native_stat);
 long darling_readonly_fstat_open_dispatch_bsd(int fd, struct stat* output,
 	darling_native_stat_bsd_fn native_stat);
 long darling_readonly_fstat64_open_dispatch_bsd(int fd, darling_stat64_t* output,

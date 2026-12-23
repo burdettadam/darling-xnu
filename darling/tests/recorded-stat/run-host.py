@@ -65,7 +65,11 @@ with tempfile.TemporaryDirectory(prefix="darling-recorded-stat-") as temp:
                     str(attached / "darlingserver/rpc.h"), str(attached / "rpc-internal.h"),
                     str(attached / "rpc.c"), "darlingserver/rpc.h", "--test-attached-stat"], check=True)
     subprocess.run([compiler] + flags + ["-isystem", str(attached),
-                    "-DDARLING_TEST_PATH_STAT_DISPATCH=1", "-fsyntax-only", str(here / "macho-probe.c")], check=True)
+                    "-DDARLING_TEST_PATH_STAT_DISPATCH=1", "-DDARLING_TEST_WRITABLE_PUBLIC_STAT=1",
+                    "-fsyntax-only", str(here / "macho-probe.c"),
+                    str(emulation / "src/xnu_syscall/bsd/helper/stat/readonly_guest_stat.c"),
+                    str(emulation / "src/xnu_syscall/bsd/helper/misc/readonly_descriptor.c"),
+                    str(emulation / "src/xnu_syscall/bsd/impl/stat/fstat.c")], check=True)
     sources = [str(emulation / "src/conversion/stat/recorded.c"),
                     str(emulation / "src/common/user_memory.c"),
                     str(emulation / "src/xnu_syscall/bsd/helper/stat/readonly_guest_stat.c"),

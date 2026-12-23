@@ -19,6 +19,10 @@
 #include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/stat/readonly_guest_stat.h>
+#ifdef DARLING_TEST_WRITABLE_PUBLIC_STAT
+#include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
+#endif
 #if defined(DARLING_TEST_CWD_DISPATCH) && !defined(VARIANT_DYLD)
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/chdir.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
@@ -312,6 +316,55 @@ static int check_public_writable_stat(void)
 }
 #endif
 
+#ifdef DARLING_TEST_WRITABLE_PUBLIC_STAT
+static int check_public_writable_fstat(void)
+{
+	const char* paths[] = {
+		"/opt/darling-ownership-contracts/writable-stat-fixture/data/source",
+		"/opt/darling-ownership-contracts/writable-stat-fixture/data/alias",
+		"/opt/darling-ownership-contracts/lower",
+		"/opt/darling-ownership-contracts/writable-stat-fixture/data",
+	};
+	int fds[] = {-1, -1, -1, -1};
+	int result = 25;
+	for (unsigned i = 0; i < 4; ++i) {
+		fds[i] = (int)sys_open(paths[i], BSD_O_RDONLY | BSD_O_CLOEXEC, 0);
+		if (fds[i] < 0)
+			goto done;
+	}
+	struct stat narrow;
+	darling_stat64_t wide, by_name, prior;
+	result = 26;
+	if (sys_fstat(fds[0], &narrow) || sys_fstat64(fds[1], &wide) || sys_stat64(paths[0], &by_name))
+		goto done;
+	result = 27;
+	if (narrow.st_uid != 60010 || narrow.st_gid != 60020 || narrow.st_mode != (S_IFREG | 0644) ||
+		narrow.st_nlink != 2 || narrow.st_size != 7 || !narrow.st_ino ||
+		wide.st_uid != narrow.st_uid || wide.st_gid != narrow.st_gid ||
+		wide.st_mode != narrow.st_mode || wide.st_ino != narrow.st_ino ||
+		wide.st_dev != narrow.st_dev || wide.st_size != narrow.st_size || wide.st_nlink != narrow.st_nlink ||
+		by_name.st_uid != wide.st_uid || by_name.st_gid != wide.st_gid ||
+		by_name.st_mode != wide.st_mode || by_name.st_ino != wide.st_ino ||
+		by_name.st_dev != wide.st_dev || by_name.st_size != wide.st_size || by_name.st_nlink != wide.st_nlink)
+		goto done;
+	__builtin_memcpy(&prior, &wide, sizeof(wide));
+	result = 28;
+	if (sys_fstat64(fds[2], &wide) != errno_linux_to_bsd(-LINUX_ENOENT) ||
+		__builtin_memcmp(&wide, &prior, sizeof(wide)))
+		goto done;
+	result = 29;
+	if (sys_fstat64(fds[3], &wide) != errno_linux_to_bsd(-LINUX_EOPNOTSUPP) ||
+		__builtin_memcmp(&wide, &prior, sizeof(wide)))
+		goto done;
+	result = 0;
+done:
+	for (unsigned i = 0; i < 4; ++i)
+		if (fds[i] >= 0 && sys_close(fds[i]) && !result)
+			result = 30;
+	return result;
+}
+#endif
+
 static int check_attached_stat(size_t page, int resume)
 {
 	int result = __darling_test_unattached_stat(page);
@@ -324,6 +377,9 @@ static int check_attached_stat(size_t page, int resume)
 	uint32_t expected = DSERVER_READONLY_FILESYSTEM_CAP_DEVELOPMENT_PATH_STAT;
 #if defined(DARLING_TEST_PATH_STAT_DISPATCH) && !defined(DARLING_TEST_CWD_DISPATCH)
 	expected |= DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH;
+#endif
+#ifdef DARLING_TEST_WRITABLE_PUBLIC_STAT
+	expected |= DSERVER_READONLY_FILESYSTEM_CAP_WRITABLE_FIXTURE_FSTAT;
 #endif
 	if (dserver_rpc_readonly_filesystem_status(&version, &capacity, &limit, &caps) ||
 		version != DSERVER_READONLY_FILESYSTEM_PROTOCOL_VERSION ||
@@ -397,6 +453,10 @@ static int check_attached_stat(size_t page, int resume)
 		if (seen[i] == wide.st_ino) return 20;
 #if defined(DARLING_TEST_PATH_STAT_DISPATCH) && !defined(DARLING_TEST_CWD_DISPATCH)
 	if ((result = check_public_writable_stat()))
+		return result;
+#endif
+#ifdef DARLING_TEST_WRITABLE_PUBLIC_STAT
+	if ((result = check_public_writable_fstat()))
 		return result;
 #endif
 	return dserver_rpc_test_finish_stat();

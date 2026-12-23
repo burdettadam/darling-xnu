@@ -77,6 +77,7 @@ int darling_readonly_open_node_at(int directory, const char* path, size_t length
 	struct darling_readonly_metadata* metadata);
 int darling_readonly_node_stat(const struct darling_readonly_operand* operand,
 	struct darling_recorded_path_stat* output);
+int darling_writable_fixture_fstat(int descriptor, int* selected, struct darling_recorded_path_stat* output);
 /* Resolve an already captured name in the selected managed namespace.
  * Absolute names ignore directory. A route change must never fall back. */
 #if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
