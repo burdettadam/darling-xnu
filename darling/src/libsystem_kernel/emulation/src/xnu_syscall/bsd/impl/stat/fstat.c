@@ -39,22 +39,6 @@ static int read_fstat(int fd, struct linux_stat* native)
 	return ret < 0 ? errno_linux_to_bsd(ret) : 0;
 }
 
-#if defined(DARLING_MANAGED_PATH_STAT) && !defined(VARIANT_DYLD)
-static int has_guest_owner(unsigned int native_mode)
-{
-	// Only regular files, directories and symlinks have installation records.
-	// Other objects keep native descriptor stat even when the FD table is full.
-	switch (native_mode & 0170000) {
-		case 0100000: // regular
-		case 0040000: // directory
-		case 0120000: // symbolic link
-			return 1;
-		default:
-			return 0;
-	}
-}
-#endif
-
 static int collect_fstat(int fd, int state_fd, struct linux_stat* native, unsigned int* flags,
 		struct darling_birthtime* birth, struct darling_held_owner* owner)
 {
@@ -64,7 +48,7 @@ static int collect_fstat(int fd, int state_fd, struct linux_stat* native, unsign
 		return ret;
 #if defined(DARLING_MANAGED_PATH_STAT) && !defined(VARIANT_DYLD)
 	int held = -1;
-	if (has_guest_owner(native->st_mode)) {
+	if (darling_stat_owner_type(native->st_mode)) {
 		// The first query only selects a path. Read again through a private
 		// duplicate so that native metadata and the owner reply describe one object.
 		held = LINUX_SYSCALL(__NR_fcntl, fd, DARLING_LINUX_F_DUPFD_CLOEXEC, 0);
@@ -72,7 +56,7 @@ static int collect_fstat(int fd, int state_fd, struct linux_stat* native, unsign
 			return errno_linux_to_bsd(held);
 		fd = held = darling_internal_fd(held);
 		ret = read_fstat(fd, native);
-		if (ret == 0 && has_guest_owner(native->st_mode))
+		if (ret == 0 && darling_stat_owner_type(native->st_mode))
 			ret = darling_stat_held_owner(fd, owner);
 	}
 #endif

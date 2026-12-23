@@ -13,6 +13,24 @@ struct darling_held_owner {
 #include <darlingserver/rpc.h>
 #endif
 
+static inline int darling_stat_owner_type(unsigned int native_mode)
+{
+#if defined(DARLING_MANAGED_PATH_STAT) && !defined(VARIANT_DYLD)
+	// Only regular files, directories and symlinks have installation records.
+	switch (native_mode & 0170000) {
+		case 0100000:
+		case 0040000:
+		case 0120000:
+			return 1;
+		default:
+			return 0;
+	}
+#else
+	(void)native_mode;
+	return 0;
+#endif
+}
+
 // The caller holds the descriptor through native observation and this lookup.
 static inline int darling_stat_held_owner(int fd, struct darling_held_owner* owner)
 {

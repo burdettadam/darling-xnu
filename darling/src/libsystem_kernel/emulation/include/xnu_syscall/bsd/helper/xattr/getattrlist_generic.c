@@ -8,6 +8,7 @@
 #include <darling/emulation/conversion/dirent/getdirentries.h>
 #include <darling/emulation/conversion/stat/common.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/stat/birthtime.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/stat/held_owner.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/fcntl/open.h>
 #include <darling/emulation/conversion/common_at.h>
@@ -34,6 +35,8 @@ struct darling_attribute_status;
 #endif
 
 #define ATTR_BIT_MAP_COUNT 5
+#define ATTR_CMN_OWNERID 0x00008000U
+#define ATTR_CMN_GRPID 0x00010000U
 
 #define COMMON_SUPPORTED (ATTR_CMN_FNDRINFO | ATTR_CMN_OBJTAG | 0x00000001 | 0x00000002 | 0x00000004 | \
 	0x00000008 | ATTR_CMN_OBJID | 0x00000200 | 0x00000400 | 0x00000800 | 0x00001000 | \
@@ -630,6 +633,7 @@ int bulk)
 	int returnSupportedAttributes;
 	int packInvalidAttributes;
 	struct linux_stat fileStat;
+	struct darling_held_owner owner = {0};
 	char* itemName = NULL;
 	__SIZE_TYPE__ itemNameLength = 0;
 	__SIZE_TYPE__ fullPathLength = 0;
@@ -675,6 +679,12 @@ int bulk)
 		rv = attribute_validate_request_for_kind(alist, options, S_ISDIR(fileStat.st_mode));
 		if (rv < 0)
 			return rv;
+		if (!recorded && (alist->commonattr & (ATTR_CMN_OWNERID | ATTR_CMN_GRPID)) &&
+				darling_stat_owner_type(fileStat.st_mode)) {
+			rv = darling_stat_held_owner(fd, &owner);
+			if (rv < 0)
+				return rv;
+		}
 	}
 
 	returnSupportedAttributes = (alist->commonattr & ATTR_CMN_RETURNED_ATTRS) != 0;
@@ -962,12 +972,14 @@ pack:
 				returned[0] &= ~ATTR_CMN_FNDRINFO;
 				continue;
 			}
-		} else if (width->bit == 0x00008000) {
+		} else if (width->bit == ATTR_CMN_OWNERID) {
 			// Recorded owners already use Darwin IDs. Only native stat
 			// results need the Linux user namespace translation.
-			*((uint32_t*)next) = recorded ? fileStat.st_uid : stat_uid_linux_to_bsd(fileStat.st_uid);
-		} else if (width->bit == 0x00010000) {
-			*((uint32_t*)next) = recorded ? fileStat.st_gid : stat_gid_linux_to_bsd(fileStat.st_gid);
+			*((uint32_t*)next) = owner.bound ? owner.uid :
+				(recorded ? fileStat.st_uid : stat_uid_linux_to_bsd(fileStat.st_uid));
+		} else if (width->bit == ATTR_CMN_GRPID) {
+			*((uint32_t*)next) = owner.bound ? owner.gid :
+				(recorded ? fileStat.st_gid : stat_gid_linux_to_bsd(fileStat.st_gid));
 		} else if (width->bit == 0x00020000) {
 			*((uint32_t*)next) = fileStat.st_mode;
 		} else if (width->bit == 0x00040000) {

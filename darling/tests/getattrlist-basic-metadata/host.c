@@ -50,6 +50,30 @@ static struct {
 } observation;
 static void replace_observed(void);
 
+#ifdef DARLING_MANAGED_PATH_STAT
+static int owner_reply, owner_fd = -1;
+static unsigned int owner_calls;
+static struct stat owner_backing;
+
+int dserver_rpc_legacy_held_owner(int fd, uint32_t* bound, uint32_t* uid, uint32_t* gid)
+{
+    *bound = *uid = *gid = 0;
+    if (owner_reply == 0)
+        return 0;
+    ++owner_calls;
+    struct stat held;
+    if (fd == owner_fd || fstat(fd, &held) != 0 ||
+        held.st_dev != owner_backing.st_dev || held.st_ino != owner_backing.st_ino)
+        fixture_abort();
+    if (owner_reply == 2)
+        return -EACCES;
+    *bound = owner_reply == 1;
+    *uid = 601;
+    *gid = 602;
+    return 0;
+}
+#endif
+
 int observed_resolve(struct vchroot_expand_args* args, unsigned int flags)
 {
     if (observation.active && observation.fail_resolve)
@@ -604,6 +628,39 @@ static void recorded_attributes(void)
 }
 #endif
 
+#ifdef DARLING_MANAGED_PATH_STAT
+static int protected_owner_fixture(void)
+{
+    char path[] = "/tmp/darling-attr-owner-XXXXXX";
+    owner_fd = mkstemp(path);
+    if (owner_fd < 0 || fstat(owner_fd, &owner_backing) != 0) fixture_abort();
+    struct attrlist request = { .bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_OWNERID | ATTR_CMN_GRPID };
+    const uint32_t expected[] = {12, 601, 602};
+    uint32_t result[3];
+    unsigned int failures_before = object_failures;
+    owner_reply = 1;
+    object_check(getattrlist(path, &request, result, sizeof(result), 0) == 0 &&
+        !memcmp(result, expected, sizeof(result)), "pathname packs the held guest owner and group");
+    object_check(fgetattrlist(owner_fd, &request, result, sizeof(result), 0) == 0 &&
+        !memcmp(result, expected, sizeof(result)), "descriptor packs the same held guest owner and group");
+    owner_reply = 2;
+    result[0] = 42;
+    object_check(fgetattrlist(owner_fd, &request, result, sizeof(result), 0) == -1 &&
+        errno == EACCES && result[0] == 42, "owner refusal preserves the attribute buffer");
+    owner_reply = 3;
+    object_check(getattrlist(path, &request, result, sizeof(result), 0) == -1 &&
+        errno == EIO && result[0] == 42, "invalid ownership preserves the attribute buffer");
+    request.commonattr = ATTR_CMN_ACCESSMASK;
+    object_check(fgetattrlist(owner_fd, &request, result, sizeof(result), 0) == 0 &&
+        owner_calls == 4, "mode-only attribute request does not ask for ownership");
+    if (close(owner_fd) != 0 || unlink(path) != 0) fixture_abort();
+    owner_reply = 0;
+    printf("getattrlist protected owner: %u failures\n", object_failures - failures_before);
+    return object_failures != failures_before;
+}
+#endif
+
 int main(void)
 {
     alarm(15);
@@ -619,5 +676,8 @@ int main(void)
     recorded_attributes();
 #endif
     int object_result = object_binding_fixture();
+#ifdef DARLING_MANAGED_PATH_STAT
+    if (protected_owner_fixture()) return 1;
+#endif
     return native_result ? native_result : scalar_result ? scalar_result : object_result;
 }
