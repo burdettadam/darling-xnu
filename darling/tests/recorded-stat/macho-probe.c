@@ -317,23 +317,30 @@ static int check_public_writable_stat(void)
 
 static int check_public_writable_fstat(void)
 {
-	const char* paths[] = {
-		"/opt/darling-ownership-contracts/writable-stat-fixture/data/source",
-		"/opt/darling-ownership-contracts/writable-stat-fixture/data/alias",
-		"/opt/darling-ownership-contracts/lower",
-		"/opt/darling-ownership-contracts/writable-stat-fixture/data",
+	enum { SOURCE, ALIAS, UNREGISTERED, FIXTURE_ROOT, LECTURED, OTHER_DIRECTORY, UNREGISTERED_DIR, FOREIGN_DIR, PATH_COUNT };
+	const char* paths[PATH_COUNT] = {
+		[SOURCE] = "/opt/darling-ownership-contracts/writable-stat-fixture/data/source",
+		[ALIAS] = "/opt/darling-ownership-contracts/writable-stat-fixture/data/alias",
+		[UNREGISTERED] = "/opt/darling-ownership-contracts/lower",
+		[FIXTURE_ROOT] = "/opt/darling-ownership-contracts/writable-stat-fixture/data",
+		[LECTURED] = "/opt/darling-ownership-contracts/writable-stat-fixture/data/private/var/db/sudo/lectured",
+		[OTHER_DIRECTORY] = "/opt/darling-ownership-contracts/writable-stat-fixture/data/private/var/run/sudo",
+		[UNREGISTERED_DIR] = "/opt/darling-ownership-contracts/writable-stat-fixture/stage",
+		[FOREIGN_DIR] = "/opt",
 	};
-	int fds[] = {-1, -1, -1, -1};
+	int fds[PATH_COUNT];
+	for (unsigned i = 0; i < PATH_COUNT; ++i)
+		fds[i] = -1;
 	int result = 25;
-	for (unsigned i = 0; i < 4; ++i) {
+	for (unsigned i = 0; i < PATH_COUNT; ++i) {
 		fds[i] = (int)sys_open(paths[i], BSD_O_RDONLY | BSD_O_CLOEXEC, 0);
 		if (fds[i] < 0)
 			goto done;
 	}
-	struct stat narrow;
+	struct stat narrow, prior_narrow;
 	darling_stat64_t wide, by_name, prior;
 	result = 26;
-	if (sys_fstat(fds[0], &narrow) || sys_fstat64(fds[1], &wide) || sys_stat64(paths[0], &by_name))
+	if (sys_fstat(fds[SOURCE], &narrow) || sys_fstat64(fds[ALIAS], &wide) || sys_stat64(paths[SOURCE], &by_name))
 		goto done;
 	result = 27;
 	if (narrow.st_uid != 60010 || narrow.st_gid != 60020 || narrow.st_mode != (S_IFREG | 0644) ||
@@ -347,16 +354,57 @@ static int check_public_writable_fstat(void)
 		goto done;
 	__builtin_memcpy(&prior, &wide, sizeof(wide));
 	result = 28;
-	if (sys_fstat64(fds[2], &wide) != errno_linux_to_bsd(-LINUX_ENOENT) ||
+	if (sys_fstat64(fds[UNREGISTERED], &wide) != errno_linux_to_bsd(-LINUX_ENOENT) ||
 		__builtin_memcmp(&wide, &prior, sizeof(wide)))
 		goto done;
 	result = 29;
-	if (sys_fstat64(fds[3], &wide) != errno_linux_to_bsd(-LINUX_EOPNOTSUPP) ||
+	if (sys_fstat64(fds[FIXTURE_ROOT], &wide) != errno_linux_to_bsd(-LINUX_EOPNOTSUPP) ||
+		__builtin_memcmp(&wide, &prior, sizeof(wide)))
+		goto done;
+	result = 31;
+	if (sys_fstat64(fds[OTHER_DIRECTORY], &wide) != errno_linux_to_bsd(-LINUX_EOPNOTSUPP) ||
+		__builtin_memcmp(&wide, &prior, sizeof(wide)))
+		goto done;
+	result = 32;
+	if (sys_fstat(fds[LECTURED], &narrow) || sys_fstat64(fds[LECTURED], &wide) || sys_stat64(paths[LECTURED], &by_name))
+		goto done;
+	result = 33;
+	if (narrow.st_uid || narrow.st_gid || narrow.st_mode != (S_IFDIR | 0700) || !narrow.st_ino || !narrow.st_nlink ||
+		wide.st_uid || wide.st_gid || wide.st_mode != narrow.st_mode || wide.st_ino != narrow.st_ino ||
+		wide.st_dev != narrow.st_dev || wide.st_nlink != narrow.st_nlink ||
+		by_name.st_uid || by_name.st_gid || by_name.st_mode != wide.st_mode || by_name.st_ino != wide.st_ino ||
+		by_name.st_dev != wide.st_dev || by_name.st_nlink != wide.st_nlink)
+		goto done;
+	__builtin_memcpy(&prior_narrow, &narrow, sizeof(narrow));
+	__builtin_memcpy(&prior, &wide, sizeof(wide));
+	result = 37;
+	if (sys_fstat(fds[UNREGISTERED_DIR], &narrow) != errno_linux_to_bsd(-LINUX_EOPNOTSUPP) ||
+		sys_fstat64(fds[UNREGISTERED_DIR], &wide) != errno_linux_to_bsd(-LINUX_EOPNOTSUPP) ||
+		__builtin_memcmp(&narrow, &prior_narrow, sizeof(narrow)) ||
+		__builtin_memcmp(&wide, &prior, sizeof(wide)))
+		goto done;
+	result = 38;
+	if (sys_fstat(fds[FOREIGN_DIR], &narrow) != errno_linux_to_bsd(-LINUX_EXDEV) ||
+		sys_fstat64(fds[FOREIGN_DIR], &wide) != errno_linux_to_bsd(-LINUX_EXDEV) ||
+		__builtin_memcmp(&narrow, &prior_narrow, sizeof(narrow)) ||
+		__builtin_memcmp(&wide, &prior, sizeof(wide)))
+		goto done;
+	int closed = fds[LECTURED];
+	fds[LECTURED] = -1;
+	result = 34;
+	if (sys_close(closed))
+		goto done;
+	result = 35;
+	if (sys_fstat(closed, &narrow) != errno_linux_to_bsd(-LINUX_EBADF) ||
+		__builtin_memcmp(&narrow, &prior_narrow, sizeof(narrow)))
+		goto done;
+	result = 36;
+	if (sys_fstat64(closed, &wide) != errno_linux_to_bsd(-LINUX_EBADF) ||
 		__builtin_memcmp(&wide, &prior, sizeof(wide)))
 		goto done;
 	result = 0;
 done:
-	for (unsigned i = 0; i < 4; ++i)
+	for (unsigned i = 0; i < PATH_COUNT; ++i)
 		if (fds[i] >= 0 && sys_close(fds[i]) && !result)
 			result = 30;
 	return result;
@@ -375,7 +423,8 @@ static int check_attached_stat(size_t page, int resume)
 	uint32_t expected = DSERVER_READONLY_FILESYSTEM_CAP_DEVELOPMENT_PATH_STAT;
 #if defined(DARLING_TEST_PATH_STAT_DISPATCH) && !defined(DARLING_TEST_CWD_DISPATCH)
 	expected |= DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH |
-		DSERVER_READONLY_FILESYSTEM_CAP_WRITABLE_FIXTURE_FSTAT;
+		DSERVER_READONLY_FILESYSTEM_CAP_WRITABLE_FIXTURE_FSTAT |
+		DSERVER_READONLY_FILESYSTEM_CAP_WRITABLE_FIXTURE_DIRECTORY_FSTAT;
 #endif
 	if (dserver_rpc_readonly_filesystem_status(&version, &capacity, &limit, &caps) ||
 		version != DSERVER_READONLY_FILESYSTEM_PROTOCOL_VERSION ||

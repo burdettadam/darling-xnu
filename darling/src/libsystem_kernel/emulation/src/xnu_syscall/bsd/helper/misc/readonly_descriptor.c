@@ -1077,8 +1077,14 @@ int darling_readonly_regular_path_stat_guest(const char* path, size_t native_pag
 	return 0;
 }
 
+enum descriptor_stat_selection {
+	MANAGED_NODE_STAT,
+	FIXTURE_FILE_STAT,
+	FIXTURE_FILE_AND_DIRECTORY_STAT,
+};
+
 static int node_stat(int descriptor, const char* path, size_t length, uint32_t final_symlink,
-	int with_path, int fixture, struct darling_recorded_path_stat* output)
+	int with_path, enum descriptor_stat_selection selection, struct darling_recorded_path_stat* output)
 {
 	if (!output)
 		return -LINUX_EFAULT;
@@ -1092,7 +1098,8 @@ static int node_stat(int descriptor, const char* path, size_t length, uint32_t f
 			final_symlink != DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN)
 			return -LINUX_EINVAL;
 	}
-	int result = fixture ? 0 : probe_required_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_DESCRIPTORS);
+	int result = selection == MANAGED_NODE_STAT ?
+		probe_required_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_DIRECTORY_DESCRIPTORS) : 0;
 	if (result)
 		return result;
 	struct darling_recorded_path_stat selected = {0};
@@ -1115,9 +1122,8 @@ static int node_stat(int descriptor, const char* path, size_t length, uint32_t f
 	if (result < 0)
 		return result;
 	if (result || !darling_recorded_path_stat_valid_transport(&selected) ||
-		(fixture && selected.kind != DSERVER_READONLY_FILESYSTEM_KIND_REGULAR) ||
 		(!with_path && selected.kind != DSERVER_READONLY_FILESYSTEM_KIND_REGULAR &&
-		 selected.kind != DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY))
+		 (selection == FIXTURE_FILE_STAT || selected.kind != DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY)))
 		return -LINUX_EBADMSG;
 	*output = selected;
 	return 0;
@@ -1127,13 +1133,13 @@ int darling_readonly_node_stat(const struct darling_readonly_operand* operand,
 	struct darling_recorded_path_stat* output)
 {
 	int result = managed_operand(operand);
-	return result ? result : node_stat(operand->fd, NULL, 0, 0, 0, 0, output);
+	return result ? result : node_stat(operand->fd, NULL, 0, 0, 0, MANAGED_NODE_STAT, output);
 }
 
 int darling_readonly_stat_at(int directory, const char* path, size_t length,
 	uint32_t final_symlink, struct darling_recorded_path_stat* output)
 {
-	return node_stat(directory, path, length, final_symlink, 1, 0, output);
+	return node_stat(directory, path, length, final_symlink, 1, MANAGED_NODE_STAT, output);
 }
 
 #if defined(DARLING_TEST_PATH_STAT_DISPATCH) && !defined(DARLING_TEST_CWD_DISPATCH) && !defined(VARIANT_DYLD)
@@ -1146,12 +1152,16 @@ int darling_writable_fixture_fstat(int descriptor, int* selected, struct darling
 	if (error)
 		return error;
 	*selected = !!(capabilities & DSERVER_READONLY_FILESYSTEM_CAP_WRITABLE_FIXTURE_FSTAT);
+	int directory = !!(capabilities & DSERVER_READONLY_FILESYSTEM_CAP_WRITABLE_FIXTURE_DIRECTORY_FSTAT);
+	if (directory && !*selected)
+		return -LINUX_EBADMSG;
 	if (!*selected)
 		return 0;
 	long retained = native_fcntl(descriptor, LINUX_F_DUPFD_CLOEXEC, 0);
 	if (retained < 0)
 		return (int)retained;
-	error = node_stat((int)retained, NULL, 0, 0, 0, 1, output);
+	enum descriptor_stat_selection selection = directory ? FIXTURE_FILE_AND_DIRECTORY_STAT : FIXTURE_FILE_STAT;
+	error = node_stat((int)retained, NULL, 0, 0, 0, selection, output);
 	LINUX_SYSCALL(__NR_close, retained);
 	return error;
 }
