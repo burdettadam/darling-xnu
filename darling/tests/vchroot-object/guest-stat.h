@@ -25,5 +25,7 @@ long sys_lstat(const char*, struct vch_guest_stat*);
 long sys_lstat64(const char*, struct vch_guest_stat64*);
 long sys_fstatat(int, const char*, struct vch_guest_stat*, int);
 long sys_fstatat64(int, const char*, struct vch_guest_stat64*, int);
+long sys_fstat(int, struct vch_guest_stat*);
+long sys_fstat64(int, struct vch_guest_stat64*);
 
 #endif
