@@ -19,7 +19,7 @@
 #include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/stat/readonly_guest_stat.h>
-#ifdef DARLING_TEST_WRITABLE_PUBLIC_STAT
+#if defined(DARLING_TEST_PATH_STAT_DISPATCH) && !defined(DARLING_TEST_CWD_DISPATCH)
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 #endif
@@ -314,9 +314,7 @@ static int check_public_writable_stat(void)
 		return 24;
 	return 0;
 }
-#endif
 
-#ifdef DARLING_TEST_WRITABLE_PUBLIC_STAT
 static int check_public_writable_fstat(void)
 {
 	const char* paths[] = {
@@ -376,10 +374,8 @@ static int check_attached_stat(size_t page, int resume)
 	uint32_t version = 0, capacity = 0, limit = 0, caps = 0;
 	uint32_t expected = DSERVER_READONLY_FILESYSTEM_CAP_DEVELOPMENT_PATH_STAT;
 #if defined(DARLING_TEST_PATH_STAT_DISPATCH) && !defined(DARLING_TEST_CWD_DISPATCH)
-	expected |= DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH;
-#endif
-#ifdef DARLING_TEST_WRITABLE_PUBLIC_STAT
-	expected |= DSERVER_READONLY_FILESYSTEM_CAP_WRITABLE_FIXTURE_FSTAT;
+	expected |= DSERVER_READONLY_FILESYSTEM_CAP_PATH_STAT_DISPATCH |
+		DSERVER_READONLY_FILESYSTEM_CAP_WRITABLE_FIXTURE_FSTAT;
 #endif
 	if (dserver_rpc_readonly_filesystem_status(&version, &capacity, &limit, &caps) ||
 		version != DSERVER_READONLY_FILESYSTEM_PROTOCOL_VERSION ||
@@ -454,8 +450,6 @@ static int check_attached_stat(size_t page, int resume)
 #if defined(DARLING_TEST_PATH_STAT_DISPATCH) && !defined(DARLING_TEST_CWD_DISPATCH)
 	if ((result = check_public_writable_stat()))
 		return result;
-#endif
-#ifdef DARLING_TEST_WRITABLE_PUBLIC_STAT
 	if ((result = check_public_writable_fstat()))
 		return result;
 #endif

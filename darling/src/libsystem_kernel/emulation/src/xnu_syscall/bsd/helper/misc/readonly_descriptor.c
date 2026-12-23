@@ -1136,7 +1136,7 @@ int darling_readonly_stat_at(int directory, const char* path, size_t length,
 	return node_stat(directory, path, length, final_symlink, 1, 0, output);
 }
 
-#if defined(DARLING_TEST_WRITABLE_PUBLIC_STAT) && !defined(VARIANT_DYLD)
+#if defined(DARLING_TEST_PATH_STAT_DISPATCH) && !defined(DARLING_TEST_CWD_DISPATCH) && !defined(VARIANT_DYLD)
 int darling_writable_fixture_fstat(int descriptor, int* selected, struct darling_recorded_path_stat* output)
 {
 	if (descriptor < 0)

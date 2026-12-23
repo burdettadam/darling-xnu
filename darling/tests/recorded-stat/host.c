@@ -24,6 +24,17 @@ _Static_assert(sizeof(((struct stat*)0)->st_ino) == 4 &&
 	sizeof(((struct stat*)0)->st_atimespec.tv_sec) == 8,
 	"selected public field widths");
 
+/* This host binary exercises pathname projection with a mocked transport. */
+#if defined(DARLING_TEST_PATH_STAT_DISPATCH) && !defined(DARLING_TEST_CWD_DISPATCH)
+int darling_writable_fixture_fstat(int fd, int* selected, struct darling_recorded_path_stat* output)
+{
+	(void)fd;
+	(void)selected;
+	(void)output;
+	return -ENOSYS;
+}
+#endif
+
 static unsigned checks, failures;
 static void check(int condition, const char* label)
 {

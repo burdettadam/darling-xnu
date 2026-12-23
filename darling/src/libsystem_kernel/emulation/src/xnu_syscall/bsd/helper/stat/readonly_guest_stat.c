@@ -298,7 +298,7 @@ int darling_readonly_fstat64_dispatch(int fd, darling_stat64_t* output,
 
 enum descriptor_stat_profile { STAT_OPEN, STAT_PIPE, STAT_FILES };
 
-#if defined(DARLING_TEST_WRITABLE_PUBLIC_STAT) && !defined(VARIANT_DYLD)
+#if defined(DARLING_TEST_PATH_STAT_DISPATCH) && !defined(DARLING_TEST_CWD_DISPATCH) && !defined(VARIANT_DYLD)
 long darling_fixture_fstat_bsd(int fd, struct stat* output, darling_native_stat_bsd_fn native_stat)
 {
 	struct darling_recorded_path_stat record;
