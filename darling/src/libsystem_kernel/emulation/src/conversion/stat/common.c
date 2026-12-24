@@ -90,12 +90,22 @@ static void stat_native_owner(const struct linux_stat* native, uint32_t* uid, ui
 	*uid = stat_uid_linux_to_bsd(native->st_uid);
 	*gid = stat_gid_linux_to_bsd(native->st_gid);
 #else
-	// Legacy prefixes use the caller's paired guest IDs for non-root
-	// backing files. Preserve namespace translation for each root field.
+	// Only project the launcher's own backing IDs. Linux has already
+	// applied mount idmaps. Keep foreign owners (including private homes)
+	// and translate root independently for each field.
+#ifdef __NR_getuid32
+	const uint32_t backing_uid = (uint32_t)LINUX_SYSCALL0(__NR_getuid32);
+	const uint32_t backing_gid = (uint32_t)LINUX_SYSCALL0(__NR_getgid32);
+#else
+	const uint32_t backing_uid = (uint32_t)LINUX_SYSCALL0(__NR_getuid);
+	const uint32_t backing_gid = (uint32_t)LINUX_SYSCALL0(__NR_getgid);
+#endif
 	int32_t real_uid, real_gid;
 	__getrealuidgid(&real_uid, &real_gid);
-	*uid = native->st_uid ? (uint32_t)real_uid : stat_uid_linux_to_bsd(0);
-	*gid = native->st_gid ? (uint32_t)real_gid : stat_gid_linux_to_bsd(0);
+	*uid = native->st_uid && native->st_uid == backing_uid ?
+		(uint32_t)real_uid : stat_uid_linux_to_bsd(native->st_uid);
+	*gid = native->st_gid && native->st_gid == backing_gid ?
+		(uint32_t)real_gid : stat_gid_linux_to_bsd(native->st_gid);
 #endif
 }
 

@@ -118,6 +118,9 @@ int fixture_owned_detail(struct vchroot_expand_args* args, unsigned int flags, i
             (work / (name + ".c")).write_text(read(source_prefix + relative))
         conversion = read(source_prefix + "src/conversion/stat/common.c")
         converter = '''#include "guest-stat.h"
+#include <sys/syscall.h>
+extern long syscall(long, ...);
+#define LINUX_SYSCALL0(number) syscall(number)
 #define stat vch_guest_stat
 #define stat64 vch_guest_stat64
 #include <darling/emulation/conversion/stat/common.h>
@@ -139,6 +142,9 @@ unsigned int stat_gid_linux_to_bsd(unsigned int gid) { return gid; }
             if not args.baseline:
                 headers = re.findall(r"^#include <stdint\.h>$", conversion.split(owner)[0], re.M)
                 probe = "\n".join(headers) + """
+#include <sys/syscall.h>
+extern long syscall(long, ...);
+#define LINUX_SYSCALL0(number) syscall(number)
 struct linux_stat { unsigned int st_uid, st_gid; };
 void __getrealuidgid(int32_t*, int32_t*);
 unsigned int stat_uid_linux_to_bsd(unsigned int);

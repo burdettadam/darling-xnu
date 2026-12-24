@@ -21,8 +21,8 @@ source object can change while its descriptor remains open.
 
 ## Compatibility and authority boundary
 
-The default legacy prefix maps non-root backing IDs to one paired guest
-credential snapshot. Each root field retains its namespace translation.
+The default legacy prefix maps the launcher's own non-root Linux IDs to one paired
+guest credential snapshot. Foreign native owners retain their Linux IDs. Each root field retains its namespace translation.
 With DARLING_MANAGED_PATH_STAT enabled, the conversion instead reports
 the held object's backing IDs until a bound guest owner is available.
 Neither fallback establishes trusted image origin,

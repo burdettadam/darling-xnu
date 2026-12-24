@@ -226,8 +226,8 @@ static int same_metadata(const struct vch_guest_stat* guest, const struct stat* 
         guest->st_uid == native->st_uid &&
         guest->st_gid == native->st_gid;
 #else
-        guest->st_uid == (native->st_uid ? (uint32_t)real_uid : 0) &&
-        guest->st_gid == (native->st_gid ? (uint32_t)real_gid : 0);
+        guest->st_uid == (native->st_uid && native->st_uid == getuid() ? (uint32_t)real_uid : native->st_uid) &&
+        guest->st_gid == (native->st_gid && native->st_gid == getgid() ? (uint32_t)real_gid : native->st_gid);
 #endif
 }
 
@@ -578,11 +578,19 @@ int main(int argc, char** argv)
         require(fixture_convert_owner(1000, 1000, wide, &uid, &gid) == 0,
                 "convert ordinary native metadata");
 #ifndef OWNER_CONTROL
-        check(uid == 501 && gid == 20, "legacy prefix uses paired guest IDs");
-        require(fixture_convert_owner(0, 42, wide, &uid, &gid) == 0, "convert mixed legacy owner");
-        check(uid == 0 && gid == 20, "legacy owner maps independently");
-        require(fixture_convert_owner(42, 0, wide, &uid, &gid) == 0, "convert mixed legacy group");
-        check(uid == 501 && gid == 0, "legacy group maps independently");
+        uint32_t other_uid = getuid() == 60010 ? 60011 : 60010;
+        uint32_t other_gid = getgid() == 60020 ? 60021 : 60020;
+        require(fixture_convert_owner(getuid(), getgid(), wide, &uid, &gid) == 0,
+                "convert launcher backing IDs");
+        check(uid == (getuid() ? 501u : 0u) && gid == (getgid() ? 20u : 0u),
+              "legacy prefix maps only the ordinary launcher");
+        require(fixture_convert_owner(other_uid, other_gid, wide, &uid, &gid) == 0,
+                "convert private home");
+        check(uid == other_uid && gid == other_gid, "foreign native home owner survives conversion");
+        require(fixture_convert_owner(0, other_gid, wide, &uid, &gid) == 0, "convert mixed legacy owner");
+        check(uid == 0 && gid == other_gid, "legacy owner maps independently");
+        require(fixture_convert_owner(other_uid, 0, wide, &uid, &gid) == 0, "convert mixed legacy group");
+        check(uid == other_uid && gid == 0, "legacy group maps independently");
 #else
         check(uid == 1000 && gid == 1000, wide ? "stat64 reports native file ownership" :
               "stat reports native file ownership");
