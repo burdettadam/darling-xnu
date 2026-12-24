@@ -40,7 +40,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/host_platform.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/exec_environment.h>
 
-#if defined(DARLING_TEST_PUBLIC_PATH_QUERIES) && !defined(VARIANT_DYLD)
+#ifndef VARIANT_DYLD
 #include <darling/emulation/common/user_memory.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
 #define LINUX_SC_PAGESIZE 30
@@ -262,11 +262,16 @@ long sys_execve_with_spawn_options(const char* fname, const char** argvp, const 
 	char classic_process_path_env[4096 + 16] = { '\0' };
 	size_t selected_root_length = 0;
 
-#if defined(DARLING_TEST_PUBLIC_PATH_QUERIES) && !defined(VARIANT_DYLD)
+#ifndef VARIANT_DYLD
+	// Select on every exec. Only an explicit native response may enter
+	// vchroot lookup. A managed refusal must never retry by pathname.
 	uint32_t route = UINT32_MAX;
 	ret = darling_readonly_file_route(&route);
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
+	if (ret != 0 || (route != DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE &&
+		route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED))
+		return -EPROTO;
 	if (route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED) {
 		long path_length = darling_copyinstr(vc.path, fname, sizeof(vc.path),
 			(size_t)native_sysconf(LINUX_SC_PAGESIZE));
@@ -319,7 +324,7 @@ long sys_execve_with_spawn_options(const char* fname, const char** argvp, const 
 		return -ENAMETOOLONG;
 	}
 
-#if defined(DARLING_TEST_PUBLIC_PATH_QUERIES) && !defined(VARIANT_DYLD)
+#ifndef VARIANT_DYLD
 	if (selected_exec) {
 		static const char suffix[] = "/usr/libexec/darling/mldr";
 		if (ret != 0 || mldr_path[0] != '/' ||
