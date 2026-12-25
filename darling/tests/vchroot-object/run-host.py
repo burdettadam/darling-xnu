@@ -196,7 +196,7 @@ int fixture_convert_owner(uint32_t native_uid, uint32_t native_gid, int wide,
             rpc.write_text("int dserver_rpc_legacy_held_owner(int, uint32_t*, uint32_t*, uint32_t*, uint32_t*);\n")
             flags += ["-DOWNER_CONTROL"]
         for source in adapters:
-            owner = ["-DDARLING_MANAGED_PATH_STAT"] if managed and source.name == "fstatat.c" else []
+            owner = ["-DDARLING_HELD_PATH_METADATA"] if managed and source.name == "fstatat.c" else []
             # The historical lstat body uses strcpy without including its
             # declaration; supply the host prototype, without changing it.
             compile_file(source, darwin + owner + ["-include", "string.h", "-Dvchroot_expand=observed_expand",

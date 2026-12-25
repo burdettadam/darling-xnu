@@ -20,7 +20,7 @@
 #define LINUX_SC_PAGESIZE 30
 #endif
 
-#if defined(DARLING_MANAGED_PATH_STAT) && !defined(VARIANT_DYLD)
+#if defined(DARLING_HELD_PATH_METADATA) && !defined(VARIANT_DYLD)
 #include <darlingserver/rpc.h>
 #endif
 
@@ -64,7 +64,7 @@ static int resolved_stat(int fd, const char* path, int flag,
 #else
 	ret = LINUX_SYSCALL(__NR_fstat, object_fd, lstat);
 #endif
-#if defined(DARLING_MANAGED_PATH_STAT) && !defined(VARIANT_DYLD)
+#if defined(DARLING_HELD_PATH_METADATA) && !defined(VARIANT_DYLD)
 	if (ret == 0) {
 		ret = dserver_rpc_legacy_held_owner(object_fd, &owner->bound, &owner->uid, &owner->gid, &owner->permissions);
 		if (ret > 0 || (ret == 0 && (owner->bound > 1 || owner->permissions > 07777 ||
