@@ -555,10 +555,11 @@ static int descriptor_count(void)
 
 #ifdef OWNER_CONTROL
 static int owner_case;
-int dserver_rpc_legacy_held_owner(int fd, uint32_t* bound, uint32_t* uid, uint32_t* gid)
+int dserver_rpc_legacy_held_owner(int fd, uint32_t* bound, uint32_t* uid, uint32_t* gid, uint32_t* permissions)
 {
     require(fd == last_bound_fd && fcntl(fd, F_GETFD) >= 0, "owner query uses live resolved descriptor");
-    *bound = owner_case == 1;
+    *bound = owner_case == 1 || owner_case == 4;
+    *permissions = owner_case == 4 ? 010000 : (owner_case ? 04755 : 0);
     *uid = owner_case ? 1234 : 0;
     *gid = owner_case ? 5678 : 0;
     return owner_case == 2 ? -EACCES : 0;
@@ -646,9 +647,10 @@ int main(int argc, char** argv)
     for (int api = 0; api < 6; ++api) {
         struct vch_guest_stat out = {0};
         owner_case = 1;
-        check(!query(api, root_fd, "/target", 0, &out) && out.st_uid == 1234 && out.st_gid == 5678,
+        check(!query(api, root_fd, "/target", 0, &out) && out.st_uid == 1234 && out.st_gid == 5678 &&
+              S_ISREG(out.st_mode) && (out.st_mode & 07777) == 04755,
               "held ownership overrides native conversion");
-        for (owner_case = 2; owner_case <= 3; ++owner_case) {
+        for (owner_case = 2; owner_case <= 4; ++owner_case) {
             out.st_uid = 88; out.st_gid = 99;
             check(query(api, root_fd, "/target", 0, &out) < 0 && out.st_uid == 88 && out.st_gid == 99,
                   "refusal and mixed native replies preserve guest output");

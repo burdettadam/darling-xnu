@@ -24,7 +24,7 @@
 #include <darlingserver/rpc.h>
 #endif
 
-struct held_owner { uint32_t bound, uid, gid; };
+struct held_owner { uint32_t bound, uid, gid, permissions; };
 
 // Both stat ABIs use one held object for native metadata and BSD flags. A
 // pathname produced during compatibility expansion is never reopened after
@@ -66,13 +66,17 @@ static int resolved_stat(int fd, const char* path, int flag,
 #endif
 #if defined(DARLING_MANAGED_PATH_STAT) && !defined(VARIANT_DYLD)
 	if (ret == 0) {
-		ret = dserver_rpc_legacy_held_owner(object_fd, &owner->bound, &owner->uid, &owner->gid);
-		if (ret > 0 || (ret == 0 && (owner->bound > 1 ||
-			(!owner->bound && (owner->uid || owner->gid)) ||
+		ret = dserver_rpc_legacy_held_owner(object_fd, &owner->bound, &owner->uid, &owner->gid, &owner->permissions);
+		if (ret > 0 || (ret == 0 && (owner->bound > 1 || owner->permissions > 07777 ||
+			(!owner->bound && (owner->uid || owner->gid || owner->permissions)) ||
 			owner->uid == UINT32_MAX || owner->gid == UINT32_MAX))) {
 			LINUX_SYSCALL(__NR_close, object_fd);
 			return -EIO;
 		}
+		// Replace only the reported permission bits. Keep the type and
+		// all other fields from the descriptor used by the server.
+		if (!ret && owner->bound)
+			lstat->st_mode = (lstat->st_mode & ~07777u) | owner->permissions;
 	}
 #endif
 	if (ret == 0) {

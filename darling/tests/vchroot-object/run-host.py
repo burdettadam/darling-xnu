@@ -193,7 +193,7 @@ int fixture_convert_owner(uint32_t native_uid, uint32_t native_gid, int wide,
         if managed:
             rpc = work / "override/darlingserver/rpc.h"
             rpc.parent.mkdir(exist_ok=True)
-            rpc.write_text("int dserver_rpc_legacy_held_owner(int, uint32_t*, uint32_t*, uint32_t*);\n")
+            rpc.write_text("int dserver_rpc_legacy_held_owner(int, uint32_t*, uint32_t*, uint32_t*, uint32_t*);\n")
             flags += ["-DOWNER_CONTROL"]
         for source in adapters:
             owner = ["-DDARLING_MANAGED_PATH_STAT"] if managed and source.name == "fstatat.c" else []
