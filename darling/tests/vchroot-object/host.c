@@ -33,6 +33,8 @@ int fixture_convert_owner(uint32_t, uint32_t, int, uint32_t*, uint32_t*);
 static unsigned int checks, failures;
 static char prefix[4096], outside[4096], victim[4096], retired[4096];
 static int root_fd, outside_fd, original_fd, last_bound_fd = -1;
+static int descriptor_query_fd = -1, descriptor_held_fd = -1;
+static int replace_before_pin;
 static int close_calls, xattr_calls, metadata_error, reuse_on_close, reuse_fd = -1;
 static int path_fd_xattr_errors, held_xattr_reads;
 static int birth_error, birth_missing;
@@ -57,6 +59,14 @@ static void check(int condition, const char* name)
     printf("%s %s\n", condition ? "PASS" : "FAIL", name);
     if (!condition)
         ++failures;
+}
+
+// These fixtures use ordinary files and pipes and never register /dev/bpf.
+volatile int bpf_device_fd_count;
+int bpf_device_stat(int fd, unsigned int* mode, int* rdev)
+{
+    (void)fd; (void)mode; (void)rdev;
+    return 0;
 }
 
 static void named_check(int condition, const char* group, int walk, int api, const char* detail)
@@ -120,8 +130,14 @@ long linux_syscall(long a1, long a2, long a3, long a4, long a5, long a6, int num
 {
     int metadata = number == SYS_fstat || number == SYS_newfstatat || number == SYS_lstat;
     int attribute = number == SYS_getxattr || number == SYS_lgetxattr || number == SYS_fgetxattr;
+    int pin = descriptor_query_fd >= 0 && number == SYS_openat && a3 == (O_PATH | O_CLOEXEC);
+    if (pin && replace_before_pin)
+        require(dup2(root_fd, descriptor_query_fd) == descriptor_query_fd, "reuse descriptor before pin");
+    int duplicate = descriptor_query_fd >= 0 && number == SYS_fcntl && a2 == F_DUPFD_CLOEXEC &&
+                    (a1 == descriptor_query_fd || a1 == descriptor_held_fd);
     if (number == SYS_statx) {
-        require(a1 == last_bound_fd && a2 && !*(const char*)a2 && a3 == AT_EMPTY_PATH &&
+        int selected = descriptor_query_fd >= 0 ? descriptor_held_fd : last_bound_fd;
+        require(a1 == selected && a2 && !*(const char*)a2 && a3 == AT_EMPTY_PATH &&
                 a4 == STATX_BTIME, "birth time uses the selected descriptor");
         if (birth_error)
             return -ENOSYS;
@@ -131,7 +147,7 @@ long linux_syscall(long a1, long a2, long a3, long a4, long a5, long a6, int num
             st->stx_mask = 0;
             return 0;
         }
-    } else if (!metadata && !attribute && number != SYS_close) {
+    } else if (!metadata && !attribute && !pin && !duplicate && number != SYS_close) {
         fprintf(stderr, "FAIL: unexpected adapter syscall %d\n", number);
         ++failures;
         return -ENOSYS;
@@ -143,6 +159,8 @@ long linux_syscall(long a1, long a2, long a3, long a4, long a5, long a6, int num
     long result = syscall(number, a1, a2, a3, a4, a5, a6);
     if (result < 0)
         result = -errno;
+    if ((pin || duplicate) && result >= 0)
+        descriptor_held_fd = result;
     if (number == SYS_fgetxattr && a1 == last_bound_fd && result == -EBADF)
         ++path_fd_xattr_errors;
     if (number == SYS_getxattr && last_bound_fd >= 0) {
@@ -557,7 +575,16 @@ static int descriptor_count(void)
 static int owner_case;
 int dserver_rpc_legacy_held_owner(int fd, uint32_t* bound, uint32_t* uid, uint32_t* gid, uint32_t* permissions)
 {
-    require(fd == last_bound_fd && fcntl(fd, F_GETFD) >= 0, "owner query uses live resolved descriptor");
+    if (descriptor_query_fd >= 0) {
+        struct stat retained, borrowed;
+        require(fd != descriptor_query_fd && fd == descriptor_held_fd && (fcntl(fd, F_GETFL) & O_PATH) &&
+                (fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0 &&
+                fstat(fd, &retained) == 0 && fstat(descriptor_query_fd, &borrowed) == 0 &&
+                retained.st_dev == borrowed.st_dev && retained.st_ino == borrowed.st_ino,
+                "owner query holds a private descriptor for the same object");
+    } else {
+        require(fd == last_bound_fd && fcntl(fd, F_GETFD) >= 0, "owner query uses live resolved descriptor");
+    }
     *bound = owner_case == 1 || owner_case == 4;
     *permissions = owner_case == 4 ? 010000 : (owner_case ? 04755 : 0);
     *uid = owner_case ? 1234 : 0;
@@ -565,6 +592,94 @@ int dserver_rpc_legacy_held_owner(int fd, uint32_t* bound, uint32_t* uid, uint32
     return owner_case == 2 ? -EACCES : 0;
 }
 #endif
+
+static long descriptor_query(int wide, int fd, struct vch_guest_stat* output)
+{
+    descriptor_query_fd = descriptor_held_fd = fd;
+    long result;
+    if (wide) {
+        struct vch_guest_stat64 wide_output;
+        memcpy(&wide_output, output, sizeof(wide_output));
+        result = sys_fstat64(fd, &wide_output);
+        memcpy(output, &wide_output, sizeof(wide_output));
+    } else {
+        result = sys_fstat(fd, output);
+    }
+    descriptor_query_fd = descriptor_held_fd = -1;
+    return result;
+}
+
+static void descriptor_owner_contracts(void)
+{
+    struct stat native;
+    require(fstat(original_fd, &native) == 0, "read ordinary backing descriptor");
+    for (int wide = 0; wide != 2; ++wide) {
+        struct vch_guest_stat out = {0};
+        int count = descriptor_count();
+        struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+        require(fcntl(original_fd, F_SETLK, &lock) == 0, "lock descriptor before stat");
+        check(descriptor_query(wide, original_fd, &out) == 0 &&
+              same_metadata(&out, &native) && out.st_flags == first_flags,
+              "descriptor stat preserves ordinary owner conversion and flags");
+        pid_t parent = getpid(), probe = fork();
+        require(probe >= 0, "start independent lock observer");
+        if (!probe)
+            _exit(fcntl(original_fd, F_GETLK, &lock) == 0 && lock.l_type == F_WRLCK &&
+                  lock.l_pid == parent ? 0 : 1);
+        int status;
+        check(waitpid(probe, &status, 0) == probe && status == 0,
+              "descriptor stat preserves process-owned record locks");
+        lock.l_type = F_UNLCK;
+        require(fcntl(original_fd, F_SETLK, &lock) == 0, "release descriptor lock");
+#ifdef OWNER_CONTROL
+        owner_case = 1;
+        check(descriptor_query(wide, root_fd, &out) == 0 && S_ISDIR(out.st_mode) &&
+              (out.st_mode & 07777) == 04755 && out.st_uid == 1234 && out.st_gid == 5678,
+              "descriptor stat preserves directory type and projects declared metadata");
+        int link = openat(root_fd, "relative", O_PATH | O_NOFOLLOW | O_CLOEXEC);
+        struct stat link_info;
+        require(link >= 0 && fstat(link, &link_info) == 0, "hold symbolic link itself");
+        check(descriptor_query(wide, link, &out) == 0 && S_ISLNK(out.st_mode) &&
+              out.st_ino == link_info.st_ino && out.st_uid == 1234 && out.st_gid == 5678,
+              "descriptor stat uses the held link without following its target");
+        close(link);
+        check(descriptor_query(wide, link, &out) == -EBADF && S_ISLNK(out.st_mode),
+              "closed descriptor fails before ownership lookup");
+        check(descriptor_query(wide, original_fd, &out) == 0 &&
+              out.st_uid == 1234 && out.st_gid == 5678 && out.st_ino == native.st_ino &&
+              out.st_mode == ((native.st_mode & ~07777u) | 04755),
+              "descriptor stat consumes the held object's guest ownership");
+        for (owner_case = 2; owner_case <= 4; ++owner_case) {
+            out.st_uid = 88;
+            out.st_gid = 99;
+            check(descriptor_query(wide, original_fd, &out) < 0 && out.st_uid == 88 && out.st_gid == 99,
+                  "descriptor stat preserves output on refusal or a malformed owner");
+        }
+        int temporary = dup(original_fd);
+        require(temporary >= 0, "open disposable file descriptor");
+        owner_case = 1;
+        replace_before_pin = 1;
+        check(descriptor_query(wide, temporary, &out) == -EBADF && out.st_uid == 88 && out.st_gid == 99,
+              "descriptor replacement before capture preserves output");
+        replace_before_pin = 0;
+        close(temporary);
+        int pipes[2];
+        require(pipe(pipes) == 0, "create ordinary pipe");
+        struct rlimit saved_limit;
+        require(getrlimit(RLIMIT_NOFILE, &saved_limit) == 0, "read descriptor limit");
+        struct rlimit full = {0, saved_limit.rlim_max};
+        require(setrlimit(RLIMIT_NOFILE, &full) == 0, "prevent temporary descriptor allocation");
+        long pipe_result = descriptor_query(wide, pipes[0], &out);
+        require(setrlimit(RLIMIT_NOFILE, &saved_limit) == 0, "restore descriptor limit");
+        check(pipe_result == 0 && S_ISFIFO(out.st_mode),
+              "pipe descriptor stat succeeds with no spare descriptors");
+        close(pipes[0]);
+        close(pipes[1]);
+        owner_case = 0;
+#endif
+        check(descriptor_count() == count, "descriptor stat releases any private path handle");
+    }
+}
 
 int main(int argc, char** argv)
 {
@@ -643,6 +758,7 @@ int main(int argc, char** argv)
     strcpy(warm.path, "/target");
     require(fixture_legacy_expand(&warm) == 0, "warm existing process-owned root cache");
     int descriptors_before = descriptor_count();
+    descriptor_owner_contracts();
 #ifdef OWNER_CONTROL
     for (int api = 0; api < 6; ++api) {
         struct vch_guest_stat out = {0};

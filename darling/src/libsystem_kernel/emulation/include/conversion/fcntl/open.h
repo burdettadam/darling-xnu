@@ -14,6 +14,7 @@
 #define LINUX_O_SYNC (04000000 | LINUX_O_DSYNC)
 #define LINUX_O_ASYNC 020000
 #define LINUX_O_CLOEXEC 02000000
+#define LINUX_O_PATH 010000000
 // O_DIRECTORY/O_NOFOLLOW/O_LARGEFILE differ between x86_64 and aarch64 in the
 // Linux kernel uapi headers. aarch64 overrides them in <asm/fcntl.h> while
 // x86_64 inherits asm-generic values. Get this wrong and open(path, O_DIRECTORY)

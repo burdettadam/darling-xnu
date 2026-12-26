@@ -6,6 +6,7 @@
 
 #include <darling/emulation/conversion/stat/common.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/stat/birthtime.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/stat/held_owner.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/bsdflags.h>
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
@@ -20,21 +21,15 @@
 #define LINUX_SC_PAGESIZE 30
 #endif
 
-#if defined(DARLING_HELD_PATH_METADATA) && !defined(VARIANT_DYLD)
-#include <darlingserver/rpc.h>
-#endif
-
-struct held_owner { uint32_t bound, uid, gid, permissions; };
-
 // Both stat ABIs use one held object for native metadata and BSD flags. A
 // pathname produced during compatibility expansion is never reopened after
 // vchroot_resolve has returned its descriptor.
 static int resolved_stat(int fd, const char* path, int flag,
-		struct linux_stat* lstat, unsigned int* bsd_flags, struct darling_birthtime* birth, struct held_owner* owner)
+		struct linux_stat* lstat, unsigned int* bsd_flags, struct darling_birthtime* birth,
+		struct darling_held_owner* owner)
 {
 	int ret;
 	int linux_flags;
-	*owner = (struct held_owner){0};
 
 	struct vchroot_expand_args vc;
 	ret = vchroot_prepare(&vc, atfd(fd), path,
@@ -64,21 +59,7 @@ static int resolved_stat(int fd, const char* path, int flag,
 #else
 	ret = LINUX_SYSCALL(__NR_fstat, object_fd, lstat);
 #endif
-#if defined(DARLING_HELD_PATH_METADATA) && !defined(VARIANT_DYLD)
-	if (ret == 0) {
-		ret = dserver_rpc_legacy_held_owner(object_fd, &owner->bound, &owner->uid, &owner->gid, &owner->permissions);
-		if (ret > 0 || (ret == 0 && (owner->bound > 1 || owner->permissions > 07777 ||
-			(!owner->bound && (owner->uid || owner->gid || owner->permissions)) ||
-			owner->uid == UINT32_MAX || owner->gid == UINT32_MAX))) {
-			LINUX_SYSCALL(__NR_close, object_fd);
-			return -EIO;
-		}
-		// Replace only the reported permission bits. Keep the type and
-		// all other fields from the descriptor used by the server.
-		if (!ret && owner->bound)
-			lstat->st_mode = (lstat->st_mode & ~07777u) | owner->permissions;
-	}
-#endif
+	ret = ret < 0 ? errno_linux_to_bsd(ret) : darling_stat_held_owner(object_fd, lstat, owner);
 	if (ret == 0) {
 		*bsd_flags = darling_bsdflags_applies(lstat->st_mode) ? darling_bsdflags_get_fd(object_fd) : 0;
 		if (birth)
@@ -86,9 +67,7 @@ static int resolved_stat(int fd, const char* path, int flag,
 	}
 	LINUX_SYSCALL(__NR_close, object_fd);
 
-	if (ret < 0)
-		return errno_linux_to_bsd(ret);
-	return 0;
+	return ret;
 }
 
 #if defined(__aarch64__) || defined(__arm64__)
@@ -98,7 +77,7 @@ static int resolved_stat(int fd, const char* path, int flag,
 static long native_fstatat(int fd, const char* path, struct stat* stat, int flag)
 {
 	struct linux_stat lstat;
-	struct held_owner owner;
+	struct darling_held_owner owner;
 	unsigned int bsd_flags;
 	int ret = resolved_stat(fd, path, flag, &lstat, &bsd_flags, NULL, &owner);
 	if (ret < 0)
@@ -114,7 +93,7 @@ static long native_fstatat(int fd, const char* path, struct stat* stat, int flag
 static long native_fstatat64(int fd, const char* path, darling_stat64_t* stat, int flag)
 {
 	struct linux_stat lstat;
-	struct held_owner owner;
+	struct darling_held_owner owner;
 	unsigned int bsd_flags;
 	struct darling_birthtime birth;
 	int ret = resolved_stat(fd, path, flag, &lstat, &bsd_flags, &birth, &owner);
