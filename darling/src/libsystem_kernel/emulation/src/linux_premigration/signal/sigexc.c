@@ -636,12 +636,17 @@ static void install_sigexc_handler(int linux_signum, bool restart, bool onstack)
 			sizeof(sa.sa_mask));
 }
 
+bool sigexc_direct_disposition(int linux_signum)
+{
+	return linux_signum == LINUX_SIGCHLD || linux_signum == LINUX_SIGTSTP
+		|| linux_signum == LINUX_SIGTTOU || linux_signum == LINUX_SIGTTIN;
+}
+
 bool sigexc_handles_signal(int linux_signum)
 {
 	return linux_signum >= 1 && linux_signum <= 31
 		&& linux_signum != LINUX_SIGSTOP && linux_signum != LINUX_SIGKILL
-		&& linux_signum != LINUX_SIGCHLD && linux_signum != LINUX_SIGTTOU
-		&& linux_signum != LINUX_SIGTTIN;
+		&& !sigexc_direct_disposition(linux_signum);
 }
 
 void sigexc_set_disposition(int linux_signum, bool has_handler, int bsd_flags)
@@ -667,7 +672,7 @@ void darling_sigexc_self(void)
 	// Keep kernel dispositions that must survive exec.
 	for (int i = 1; i <= 31; i++)
 	{
-		if (i == LINUX_SIGSTOP || i == LINUX_SIGKILL || i == LINUX_SIGCHLD)
+		if (i == LINUX_SIGSTOP || i == LINUX_SIGKILL || i == LINUX_SIGCHLD || i == LINUX_SIGTSTP)
 			continue;
 
 		// As in sys_sigaction, the terminal driver itself needs to see SIG_IGN
@@ -1206,9 +1211,9 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
 		}
 		else
 		{
-			if (bsd_signum == SIGTSTP || bsd_signum == SIGSTOP)
+			if (bsd_signum == SIGSTOP)
 			{
-				kern_printf("sigexc: emulating SIGTSTP/SIGSTOP\n");
+				kern_printf("sigexc: emulating SIGSTOP\n");
 				LINUX_SYSCALL(__NR_kill, LINUX_SYSCALL0(__NR_getpid), LINUX_SIGSTOP);
 			}
 			else

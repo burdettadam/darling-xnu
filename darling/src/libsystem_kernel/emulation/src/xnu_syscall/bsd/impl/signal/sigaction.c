@@ -54,11 +54,7 @@ long sys_sigaction(int signum, const struct bsd___sigaction* nsa, struct bsd_sig
 	// Apply the same blockable mask to Linux handlers and to handlers run by sigexc.
 	const sigset_t mask = nsa != NULL ? bsd_blockable_mask(nsa->sa_mask) : 0;
 
-	// The kernel itself acts on whether these signals are ignored (SIGCHLD: children are
-	// reaped; SIGTTOU and SIGTTIN: a background process group may call tcsetpgrp() and gets
-	// EIO from read()), so their Linux disposition is what the application asked for.
-	const bool direct = linux_signum == LINUX_SIGCHLD || linux_signum == LINUX_SIGTTOU
-			|| linux_signum == LINUX_SIGTTIN;
+	const bool direct = sigexc_direct_disposition(linux_signum);
 	if (direct && nsa != NULL)
 	{
 		sa_tramp = nsa->sa_tramp;

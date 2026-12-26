@@ -121,6 +121,7 @@ int main(void)
 	failed |= check_stop(SIGTSTP, 0);
 	failed |= check_stop(SIGSTOP, SIGUSR1);
 	failed |= check_stop(SIGSTOP, SIGCHLD);
+	failed |= check_stop(SIGSTOP, SIGTSTP);
 	failed |= check_stop(SIGSTOP, SIGTTIN);
 	failed |= check_stop(SIGSTOP, SIGTTOU);
 	if (!failed)
