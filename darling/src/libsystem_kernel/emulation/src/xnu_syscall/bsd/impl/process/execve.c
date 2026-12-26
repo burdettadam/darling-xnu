@@ -676,7 +676,9 @@ long sys_execve_with_spawn_options(const char* fname, const char** argvp, const 
 	uint64_t exec_generation = 0;
 	if (ports_ticket && !managed)
 		ret = -LINUX_ENOTSUP;
-	else if (selected_exec && checkout_with_options)
+	// The loader presents this same image at check-in on both routes.
+	// Keep descriptor-less checkout only for a legacy path without an image.
+	else if (checkout_with_options && (selected_exec || fd >= 0))
 		ret = dserver_rpc_selected_spawn_exec_checkout(dserver_execve_pipe[0], fd,
 			materialize ? *materialize : -1, ports_ticket, (void*)requirement, requirement_size,
 			&exec_transition.attempt, &exec_transition.process_identity, &exec_generation);
