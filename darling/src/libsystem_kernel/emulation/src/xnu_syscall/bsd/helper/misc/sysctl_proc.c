@@ -1,6 +1,8 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/sysctl_proc.h>
 
 #include <sys/sysctl.h>
+#include <darling/emulation/conversion/ioctl/termios.h>
+#include <darling/emulation/linux_premigration/misc/ioctl.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getpid.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getppid.h>
@@ -555,10 +557,24 @@ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag, 
 	if (!proc_stat_tty(&statptr, &device, &foreground))
 		goto retnull;
 	kinfo->kinfo.kp_eproc.e_tdev = device;
-	// Do not expose a foreground group from an outer PID namespace.
+	// procfs can describe an outer PID namespace. Ask the controlling tty
+	// for the group in our namespace, even when all standard streams are
+	// redirected. Never substitute a different terminal or an outer ID.
 	if (self && foreground && __simple_atoi(stat, NULL) != flag) {
-		*error = -ENOTSUP;
-		goto retnull;
+		int fd = sys_open_nocancel("/dev/tty", BSD_O_RDONLY | BSD_O_NOCTTY |
+			BSD_O_NONBLOCK | BSD_O_NOFOLLOW | BSD_O_CLOEXEC, 0);
+		unsigned int number;
+		int group;
+		bool valid = fd >= 0 && __real_ioctl(fd, LINUX_TIOCGDEV, &number) == 0 &&
+			dev_linux_to_bsd(number) == device &&
+			__real_ioctl(fd, LINUX_TIOCGPGRP, &group) == 0 && group > 0;
+		if (fd >= 0)
+			sys_close_nocancel(fd);
+		if (!valid) {
+			*error = -ENOTSUP;
+			goto retnull;
+		}
+		foreground = group;
 	}
 	kinfo->kinfo.kp_eproc.e_tpgid = foreground;
 	if (device != (uint32_t)-1)

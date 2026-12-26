@@ -420,6 +420,7 @@ enum {
 
 #define LINUX_TIOCSPTLCK      LINUX_IOW('T', 0x31, int)
 #define LINUX_TIOCGPTN        LINUX_IOR('T', 0x30, unsigned int)
+#define LINUX_TIOCGDEV        LINUX_IOR('T', 0x32, unsigned int)
 
 #define BSD_TCIFLUSH	1
 #define BSD_TCOFLUSH	2

@@ -29,13 +29,15 @@
 } while (0)
 
 #ifdef __APPLE__
-static dev_t controlling_device(void)
+static dev_t controlling_device(pid_t expected_group)
 {
 	int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid() };
 	struct kinfo_proc info;
 	size_t size = sizeof(info);
 	CHECK(sysctl(mib, 4, &info, &size, NULL, 0) == 0);
 	CHECK(size == sizeof(info));
+	if (expected_group > 0)
+		CHECK(info.kp_eproc.e_tpgid == expected_group);
 	return info.kp_eproc.e_tdev;
 }
 
@@ -142,14 +144,14 @@ static void session(int use_pselect)
 	alarm(8);
 	CHECK(setsid() > 0);
 #ifdef __APPLE__
-	CHECK(controlling_device() == NODEV);
+	CHECK(controlling_device(0) == NODEV);
 #endif
 	CHECK(openpty(&master, &tty, NULL, NULL, NULL) == 0);
 	CHECK(ioctl(tty, TIOCSCTTY, 0) == 0);
 #ifdef __APPLE__
 	struct stat st;
 	char name[MAXPATHLEN];
-	dev_t device = controlling_device();
+	dev_t device = controlling_device(getpgrp());
 	CHECK(device != NODEV);
 	CHECK(fstat(tty, &st) == 0 && S_ISCHR(st.st_mode) && st.st_rdev == device);
 	check_device_name(device, devname(device, S_IFCHR));
@@ -180,6 +182,10 @@ static void session(int use_pselect)
 	CHECK(recv(fd, &ready, 1, 0) == 1 && ready == 'R');
 	CHECK(tcsetpgrp(tty, child) == 0);
 	CHECK(tcgetpgrp(tty) == child);
+#ifdef __APPLE__
+	// The session leader now belongs to a different group than the foreground job.
+	CHECK(controlling_device(child) == device);
+#endif
 	CHECK(ioctl(master, TIOCSWINSZ, &updated) == 0);
 	CHECK(send(fd, "G", 1, 0) == 1);
 	wait_ready(fd, use_pselect, READ_READY);

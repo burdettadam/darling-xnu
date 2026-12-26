@@ -118,6 +118,23 @@ static long _proc_pidinfo_taskinfo(int32_t pid, void* buffer, int32_t size) {
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/syscall.h>
+#include <sys/ioctl.h>
+#define LINUX_TIOCGDEV TIOCGDEV
+#define LINUX_TIOCGPGRP TIOCGPGRP
+#define BSD_O_RDONLY O_RDONLY
+#define BSD_O_NOCTTY O_NOCTTY
+#define BSD_O_NONBLOCK O_NONBLOCK
+#define BSD_O_NOFOLLOW O_NOFOLLOW
+#define BSD_O_CLOEXEC O_CLOEXEC
+#define sys_open_nocancel open
+#define sys_close_nocancel close
+static bool wrong_terminal;
+static int __real_ioctl(int fd, unsigned long request, void* value) {
+	int rc = ioctl(fd, request, value);
+	if (!rc && request == TIOCGDEV && wrong_terminal)
+		*(unsigned int*)value ^= 1;
+	return rc;
+}
 #define LINUX_AT_FDCWD AT_FDCWD
 #define LINUX_O_RDONLY O_RDONLY
 #define LINUX_O_CLOEXEC O_CLOEXEC
@@ -360,6 +377,18 @@ static void selfInfo(void) {
 		record->kinfo.kp_eproc.e_pcred.p_svgid == 22 && rpc_calls == 4,
 		"sysctl self preserves registered IDs without guest procfs");
 	free(record);
+	int group = tcgetpgrp(STDIN_FILENO);
+	if (group > 0 && getpid() != self_pid) {
+		record = load(KERN_PROC_PID, 42, &error);
+		CHECK(record && !error && record->kinfo.kp_eproc.e_tpgid == group,
+			"self query gets the controlling terminal foreground group");
+		free(record);
+		wrong_terminal = true;
+		record = load(KERN_PROC_PID, 42, &error);
+		CHECK(!record && error == -ENOTSUP, "self query rejects a mismatched terminal");
+		free(record);
+		wrong_terminal = false;
+	}
 	start_time_failure = true;
 	record = load(KERN_PROC_PID, 42, &error);
 	CHECK(!record && error == -EIO, "self query cannot report an unavailable start time as zero");
