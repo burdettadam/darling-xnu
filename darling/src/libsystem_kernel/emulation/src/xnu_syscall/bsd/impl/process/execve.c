@@ -176,6 +176,15 @@ static int android_ld_library_path(char* out, size_t size, const char* mldr_path
 	return 1;
 }
 
+// EOF alone signals replacement. Retry an interrupted native write so a
+// returning exec cannot be mistaken for success. Keep the original error.
+static void notify_exec_failure(int writer) {
+	long result;
+	do {
+		result = LINUX_SYSCALL(__NR_write, writer, "\x01", 1);
+	} while (result == -LINUX_EINTR);
+}
+
 static void retire_exec_checkout(const dserver_exec_transition_t* transition)
 {
 	if (!transition->process_identity || !transition->attempt)
@@ -685,7 +694,7 @@ long sys_execve_with_spawn_options(const char* fname, const char** argvp, const 
 	if (ret < 0) {
 		// A transport error may follow server preparation. Cancellation uses
 		// this call's pipe and cannot retire another image's operation.
-		LINUX_SYSCALL(__NR_write, dserver_execve_pipe[1], "\x01", 1);
+		notify_exec_failure(dserver_execve_pipe[1]);
 		close_internal(dserver_execve_pipe[0]);
 		close_internal(dserver_execve_pipe[1]);
 		if (fd >= 0) close_internal(fd);
@@ -699,7 +708,7 @@ long sys_execve_with_spawn_options(const char* fname, const char** argvp, const 
 	if ((is_script || is_macho) && !dserver_exec_transition_format(
 		mldr_exec_env + sizeof(DSERVER_EXEC_ENV_PREFIX) - 1,
 		sizeof(mldr_exec_env) - (sizeof(DSERVER_EXEC_ENV_PREFIX) - 1), &exec_transition)) {
-		LINUX_SYSCALL(__NR_write, dserver_execve_pipe[1], "\x01", 1);
+		notify_exec_failure(dserver_execve_pipe[1]);
 		close_internal(dserver_execve_pipe[1]);
 		if (fd >= 0) close_internal(fd);
 		if (environment_fd >= 0) close_internal(environment_fd);
@@ -744,7 +753,7 @@ long sys_execve_with_spawn_options(const char* fname, const char** argvp, const 
 			root_length != selected_root_length || root_length >= sizeof(runtime_root) ||
 			!dserver_exec_startup_root_valid((const uint8_t*)runtime_root, root_length) ||
 			memcmp(runtime_root, mldr_path, root_length) != 0) {
-			LINUX_SYSCALL(__NR_write, dserver_execve_pipe[1], "\x01", 1);
+			notify_exec_failure(dserver_execve_pipe[1]);
 			close_internal(dserver_execve_pipe[1]);
 			close_internal(fd);
 			close_internal(environment_fd);
@@ -762,7 +771,7 @@ long sys_execve_with_spawn_options(const char* fname, const char** argvp, const 
 		if (ret >= 0)
 			ret = LINUX_SYSCALL(__NR_fcntl, source, LINUX_F_SETFD, ret & ~FD_CLOEXEC);
 		if (ret < 0) {
-			LINUX_SYSCALL(__NR_write, dserver_execve_pipe[1], "\x01", 1);
+			notify_exec_failure(dserver_execve_pipe[1]);
 			close_internal(dserver_execve_pipe[1]);
 			if (fd >= 0) close_internal(fd);
 			if (environment_fd >= 0) close_internal(environment_fd);
@@ -837,8 +846,7 @@ exec_failed:
 
 	// The private listener is not a guest descriptor. Its native failure byte
 	// must remain deliverable while selected filesystem admission is blocked.
-	// Ignore notification errors and retain the original exec failure.
-	LINUX_SYSCALL(__NR_write, dserver_execve_pipe[1], "\x01", 1);
+	notify_exec_failure(dserver_execve_pipe[1]);
 	close_internal(dserver_execve_pipe[1]);
 	if (fd >= 0) close_internal(fd);
 	if (environment_fd >= 0) close_internal(environment_fd);

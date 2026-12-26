@@ -12,13 +12,21 @@ trap 'rm -rf "$work"' EXIT
 # Include the helper when present (old revisions lack it), then the actual setup
 # through the checkout call. Missing setup boundaries are an error, not a pass.
 awk '
-	/^static int relocate_exec_pipe_descriptor\(/ { helper = 1 }
-	helper && /^long sys_execve\(/ { helper = 0 }
-	helper { print }
+	/^static (int relocate_exec_(pipe_)?descriptor|void notify_exec_failure)\(/ { helper = 1 }
+	helper { print; if (/^}/) helper = 0; next }
 	/^[[:space:]]*int dserver_execve_pipe\[2\];/ {
 		setup = 1
-		print "static int setup_pipe(void)\n{\n\tint ret;\n\tconst int is_script = 0, is_macho = 0;"
+		print "static int setup_pipe(void)\n{\n\tint ret;"
+		print "\tconst int is_script = 0, is_macho = 0, fd = -1, environment_fd = -1;"
 	}
+	# Omit selected environment and spawn-only setup. Keep the ordinary RPC
+	# and production transport failure handling, including both closes.
+	setup && /^\tif \(selected_exec\) \{/ { specialized = 1 }
+	specialized && /ret = dserver_rpc_checkout\(/ {
+		print "\tconst int managed = is_script || is_macho;"
+		specialized = 0
+	}
+	specialized { next }
 	setup && /\/\/ close the read end for ourselves/ {
 		print "\treturn ret;\n}"
 		found = 1

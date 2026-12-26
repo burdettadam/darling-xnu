@@ -19,6 +19,7 @@
 #include <darling/emulation/conversion/fcntl/open.h>
 
 static int report_fd, closed_mask, interrupt_at, fail_at, dup_calls, checkouts, checkout_error;
+static int listener = -1, notifications;
 static int allocated[4], allocated_count;
 static struct stat stdio_file;
 
@@ -50,7 +51,16 @@ static long host_syscall(int number, ...)
 			remember(fds[1]);
 		}
 	} else {
-		check(number == __NR_fcntl, "only pipe2 and fcntl are expected");
+		if (number == __NR_write) {
+			int writer = va_arg(args, int);
+			char* byte = va_arg(args, char*);
+			int count = va_arg(args, int);
+			va_end(args);
+			check(count == 1 && *byte == 1, "single native exec failure byte");
+			if (++notifications == 1) return -EINTR;
+			return write(writer, byte, count);
+		}
+		check(number == __NR_fcntl, "expected descriptor relocation");
 		int fd = va_arg(args, int);
 		int cmd = va_arg(args, int);
 		int minimum = va_arg(args, int);
@@ -91,8 +101,11 @@ static int checkout(int read_fd, int write_fd, int managed)
 	check_stdio();
 	check(fcntl(read_fd, F_GETFD) == FD_CLOEXEC && fcntl(write_fd, F_GETFD) == FD_CLOEXEC,
 		"both endpoints retain close-on-exec");
-	if (checkout_error)
+	if (checkout_error) {
+		listener = fcntl(read_fd, F_DUPFD_CLOEXEC, 3);
+		check(listener >= 3, "retain server endpoint across transport error");
 		return checkout_error;
+	}
 	char byte;
 	check(write(write_fd, "x", 1) == 1 && read(read_fd, &byte, 1) == 1 && byte == 'x', "pipe still transfers data");
 	close(read_fd);
@@ -104,7 +117,7 @@ static int checkout(int read_fd, int write_fd, int managed)
 #define close_internal close
 // EMFILE and EINTR have the same values in Linux and BSD.
 static int errno_linux_to_bsd(int err) { return err; }
-#define dserver_rpc_checkout(fd, managed) checkout(fd, dserver_execve_pipe[1], managed)
+#define dserver_rpc_checkout(fd, managed, ...) checkout(fd, dserver_execve_pipe[1], managed)
 #include EXEC_CHECKOUT_PIPE_INC
 
 static int run_case(int mask, int interrupt, int failure, int rpc_error)
@@ -129,6 +142,14 @@ static int run_case(int mask, int interrupt, int failure, int rpc_error)
 
 		check(setup_pipe() == (failure ? -EMFILE : rpc_error), "setup returns the original result");
 		check(checkouts == (failure ? 0 : 1), "checkout occurs only after successful relocation");
+		if (rpc_error) {
+			char byte;
+			check(read(listener, &byte, 1) == 1 && byte == 1,
+				"interrupted failure notification must not appear as successful EOF");
+			check(read(listener, &byte, 1) == 0 && notifications == 2,
+				"exactly one failure byte followed by EOF");
+			close(listener);
+		}
 		if (interrupt)
 			check(dup_calls > interrupt, "interrupted duplication was retried");
 		check_stdio();
