@@ -42,22 +42,6 @@ static int read_fstat(int fd, struct linux_stat* native)
 	return ret < 0 ? errno_linux_to_bsd(ret) : 0;
 }
 
-#if defined(DARLING_HELD_PATH_METADATA) && !defined(VARIANT_DYLD)
-static int has_guest_owner(unsigned int native_mode)
-{
-	// Only regular files, directories and symlinks have installation records.
-	// Other objects keep native descriptor stat even when the FD table is full.
-	switch (native_mode & 0170000) {
-		case 0100000: // regular
-		case 0040000: // directory
-		case 0120000: // symbolic link
-			return 1;
-		default:
-			return 0;
-	}
-}
-#endif
-
 static int collect_fstat(int fd, int state_fd, struct linux_stat* native, unsigned int* flags,
 		struct darling_birthtime* birth, struct darling_held_owner* owner)
 {
@@ -67,7 +51,7 @@ static int collect_fstat(int fd, int state_fd, struct linux_stat* native, unsign
 		return ret;
 #if defined(DARLING_HELD_PATH_METADATA) && !defined(VARIANT_DYLD)
 	int held = -1;
-	if (has_guest_owner(native->st_mode)) {
+	if (darling_stat_owner_type(native->st_mode)) {
 		// Re-read through a private path handle so stat and the owner query
 		// see one object. Closing a dup of a normal file descriptor would
 		// release the caller's POSIX record locks on that file.

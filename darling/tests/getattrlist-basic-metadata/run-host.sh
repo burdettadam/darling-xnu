@@ -49,3 +49,7 @@ run_attributes() {
 }
 run_attributes "$@"
 run_attributes "$@" -DDARLING_TEST_PUBLIC_DIRECTORY=1
+mkdir "$work/include/darlingserver"
+printf '%s\n' 'int dserver_rpc_legacy_held_owner(int, uint32_t*, uint32_t*, uint32_t*, uint32_t*);' \
+    > "$work/include/darlingserver/rpc.h"
+run_attributes "$@" -DDARLING_HELD_PATH_METADATA=1

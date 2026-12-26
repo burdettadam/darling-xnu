@@ -50,6 +50,31 @@ static struct {
 } observation;
 static void replace_observed(void);
 
+#ifdef DARLING_HELD_PATH_METADATA
+static int owner_reply, owner_fd = -1;
+static unsigned int owner_calls;
+static struct stat owner_backing;
+
+int dserver_rpc_legacy_held_owner(int fd, uint32_t* bound, uint32_t* uid, uint32_t* gid, uint32_t* permissions)
+{
+    *bound = *uid = *gid = *permissions = 0;
+    if (owner_reply == 0)
+        return 0;
+    ++owner_calls;
+    struct stat held;
+    if (fd == owner_fd || fstat(fd, &held) != 0 ||
+        held.st_dev != owner_backing.st_dev || held.st_ino != owner_backing.st_ino)
+        fixture_abort();
+    if (owner_reply == 2)
+        return -EACCES;
+    *bound = owner_reply == 1;
+    *uid = 601;
+    *gid = 602;
+    *permissions = 0444;
+    return 0;
+}
+#endif
+
 int observed_resolve(struct vchroot_expand_args* args, unsigned int flags)
 {
     if (observation.active && observation.fail_resolve)
@@ -604,6 +629,47 @@ static void recorded_attributes(void)
 }
 #endif
 
+#ifdef DARLING_HELD_PATH_METADATA
+static int protected_owner_fixture(void)
+{
+    char path[] = "/tmp/darling-attr-owner-XXXXXX";
+    owner_fd = mkstemp(path);
+    if (owner_fd < 0 || fchmod(owner_fd, 0600) != 0 || fstat(owner_fd, &owner_backing) != 0) fixture_abort();
+    struct attrlist request = { .bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_OWNERID | ATTR_CMN_GRPID | ATTR_CMN_ACCESSMASK };
+    const uint32_t expected[] = {16, 601, 602, S_IFREG | 0444};
+    uint32_t result[4];
+    unsigned int failures_before = object_failures;
+    owner_reply = 1;
+    object_check(getattrlist(path, &request, result, sizeof(result), 0) == 0 &&
+        !memcmp(result, expected, sizeof(result)), "pathname packs the held guest owner and group");
+    object_check(fgetattrlist(owner_fd, &request, result, sizeof(result), 0) == 0 &&
+        !memcmp(result, expected, sizeof(result)), "descriptor packs the same held guest owner and group");
+    owner_reply = 2;
+    result[0] = 42;
+    object_check(fgetattrlist(owner_fd, &request, result, sizeof(result), 0) == -1 &&
+        errno == EACCES && result[0] == 42, "owner refusal preserves the attribute buffer");
+    owner_reply = 3;
+    object_check(getattrlist(path, &request, result, sizeof(result), 0) == -1 &&
+        errno == EIO && result[0] == 42, "invalid ownership preserves the attribute buffer");
+    owner_reply = 1;
+    request.commonattr = ATTR_CMN_ACCESSMASK;
+    object_check(fgetattrlist(owner_fd, &request, result, sizeof(result), 0) == 0 &&
+        result[0] == 8 && result[1] == (S_IFREG | 0444) && owner_calls == 5,
+        "mode-only requests use the held permissions and preserve the file type");
+    request.commonattr = ATTR_CMN_DEVID;
+    object_check(fgetattrlist(owner_fd, &request, result, sizeof(result), 0) == 0 &&
+        owner_calls == 5, "device-only requests need no ownership lookup");
+    request.commonattr = ATTR_CMN_ACCESSMASK | ATTR_CMN_USERACCESS;
+    object_check(fgetattrlist(owner_fd, &request, result, sizeof(result), 0) == 0 &&
+        result[0] == 12 && result[1] == (S_IFREG | 0444) && result[2] == (R_OK | W_OK),
+        "declared mode and effective access remain independent");
+    if (close(owner_fd) != 0 || unlink(path) != 0) fixture_abort();
+    owner_reply = 0;
+    return object_failures != failures_before;
+}
+#endif
+
 int main(void)
 {
     alarm(15);
@@ -619,5 +685,8 @@ int main(void)
     recorded_attributes();
 #endif
     int object_result = object_binding_fixture();
+#ifdef DARLING_HELD_PATH_METADATA
+    if (protected_owner_fixture()) return 1;
+#endif
     return native_result ? native_result : scalar_result ? scalar_result : object_result;
 }
