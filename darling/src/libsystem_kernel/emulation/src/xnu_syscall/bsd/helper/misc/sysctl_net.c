@@ -31,7 +31,7 @@ extern char* strncpy(char* destination, const char* source, size_t length);
 extern size_t strlcpy(char* destination, const char* source, size_t size);
 
 static sysctl_handler(handle_route);
-static int do_iflist(void* old, unsigned long* oldlen, int modern, unsigned int index);
+static int do_iflist(void* old, unsigned long* oldlen, int modern, unsigned int index, int family);
 
 #define IFC_MAX_BYTES (1024 * 1024)
 
@@ -176,6 +176,10 @@ static int append_route(int socket, const char* name, int family, uint64_t flags
     return 0;
 }
 
+static void ipv6_mask(unsigned char* mask, unsigned prefix) {
+    for (unsigned bit = 0; bit < prefix; bit++) mask[bit / 8] |= 0x80 >> (bit % 8);
+}
+
 static int route_file(int socket, int family, void* output, unsigned long capacity, unsigned long* total) {
     int fd = sys_open_nocancel(family == AF_INET ? "/proc/net/route" : "/proc/net/ipv6_route", BSD_O_RDONLY, 0);
     if (fd < 0) return family == AF_INET6 && fd == -ENOENT ? 0 : fd;
@@ -210,7 +214,7 @@ static int route_file(int socket, int family, void* output, unsigned long capaci
             if (prefix > 128 || source_prefix > 128) {status = -EIO; break;}
             // Source-specific routes cannot be represented by this legacy ABI.
             if (source_prefix) continue;
-            for (unsigned bit = 0; bit < prefix; bit++) mask[bit / 8] |= 0x80 >> (bit % 8);
+            ipv6_mask(mask, prefix);
         }
         status = append_route(socket, name, family, flags, destination, gateway, mask, output, capacity, total);
         if (status) break;
@@ -231,8 +235,77 @@ static int do_routes(int family, void* output, unsigned long* length) {
     return status;
 }
 
-static int do_iflist(void* old, unsigned long* oldlen, int modern, unsigned int wanted_index) {
-	// we only do IPv4 addresses for now
+// SIOCGIFCONF only supplies IPv4. Group the native IPv6 rows by index so
+// RTM_NEWADDR follows the matching link record even for IPv6-only devices.
+// Index zero terminates a chain. Anonymous pages are allocated on first use.
+struct inet6_row {
+    struct in6_addr address;
+    char name[LINUX_IFNAMSIZ];
+    uint16_t index, next;
+    uint8_t prefix;
+};
+
+struct inet6_list {
+    uint16_t head[UINT16_MAX + 1];
+    struct inet6_row rows[IFC_MAX_BYTES / sizeof(struct inet6_row)];
+    unsigned count;
+};
+
+static int load_inet6(struct inet6_list** list, unsigned wanted) {
+    int fd = sys_open_nocancel("/proc/net/if_inet6", BSD_O_RDONLY, 0);
+    if (fd < 0) return fd == -ENOENT ? 0 : fd;
+    struct rdline_buffer buffer;
+    _readline_init(&buffer);
+    const char* line;
+    int status = 0;
+    while ((line = _readline(fd, &buffer)) != NULL) {
+        struct inet6_row row = {0};
+        uint64_t index, prefix, scope, flags;
+        if ((status = ipv6_bytes(&line, row.address.s6_addr)) ||
+            (status = number(&line, 16, &index)) || (status = number(&line, 16, &prefix)) ||
+            (status = number(&line, 16, &scope)) || (status = number(&line, 16, &flags)) ||
+            (status = route_name(&line, row.name))) break;
+        if (!index || index > UINT16_MAX || prefix > 128) { status = -EIO; break; }
+        if (wanted && wanted != index) continue;
+        if (!*list) {
+            void* storage = sys_mmap(NULL, sizeof(**list), PROT_READ | PROT_WRITE,
+                MAP_ANON | MAP_PRIVATE, -1, 0);
+            if ((unsigned long)storage > -4096ul) { status = -ENOMEM; break; }
+            *list = storage;
+        }
+        struct inet6_list* entries = *list;
+        if (entries->count >= sizeof(entries->rows) / sizeof(row)) { status = -EOVERFLOW; break; }
+        row.index = index;
+        row.prefix = prefix;
+        row.next = entries->head[index];
+        entries->rows[entries->count] = row;
+        entries->head[index] = ++entries->count;
+    }
+    close_internal(fd);
+    return status;
+}
+
+enum { inet6_message_size = sizeof(struct ifa_msghdr) + 2 * sizeof(struct sockaddr_in6) };
+
+static void append_inet6(void* output, const struct inet6_row* row) {
+    struct ifa_msghdr* header = output;
+    struct sockaddr_in6* mask = (void*)(header + 1);
+    struct sockaddr_in6* address = mask + 1;
+    memset(output, 0, inet6_message_size);
+    header->ifam_msglen = inet6_message_size;
+    header->ifam_index = row->index;
+    header->ifam_type = RTM_NEWADDR;
+    header->ifam_version = RTM_VERSION;
+    header->ifam_addrs = RTA_NETMASK | RTA_IFA;
+    mask->sin6_len = address->sin6_len = sizeof(*address);
+    mask->sin6_family = address->sin6_family = AF_INET6;
+    ipv6_mask(mask->sin6_addr.s6_addr, row->prefix);
+    address->sin6_addr = row->address;
+    if (IN6_IS_ADDR_LINKLOCAL(&row->address)) address->sin6_scope_id = row->index;
+}
+
+static int do_iflist(void* old, unsigned long* oldlen, int modern, unsigned int wanted_index, int family) {
+    struct inet6_list* v6 = NULL;
 	int tmp_sock;
 	char* buf = NULL;
 	int bytes = 0;
@@ -264,13 +337,26 @@ static int do_iflist(void* old, unsigned long* oldlen, int modern, unsigned int 
     }
     if (lifc.lifc_len < 0 || lifc.lifc_len % sizeof(struct linux_ifreq)) { status = -EIO; goto out; }
 
-	for (int i = 0; i < lifc.lifc_len; i += sizeof(struct linux_ifreq)) {
-		struct linux_ifreq* curr = &((struct linux_ifreq*) lifc.lifc_req)[i / sizeof(struct linux_ifreq)];
+    if ((!family || family == AF_INET6) && (status = load_inet6(&v6, wanted_index))) goto out;
+    unsigned v4_count = lifc.lifc_len / sizeof(struct linux_ifreq);
+    unsigned count = v4_count + (v6 ? v6->count : 0);
+    for (unsigned i = 0; i < count; i++) {
+        struct linux_ifreq link = {0};
+        struct linux_ifreq* curr;
+        if (i < v4_count) {
+            curr = &((struct linux_ifreq*)lifc.lifc_req)[i];
+        } else {
+            const struct inet6_row* row = &v6->rows[i - v4_count];
+            if (!v6->head[row->index]) continue;
+            memcpy(link.lifr_name, row->name, LINUX_IFNAMSIZ);
+            curr = &link;
+        }
         struct linux_ifreq index_request = {0};
         memcpy(index_request.lifr_name, curr->lifr_name, LINUX_IFNAMSIZ);
         if ((status = __real_ioctl(tmp_sock, LINUX_SIOCGIFINDEX, &index_request)) < 0) goto out;
         unsigned int iface_idx = index_request.lifr_ifindex;
         if (!iface_idx || iface_idx > UINT16_MAX) { status = -EOVERFLOW; goto out; }
+        if (i >= v4_count && iface_idx != v6->rows[i - v4_count].index) { status = -EAGAIN; goto out; }
         if (wanted_index && iface_idx != wanted_index) continue;
 		size_t name_len = strnlen(curr->lifr_name, sizeof(curr->lifr_name));
 		size_t additional_sockaddr_len = name_len + MAC_LENGTH;
@@ -341,6 +427,17 @@ static int do_iflist(void* old, unsigned long* oldlen, int modern, unsigned int 
 		}
 		total_len += ifm_length;
 
+        if (v6) {
+            for (uint16_t n = v6->head[iface_idx]; n; n = v6->rows[n - 1].next) {
+                if (old && capacity >= total_len + inet6_message_size) {
+                    append_inet6(old_ptr, &v6->rows[n - 1]);
+                    old_ptr += inet6_message_size;
+                }
+                total_len += inet6_message_size;
+            }
+            v6->head[iface_idx] = 0;
+        }
+        if (i >= v4_count || (family && family != AF_INET)) continue;
 		if (old && capacity >= total_len + ifam_length) {
 			struct ifa_msghdr* ifam = (void*)old_ptr;
 			struct sockaddr* netmask = (void*)(old_ptr + sizeof(struct ifa_msghdr));
@@ -379,6 +476,7 @@ static int do_iflist(void* old, unsigned long* oldlen, int modern, unsigned int 
 	status = old && capacity < total_len ? -ENOMEM : 0;
 
 out:
+    if (v6) sys_munmap(v6, sizeof(*v6));
     if (buf)
         sys_munmap(buf, bytes);
 	if (tmp_sock >= 0) {
@@ -406,7 +504,7 @@ static sysctl_handler(handle_route) {
             break;
 		case _NET_RT_IFLIST:
         case _NET_RT_IFLIST2:
-			status = do_iflist(old, oldlen, name[4] == _NET_RT_IFLIST2, name[5]);
+			status = do_iflist(old, oldlen, name[4] == _NET_RT_IFLIST2, name[5], name[3]);
 			break;
 		default:
 			status = -EINVAL;

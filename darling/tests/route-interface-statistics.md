@@ -10,9 +10,16 @@ the reported packet counter, rejecting an implementation that fills fake zeros.
 Legacy IFLIST size queries must still work.
 
 Counters are read from Linux /proc/net/dev; unknown fields including link speed
-remain zero. Enumeration retains the existing IPv4 SIOCGIFCONF address coverage;
-this does not add IPv6-only interfaces. The fixed five-interface cap is replaced
-with a bounded dynamic buffer. No Linux network configuration is changed.
+remain zero. Enumeration combines IPv4 SIOCGIFCONF results with Linux
+/proc/net/if_inet6 by interface index, including IPv6-only links.
+
+Compile `route-interface-addresses.c` with the same SDK. Pass the interface
+name, IPv6 address and netmask from an independently configured fixture.
+For example, on an isolated dummy0 with 2001:db8:10::41/64 use
+`route-interface-addresses dummy0 2001:db8:10::41 ffff:ffff:ffff:ffff::`.
+Repeat on an IPv6-only link using a non-byte-aligned prefix such as /65
+and mask `ffff:ffff:ffff:ffff:8000::`. The test reads the public getifaddrs
+result without changing network configuration.
 
 Provenance: vendored net/route.h, net/if.h, net/if_var.h and network conversion
 headers (rung2), Linux proc network data and authored API controls (rung4).
