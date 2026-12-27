@@ -61,6 +61,7 @@
 #include <_types.h>
 #include <sys/_types/_size_t.h>
 
+int      memcmp(const void *, const void *, size_t);
 void    *memmove(void *, const void *, size_t);
 void    *memset(void *, int, size_t);
 int      strcmp(const char *, const char *);

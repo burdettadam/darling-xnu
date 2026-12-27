@@ -6,7 +6,7 @@
 #include <errno.h>
 #include <poll.h>
 #include <stdlib.h>
-#include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 __attribute__((visibility("hidden"))) extern int darling_skywalk_open(const unsigned char id[16], uint32_t port);
