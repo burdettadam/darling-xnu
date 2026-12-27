@@ -21,7 +21,7 @@
 #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
 
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readline.h>
-#include <darling/emulation/common/string.h>
+#include <string.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/host_platform.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/platform_identity.h>
 #include "proc_boottime.h"
@@ -79,8 +79,6 @@ static sysctl_handler(handle_secure_kernel);
 
 extern int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* buflen);
 extern int _sysctl_procargs(int pid, char* buf, unsigned long* buflen);
-extern int strlcpy(char* dst, const char* src, __SIZE_TYPE__ dst_size);
-extern __SIZE_TYPE__ strlen(const char* str);
 
 const struct known_sysctl sysctls_kern_sysv[] = {
 	{ .oid = _KERN_SEMMNS, .type = CTLTYPE_INT, .exttype = "I", .name = "semmns", .handler = handle_sysv_semmns },
