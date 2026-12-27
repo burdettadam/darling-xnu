@@ -42,6 +42,7 @@ Lexit_hook:
 	jmp		.std_ret
 
 .section        __DATA,__data
+.balign 8
 .globl __darling_bsd_syscall_entry
 .globl __darling_bsd_syscall_exit
 __darling_bsd_syscall_entry:
@@ -122,6 +123,7 @@ L___bsd_syscall_table$non_lazy_ptr:
 	.long   0
 
 .section        __DATA,__data
+.balign 4
 .globl __darling_bsd_syscall_entry
 .globl __darling_bsd_syscall_exit
 __darling_bsd_syscall_entry:
@@ -162,6 +164,7 @@ Lexit_hook:
 	b    .std_ret
 
 .section        __DATA,__data
+.balign 8
 .globl __darling_bsd_syscall_entry
 .globl __darling_bsd_syscall_exit
 __darling_bsd_syscall_entry:
