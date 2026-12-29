@@ -5,6 +5,10 @@
 
 long sys_sigaction(int signum, const struct bsd___sigaction* nsa, struct bsd_sigaction* osa);
 
+// Called after a kqueue filter for the signal was added or removed.
+void sigaction_watch_changed(int linux_signum);
+void sigaction_postfork_child(void);
+
 extern bsd_sig_handler* sig_handlers[32];
 extern bsd_sig_tramp sig_tramps[32];
 extern int sig_flags[32];
