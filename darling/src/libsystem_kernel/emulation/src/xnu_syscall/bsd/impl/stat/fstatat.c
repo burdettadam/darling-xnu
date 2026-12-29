@@ -7,6 +7,7 @@
 #include <darling/emulation/conversion/stat/common.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/stat/birthtime.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/stat/held_owner.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/stat/id_paths.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/bsdflags.h>
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
@@ -33,7 +34,8 @@ static int resolved_stat(int fd, const char* path, int flag,
 
 	struct vchroot_expand_args vc;
 	ret = vchroot_prepare(&vc, atfd(fd), path,
-		(flag & (BSD_AT_SYMLINK_NOFOLLOW | BSD_AT_SYMLINK_NOFOLLOW_ANY)) ? 0 : VCHROOT_FOLLOW);
+		((flag & (BSD_AT_SYMLINK_NOFOLLOW | BSD_AT_SYMLINK_NOFOLLOW_ANY)) ? 0 : VCHROOT_FOLLOW) |
+		atflags_bsd_to_vchroot(flag));
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 	linux_flags = atflags_bsd_to_linux(flag);
@@ -45,14 +47,14 @@ static int resolved_stat(int fd, const char* path, int flag,
 		// flags for non-stat calls (e.g. REMOVEDIR), which fstatat rejects.
 		ret = vchroot_expand(&vc);
 		if (ret < 0)
-			return errno_linux_to_bsd(ret);
+			return errno_vchroot_to_bsd(ret);
 		return -EINVAL;
 	}
 
 	int object_fd = vchroot_resolve(&vc,
 		(linux_flags & LINUX_AT_SYMLINK_NOFOLLOW) ? 0 : VCHROOT_FOLLOW);
 	if (object_fd < 0)
-		return errno_linux_to_bsd(object_fd);
+		return errno_vchroot_to_bsd(object_fd);
 
 #ifdef __NR_fstat64
 	ret = LINUX_SYSCALL(__NR_fstat64, object_fd, lstat);
@@ -61,6 +63,7 @@ static int resolved_stat(int fd, const char* path, int flag,
 #endif
 	ret = ret < 0 ? errno_linux_to_bsd(ret) : darling_stat_held_owner(object_fd, lstat, owner);
 	if (ret == 0) {
+		darling_id_paths_note(lstat->st_dev, lstat->st_ino, vc.path);
 		*bsd_flags = darling_bsdflags_applies(lstat->st_mode) ? darling_bsdflags_get_fd(object_fd) : 0;
 		if (birth)
 			darling_birthtime_fd(object_fd, birth);

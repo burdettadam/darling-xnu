@@ -12,7 +12,8 @@ trap 'rm -rf "$work"' EXIT HUP INT TERM
 mkdir -p "$work/include/darling" "$work/darwin-errno/sys"
 ln -s "$emulation/include" "$work/include/darling/emulation"
 ln -s "$here/../../../bsd/sys/errno.h" "$work/darwin-errno/sys/errno.h"
-set -- -D_GNU_SOURCE -std=gnu11 -Wall -Wextra -g -O1 \
+# common_at.h also needs Darwin ENOTCAPABLE in Linux-host translation units.
+set -- -DENOTCAPABLE=107 -D_GNU_SOURCE -std=gnu11 -Wall -Wextra -g -O1 \
     -I"$work/include" -I"$here/../ownership-inputs/include"
 if [ "${GETATTRLIST_METADATA_SANITIZE:-0}" = 1 ]; then
     set -- "$@" -fsanitize=address,undefined -fno-omit-frame-pointer
@@ -30,6 +31,7 @@ done
 # This pure projection has no platform dependencies; compile its production body.
 awk '/^unsigned long long guest_mount_fsid\(/ { active=1 } active { print } active && /^}/ { exit }' \
     "$emulation/src/xnu_syscall/bsd/helper/stat/guest_mount.c" > "$work/mount-fsid.c"
+"$compiler" "$@" -include string.h -c "$emulation/src/xnu_syscall/bsd/helper/stat/id_paths.c" -o "$work/id_paths.o"
 "$compiler" "$@" -c "$work/mount-fsid.c" -o "$work/mount-fsid.o"
 "$compiler" "$@" -c "$emulation/src/xnu_syscall/bsd/helper/misc/common_at.c" -o "$work/common_at.o"
 "$compiler" "$@" -Wno-unused-parameter -Wno-sign-compare -Wno-cpp \

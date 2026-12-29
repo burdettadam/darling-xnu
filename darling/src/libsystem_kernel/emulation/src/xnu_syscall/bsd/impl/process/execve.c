@@ -25,6 +25,7 @@
 
 #include <darling/emulation/conversion/fcntl/open.h>
 #include <darling/emulation/conversion/fcntl/fcntl.h>
+#include <darling/emulation/conversion/stat/common.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/read.h>
@@ -232,8 +233,7 @@ static int capture_standard_descriptors(int descriptors[3], uint32_t flags[3]) {
 }
 
 long sys_execve_with_spawn_options(const char* fname, const char** argvp, const char** envp,
-		const bool* materialize, uint64_t ports_ticket, const void* requirement, size_t requirement_size)
-
+		const bool* materialize, uint64_t ports_ticket, const void* requirement, size_t requirement_size, bool disclaim)
 {
 	int ret;
 	static const char* empty_envp[] = { NULL };
@@ -498,12 +498,51 @@ long sys_execve_with_spawn_options(const char* fname, const char** argvp, const 
 		modargvp[i++] = NULL;
 
 		argvp = modargvp;
+
+		// mldr finds out only after our image is gone, so look at the file here: the lookup, and the type, mode and size
+		// tests of XNU's exec_check_permissions()
+		vc.flags = VCHROOT_FOLLOW;
+		strcpy(vc.path, interp);
+		ret = vchroot_expand(&vc);
+		if (ret < 0)
+			return errno_linux_to_bsd(ret);
+
+#ifdef __NR_newfstatat
+		const long fstatat_nr = __NR_newfstatat;
+#else
+		const long fstatat_nr = __NR_fstatat64;
+#endif
+		struct linux_stat st;
+		ret = LINUX_SYSCALL(fstatat_nr, LINUX_AT_FDCWD, vc.path, &st, 0);
+		if (ret < 0)
+			return errno_linux_to_bsd(ret);
+		if ((st.st_mode & 0170000) != 0100000 /* S_IFREG */ || !(st.st_mode & 0111))
+			return -EACCES;
+		if (st.st_size == 0)
+			return -ENOEXEC;
+
+		// mldr runs the path after a '!' in its argv[0]
+		char* followed = __builtin_alloca(strlen(mldr_path) + 2 + strlen(vc.path));
+		strcpy(followed, mldr_path);
+		strcat(followed, "!");
+		strcat(followed, vc.path);
+
 		vc.flags = 0;
 		strcpy(vc.path, interp);
 
 		ret = vchroot_expand(&vc);
 		if (ret < 0)
 			return errno_linux_to_bsd(ret);
+
+		// mldr's plain open() takes the target of an absolute symlink from the host's root. If that does not reach the
+		// file checked above, give mldr the followed path, and the program the name in the script, as XNU does.
+		struct linux_stat opened;
+		if (LINUX_SYSCALL(fstatat_nr, LINUX_AT_FDCWD, vc.path, &opened, 0) < 0 ||
+				opened.st_dev != st.st_dev || opened.st_ino != st.st_ino)
+		{
+			modargvp[0] = followed;
+			modargvp[1] = interp;
+		}
 
 		path_to_exec = mldr_path;
 	} else if (is_macho) {
@@ -672,9 +711,15 @@ long sys_execve_with_spawn_options(const char* fname, const char** argvp, const 
 	// The selected route keeps its source-bound image in the same checkout as
 	// spawn options. Ordinary routes retain the same transition identity.
 	bool managed = is_script || is_macho;
-	bool checkout_with_options = managed && (materialize || ports_ticket || requirement_size);
+	// A program of the host is no process of the guest, so there is nothing to record. It starts all the same:
+	// disclaiming only says who answers for the new program.
+	if (!managed)
+		disclaim = false;
+	bool checkout_with_options = managed && (materialize || ports_ticket || requirement_size || disclaim);
 	uint64_t exec_generation = 0;
-	if (ports_ticket && !managed)
+	// Descriptor-bound checkout cannot carry disclaim. Never drop the
+	// image binding or silently ignore the requested responsibility.
+	if ((ports_ticket && !managed) || (disclaim && (selected_exec || fd >= 0)))
 		ret = -LINUX_ENOTSUP;
 	// The loader presents this same image at check-in on both routes.
 	// Keep descriptor-less checkout only for a legacy path without an image.
@@ -684,7 +729,7 @@ long sys_execve_with_spawn_options(const char* fname, const char** argvp, const 
 			&exec_transition.attempt, &exec_transition.process_identity, &exec_generation);
 	else if (checkout_with_options)
 		ret = dserver_rpc_spawn_exec_checkout(dserver_execve_pipe[0],
-			materialize ? *materialize : -1, ports_ticket, (void*)requirement, requirement_size,
+			materialize ? *materialize : -1, ports_ticket, (void*)requirement, requirement_size, disclaim,
 			&exec_generation, &exec_transition.attempt, &exec_transition.process_identity);
 	else
 		ret = dserver_rpc_checkout(dserver_execve_pipe[0], managed, fd,
@@ -870,5 +915,5 @@ exec_failed:
 
 long sys_execve(const char* fname, const char** argvp, const char** envp)
 {
-	return sys_execve_with_spawn_options(fname, argvp, envp, NULL, 0, NULL, 0);
+	return sys_execve_with_spawn_options(fname, argvp, envp, NULL, 0, NULL, 0, false);
 }

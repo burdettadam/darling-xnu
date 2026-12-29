@@ -70,7 +70,7 @@ void mutation_force_walk(int force) { vch_fast_off = force; }
 void mutation_release_root(void) { vch_prefix_fd_reset(); }
 ''')
         compiler = shlex.split(args.cc or os.environ.get("CC_FOR_BUILD", "cc"))
-        flags = ["-D_GNU_SOURCE", "-std=gnu11", "-Wall", "-Wextra", "-g", "-O1",
+        flags = ["-DENOTCAPABLE=107", "-D_GNU_SOURCE", "-std=gnu11", "-Wall", "-Wextra", "-g", "-O1",
                  "-I" + str(work / "override"), "-I" + str(work / "include"),
                  "-I" + str(here.parent / "ownership-inputs/include"),
                  "-isystem", str(work / "generated"), "-isystem", str(server / "include")]

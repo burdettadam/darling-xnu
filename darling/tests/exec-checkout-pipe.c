@@ -9,6 +9,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -113,11 +115,20 @@ static int checkout(int read_fd, int write_fd, int managed)
 	return 0;
 }
 
+static int spawn_checkout(uint64_t* generation)
+{
+	(void)generation;
+	check(0, "a plain exec uses the plain checkout");
+	return 0;
+}
+
 #define LINUX_SYSCALL host_syscall
 #define close_internal close
 // EMFILE and EINTR have the same values in Linux and BSD.
 static int errno_linux_to_bsd(int err) { return err; }
 #define dserver_rpc_checkout(fd, managed, ...) checkout(fd, dserver_execve_pipe[1], managed)
+#define dserver_rpc_spawn_exec_checkout(...) spawn_checkout(&exec_generation)
+#define dserver_rpc_selected_spawn_exec_checkout(...) spawn_checkout(&exec_generation)
 #include EXEC_CHECKOUT_PIPE_INC
 
 static int run_case(int mask, int interrupt, int failure, int rpc_error)

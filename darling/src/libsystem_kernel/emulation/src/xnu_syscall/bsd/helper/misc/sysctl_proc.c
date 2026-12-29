@@ -1,4 +1,5 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/sysctl_proc.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/boottime.h>
 
 #include <sys/sysctl.h>
 #include <darling/emulation/conversion/ioctl/termios.h>
@@ -448,7 +449,7 @@ bool proc_start_time(uint64_t starttime, uint64_t* sec, uint64_t* usec)
 {
 	unsigned long btime;
 	long ticks = native_sysconf(_SC_CLK_TCK);
-	if (ticks <= 0 || proc_boot_time(&btime) < 0)
+	if (ticks <= 0 || boottime_seconds(&btime) < 0)
 		return false;
 	uint64_t ticks_per_sec = ticks;
 	*sec = btime + starttime / ticks_per_sec;

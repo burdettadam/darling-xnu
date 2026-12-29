@@ -16,6 +16,8 @@
 #include <darling/emulation/conversion/signal/duct_signals.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darling/emulation/conversion/mman/duct_mman.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/mman/mman.h>
 
 #include <darlingserver/rpc-supplement.h>
 
@@ -242,7 +244,8 @@ retry:
 		dserver_rpc_hooks_memcpy(&prefix, out_message->msg_iov->iov_base, sizeof(prefix.call_number));
 		dserver_s2c_callhdr_t* callhdr = out_message->msg_iov->iov_base;
 
-		if (prefix.call_number == 0x52cca11) {
+		if (prefix.call_number == DSERVER_S2C_CALL_NUMBER ||
+			prefix.call_number == DSERVER_S2C_CALL_NUMBER_WITHOUT_SEQUENCE) {
 			/* The generated wrapper validates ordinary replies only after this
 			 * hook returns. S2C messages are consumed here, so validate their
 			 * complete body and owned rights before accessing any body fields.
@@ -252,7 +255,7 @@ retry:
 			size_t received_count = 0, expected_size = 0;
 			bool valid = dserver_rpc_collect_received_fds(out_message, controllen,
 				received, &received_count);
-			if (ret < sizeof(*callhdr)) {
+			if (prefix.call_number != DSERVER_S2C_CALL_NUMBER || ret < sizeof(*callhdr)) {
 				valid = false;
 			} else switch (callhdr->s2c_number) {
 				case dserver_s2c_msgnum_mmap: expected_size = sizeof(dserver_s2c_call_mmap_t); break;
@@ -284,11 +287,12 @@ retry:
 					dserver_s2c_call_mmap_t* mmap_call = out_message->msg_iov->iov_base;
 					uint64_t call_ret;
 					dserver_s2c_reply_mmap_t reply = {
-						.header.call_number = 0x52cca11,
+						.header.call_number = DSERVER_S2C_CALL_NUMBER,
 						.header.pid = dserver_rpc_hooks_get_pid(),
 						.header.tid = dserver_rpc_hooks_get_tid(),
 						.header.architecture = dserver_rpc_hooks_get_architecture(),
 						.header.s2c_number = dserver_s2c_msgnum_mmap,
+						.header.sequence = callhdr->sequence,
 						.address = 0,
 						.errno_result = 0,
 					};
@@ -296,6 +300,10 @@ retry:
 					if (mmap_call->fd == 0) {
 						mmap_call->fd = received[0];
 					}
+
+					// the server records a shared file mapping it makes as shared memory of the process (mman.h)
+					if (mmap_call->fd >= 0 && (mmap_call->flags & LINUX_MAP_SHARED))
+						__darling_note_shared_memory();
 
 					// through uintptr_t: GCC sign-extends a 32-bit pointer converted to a 64-bit integer (ppc), and the server
 					// would write to the wrong address
@@ -329,11 +337,12 @@ retry:
 					dserver_s2c_call_munmap_t* munmap_call = out_message->msg_iov->iov_base;
 					int call_ret;
 					dserver_s2c_reply_munmap_t reply = {
-						.header.call_number = 0x52cca11,
+						.header.call_number = DSERVER_S2C_CALL_NUMBER,
 						.header.pid = dserver_rpc_hooks_get_pid(),
 						.header.tid = dserver_rpc_hooks_get_tid(),
 						.header.architecture = dserver_rpc_hooks_get_architecture(),
 						.header.s2c_number = dserver_s2c_msgnum_munmap,
+						.header.sequence = callhdr->sequence,
 						.return_value = 0,
 						.errno_result = 0,
 					};
@@ -361,11 +370,12 @@ retry:
 					dserver_s2c_call_mprotect_t* mprotect_call = out_message->msg_iov->iov_base;
 					int call_ret;
 					dserver_s2c_reply_mprotect_t reply = {
-						.header.call_number = 0x52cca11,
+						.header.call_number = DSERVER_S2C_CALL_NUMBER,
 						.header.pid = dserver_rpc_hooks_get_pid(),
 						.header.tid = dserver_rpc_hooks_get_tid(),
 						.header.architecture = dserver_rpc_hooks_get_architecture(),
 						.header.s2c_number = dserver_s2c_msgnum_mprotect,
+						.header.sequence = callhdr->sequence,
 						.return_value = 0,
 						.errno_result = 0,
 					};
@@ -393,11 +403,12 @@ retry:
 					dserver_s2c_call_msync_t* msync_call = out_message->msg_iov->iov_base;
 					int call_ret;
 					dserver_s2c_reply_msync_t reply = {
-						.header.call_number = 0x52cca11,
+						.header.call_number = DSERVER_S2C_CALL_NUMBER,
 						.header.pid = dserver_rpc_hooks_get_pid(),
 						.header.tid = dserver_rpc_hooks_get_tid(),
 						.header.architecture = dserver_rpc_hooks_get_architecture(),
 						.header.s2c_number = dserver_s2c_msgnum_msync,
+						.header.sequence = callhdr->sequence,
 						.return_value = 0,
 						.errno_result = 0,
 					};

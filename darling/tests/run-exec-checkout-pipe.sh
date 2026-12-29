@@ -19,11 +19,13 @@ awk '
 		print "static int setup_pipe(void)\n{\n\tint ret;"
 		print "\tconst int is_script = 0, is_macho = 0, fd = -1, environment_fd = -1;"
 	}
-	# Omit selected environment and spawn-only setup. Keep the ordinary RPC
-	# and production transport failure handling, including both closes.
+	# Skip only selected environment capture. Keep the ordinary decision
+	# between plain checkout and the two spawn variants.
 	setup && /^\tif \(selected_exec\) \{/ { specialized = 1 }
-	specialized && /ret = dserver_rpc_checkout\(/ {
-		print "\tconst int managed = is_script || is_macho;"
+	specialized && /bool managed =/ {
+		print "\tconst bool selected_exec = false; bool disclaim = false; (void)disclaim;"
+		print "\tconst bool* materialize = NULL; const uint64_t ports_ticket = 0;"
+		print "\tconst size_t requirement_size = 0;"
 		specialized = 0
 	}
 	specialized { next }

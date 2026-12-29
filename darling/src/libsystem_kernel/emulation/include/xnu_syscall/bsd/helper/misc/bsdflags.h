@@ -9,7 +9,10 @@
 // The attribute is hidden from listxattr (xattr_utils.h).
 #include <stdint.h>
 #include <darling/emulation/common/simple.h>
+#include <darling/emulation/conversion/fcntl/open.h>
+#include <darling/emulation/conversion/stat/common.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 
 #define DARLING_BSDFLAGS_XATTR "user.darling.bsdflags"
 
@@ -60,7 +63,6 @@ static inline int darling_bsdflags_applies(unsigned int linux_mode)
 	return fmt == 0100000 || fmt == 0040000;
 }
 
-// returns 0 or a negative Linux errno
 static inline long darling_bsdflags_set(const char* lpath, uint32_t v)
 {
 	if (v == 0)

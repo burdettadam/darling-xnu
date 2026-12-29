@@ -5,11 +5,13 @@
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/nofile_limit.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/fd_confined.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/nosigpipe.h>
 #if (defined(DARLING_TEST_PUBLIC_FILE_OPEN) || defined(DARLING_TEST_STARTUP_PIPE_STREAMS)) && !defined(VARIANT_DYLD)
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_guest_file.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/owned_pipe.h>
 #endif
+#include <darling/emulation/xnu_syscall/bsd/helper/network/route_socket.h>
 
 __attribute__((weak))
 __attribute__((visibility("default")))
@@ -28,6 +30,8 @@ static long native_dup(int fd, int state_fd)
 			kqueue_dup(state_fd, ret);
 			bpf_device_dup(state_fd, ret);
 			nosigpipe_dup(state_fd, ret);
+			route_socket_dup(state_fd, ret);
+			fd_confined_dup(state_fd, ret);
 		}
 	}
 

@@ -111,6 +111,7 @@ static void stat_native_owner(const struct linux_stat* native, uint32_t* uid, ui
 
 void stat_linux_to_bsd(const struct linux_stat* lstat, struct stat* stat)
 {
+	__builtin_memset(stat, 0, sizeof(*stat));
 	stat->st_dev = lstat->st_dev;
 	stat->st_mode = lstat->st_mode;
 	stat->st_nlink = lstat->st_nlink;
@@ -129,11 +130,11 @@ void stat_linux_to_bsd(const struct linux_stat* lstat, struct stat* stat)
 	stat->st_mtimespec.tv_nsec = lstat->st_mtime_nsec;
 	stat->st_ctimespec.tv_sec = lstat->st_ctime;
 	stat->st_ctimespec.tv_nsec = lstat->st_ctime_nsec;
-	stat->st_flags = 0;
 }
 
 void stat_linux_to_bsd64(const struct linux_stat* lstat, darling_stat64_t* stat)
 {
+	__builtin_memset(stat, 0, sizeof(*stat));
 	stat->st_dev = lstat->st_dev;
 	stat->st_mode = lstat->st_mode;
 	stat->st_nlink = lstat->st_nlink;
@@ -152,7 +153,6 @@ void stat_linux_to_bsd64(const struct linux_stat* lstat, darling_stat64_t* stat)
 	stat->st_mtimespec.tv_nsec = lstat->st_mtime_nsec;
 	stat->st_ctimespec.tv_sec = lstat->st_ctime;
 	stat->st_ctimespec.tv_nsec = lstat->st_ctime_nsec;
-	stat->st_flags = 0;
 }
 
 static unsigned int statfs_flags_linux_to_bsd(long linux_flags)

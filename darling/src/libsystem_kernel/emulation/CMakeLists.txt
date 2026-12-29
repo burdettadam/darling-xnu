@@ -137,6 +137,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/helper/stat/guest_mount.c
 	src/xnu_syscall/bsd/helper/stat/readonly_guest_stat.c
 	src/xnu_syscall/bsd/helper/stat/readonly_guest_statfs.c
+	src/xnu_syscall/bsd/helper/stat/id_paths.c
 	src/xnu_syscall/bsd/helper/stat/mount_options.c
 	src/xnu_syscall/bsd/helper/xattr/appledouble.c
 	src/xnu_syscall/bsd/helper/xattr/xattr_store.c
@@ -146,6 +147,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/helper/ioctl/socket.c
 	src/xnu_syscall/bsd/helper/misc/common_at.c
 	src/xnu_syscall/bsd/helper/misc/readline.c
+	src/xnu_syscall/bsd/helper/misc/boottime.c
 	src/xnu_syscall/bsd/helper/misc/fdpath.c
 	src/xnu_syscall/bsd/helper/misc/fstore_passthrough.c
 	src/xnu_syscall/bsd/helper/misc/binpref.c
@@ -159,6 +161,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/helper/misc/readonly_guest_file.c
 	src/xnu_syscall/bsd/helper/misc/readonly_guest_path.c
 	src/xnu_syscall/bsd/helper/misc/owned_pipe.c
+	src/xnu_syscall/bsd/helper/misc/fd_confined.c
 	src/xnu_syscall/bsd/helper/misc/posix_ipc_name.c
 	src/xnu_syscall/bsd/helper/misc/host_platform.c
 	src/xnu_syscall/bsd/helper/misc/platform_identity.c
@@ -173,6 +176,8 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/helper/misc/sysctl_vm.c
 	src/xnu_syscall/bsd/helper/network/duct.c
 	src/xnu_syscall/bsd/helper/network/kernel_control.c
+	src/xnu_syscall/bsd/helper/network/route_socket.c
+	src/xnu_syscall/bsd/helper/network/local_peercred.c
 	src/xnu_syscall/bsd/helper/network/nosigpipe.c
 	src/xnu_syscall/bsd/helper/network/sockopt_extra.c
 
@@ -221,15 +226,20 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/impl/bsdthread/work_interval_ctl.c
 	src/xnu_syscall/bsd/impl/misc/fsctl.c
 	src/xnu_syscall/bsd/impl/misc/fsgetpath.c
+	src/xnu_syscall/bsd/impl/misc/openbyid_np.c
 	src/xnu_syscall/bsd/impl/misc/getentropy.c
 	src/xnu_syscall/bsd/impl/misc/gethostuuid.c
 	src/xnu_syscall/bsd/impl/misc/getlogin.c
+	src/xnu_syscall/bsd/impl/misc/persona.c
 	src/xnu_syscall/bsd/impl/misc/getrlimit.c
 	src/xnu_syscall/bsd/impl/misc/getrusage.c
 	src/xnu_syscall/bsd/impl/misc/iopolicysys.c
+	src/xnu_syscall/bsd/impl/misc/memorystatus_control.c
+	src/xnu_syscall/bsd/impl/misc/memorystatus_get_level.c
 	src/xnu_syscall/bsd/impl/misc/kdebug_trace.c
 	src/xnu_syscall/bsd/impl/misc/mac_syscall.c
 	src/xnu_syscall/bsd/impl/misc/os_fault_with_payload.c
+	src/xnu_syscall/bsd/impl/misc/sandbox_policy.c
 	src/xnu_syscall/bsd/impl/misc/proc_info.c
 	src/xnu_syscall/bsd/impl/misc/ptrace.c
 	src/xnu_syscall/bsd/impl/misc/reboot.c
@@ -340,6 +350,7 @@ set(xnu_syscall_bsd_sources
 	src/xnu_syscall/bsd/impl/unistd/dup2.c
 	src/xnu_syscall/bsd/impl/unistd/exit.c
 	src/xnu_syscall/bsd/impl/unistd/faccessat.c
+	src/xnu_syscall/bsd/impl/unistd/access_extended.c
 	src/xnu_syscall/bsd/impl/unistd/fchdir.c
 	src/xnu_syscall/bsd/impl/unistd/fchflags.c
 	src/xnu_syscall/bsd/impl/unistd/fchmod.c

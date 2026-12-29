@@ -22,7 +22,8 @@ static long native_faccessat(int fd, const char* filename, int amode, int flag)
 	struct vchroot_expand_args vc;
 	int linux_flags = 0;
 
-	if (flag & ~(BSD_AT_SYMLINK_NOFOLLOW | BSD_AT_EACCESS))
+	if (flag & ~(BSD_AT_SYMLINK_NOFOLLOW | BSD_AT_EACCESS | BSD_AT_SYMLINK_NOFOLLOW_ANY |
+		BSD_AT_RESOLVE_BENEATH))
 		return -EINVAL;
 
 	// XNU reports a bad path pointer as EFAULT (Darwin's libsystem calls access(NULL, 0))
@@ -31,19 +32,22 @@ static long native_faccessat(int fd, const char* filename, int amode, int flag)
 
 	/* The documented access modes are F_OK (0), R_OK (4), W_OK (2), X_OK
 	 * (1). Do not silently erase restrictions supported by other *at calls. */
-	if ((amode & ~7) || (flag & ~(BSD_AT_EACCESS | BSD_AT_SYMLINK_NOFOLLOW)))
+	if (amode & ~7)
 		return -EINVAL;
 	ret = vchroot_prepare(&vc, atfd(fd), filename,
-		(flag & BSD_AT_SYMLINK_NOFOLLOW) ? 0 : VCHROOT_FOLLOW);
+		((flag & (BSD_AT_SYMLINK_NOFOLLOW | BSD_AT_SYMLINK_NOFOLLOW_ANY)) ? 0 : VCHROOT_FOLLOW) |
+		atflags_bsd_to_vchroot(flag));
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 
 
 	ret = vchroot_expand(&vc);
 	if (ret < 0)
-		return errno_linux_to_bsd(ret);
+		return errno_vchroot_to_bsd(ret);
+	vchroot_rebase_beneath(&vc);
 
-	linux_flags = (flag & BSD_AT_SYMLINK_NOFOLLOW) ? LINUX_AT_SYMLINK_NOFOLLOW : 0;
+	if (flag & (BSD_AT_SYMLINK_NOFOLLOW | BSD_AT_SYMLINK_NOFOLLOW_ANY))
+		linux_flags |= LINUX_AT_SYMLINK_NOFOLLOW;
 	if (flag & BSD_AT_EACCESS)
 		linux_flags |= 0x200; /* Linux AT_EACCESS; operation-specific, not REMOVEDIR. */
 	if (linux_flags) {
@@ -56,7 +60,6 @@ static long native_faccessat(int fd, const char* filename, int amode, int flag)
 	} else {
 		ret = LINUX_SYSCALL(__NR_faccessat, vc.dfd, vc.path, amode);
 	}
-
 
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);

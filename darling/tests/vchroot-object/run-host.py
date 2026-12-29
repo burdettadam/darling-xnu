@@ -201,11 +201,12 @@ int fixture_convert_owner(uint32_t native_uid, uint32_t native_gid, int wide,
             # declaration; supply the host prototype, without changing it.
             compile_file(source, darwin + owner + ["-include", "string.h", "-Dvchroot_expand=observed_expand",
                          "-Dvchroot_resolve=observed_resolve"])
-        compile_file(work / "common-at.c", ["-Werror"])
+        compile_file(work / "common-at.c", darwin + ["-Werror"])
+        compile_file(emulation / "src/xnu_syscall/bsd/helper/stat/id_paths.c", ["-include", "string.h"])
         compile_file(work / "conversion.c", ["-Werror"] + (["-DDARLING_MANAGED_PATH_STAT"] if managed else []))
         # These warnings predate this increment in the complete TEST-mode resolver.
         compile_file(work / "resolver.c", ["-Wno-unused-parameter", "-Wno-sign-compare", "-Wno-cpp"])
-        compile_file(here / "host.c", ["-Werror"])
+        compile_file(here / "host.c", ["-Werror", "-DENOTCAPABLE=107"])  # Darwin-only errno in common_at.h
         subprocess.run(compiler + flags + [str(path) for path in objects] + ["-o", str(work / "test")],
                        check=True, timeout=30)
         result = subprocess.run([str(work / "test"), str(work / "fixture")], timeout=20)

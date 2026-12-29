@@ -4,6 +4,7 @@
 
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
 #include <darling/emulation/common/base.h>
+#include <darling/emulation/common/linux_abi.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/conversion/fcntl/open.h>
@@ -43,19 +44,23 @@ extern int strcmp(const char *s1, const char *s2);
 // for a symlink can't be read, written or have its xattrs read (EBADF), so a regular file or directory is reopened
 // through /proc/self/fd with the access asked for (O_PATH kept if that fails, e.g. EACCES or a directory opened for
 // writing). Test: libsystem_kernel_path_flags.c.
+// O_EXEC and O_SEARCH come here too: their descriptor stays O_PATH only if it cannot be opened as asked.
 #ifndef LINUX_O_PATH
 #	define LINUX_O_PATH 0x200000
 #endif
+static int host_file_stat(int fd, struct linux_stat* status)
+{
+#ifdef __NR_fstat64
+	return LINUX_SYSCALL(__NR_fstat64, fd, status);
+#else
+	return LINUX_SYSCALL(__NR_fstat, fd, status);
+#endif
+}
+
 static int reopen_non_symlink(int pfd, int linux_flags)
 {
 	struct linux_stat st;
-	long r;
-#ifdef __NR_fstat64
-	r = LINUX_SYSCALL(__NR_fstat64, pfd, &st);
-#else
-	r = LINUX_SYSCALL(__NR_fstat, pfd, &st);
-#endif
-	if (r < 0)
+	if (host_file_stat(pfd, &st) < 0)
 		return pfd;
 	unsigned int fmt = st.st_mode & 0170000;
 	if (fmt != 0100000 && fmt != 0040000) // S_IFREG, S_IFDIR
@@ -73,6 +78,104 @@ static int reopen_non_symlink(int pfd, int linux_flags)
 	return pfd;
 }
 
+#define LINUX_RESOLVE_NO_SYMLINKS 0x04
+#define LINUX_RESOLVE_BENEATH 0x08
+#define LINUX_X_OK 1
+#define LINUX_LOCK_SH 1
+#define LINUX_LOCK_EX 2
+#define LINUX_LOCK_NB 4
+
+LINUX_ABI_BEGIN
+struct linux_open_how { unsigned long long flags, mode, resolve; };
+LINUX_ABI_END
+
+// openat() of a path from a strict lookup. The lookup has resolved every link that may be followed, so a link the
+// kernel meets now was put there since: openat2() refuses it, closing the gap between the check and the open.
+static long open_resolved(bool cancelable, int dfd, const char* path, int linux_flags, unsigned int mode, bool beneath)
+{
+	struct linux_open_how how = {
+		.flags = linux_flags,
+		.mode = (linux_flags & LINUX_O_CREAT) ? (mode & 07777) : 0,
+		// an absolute path is one the lookup could not keep on dfd (see vchroot_rebase_beneath)
+		.resolve = LINUX_RESOLVE_NO_SYMLINKS | ((beneath && path[0] != '/') ? LINUX_RESOLVE_BENEATH : 0),
+	};
+	// openat() ignores the other flags of an O_PATH open, openat2() rejects them
+	if (linux_flags & LINUX_O_PATH)
+		how.flags &= LINUX_O_PATH | LINUX_O_DIRECTORY | LINUX_O_NOFOLLOW | LINUX_O_CLOEXEC;
+
+	long ret;
+	int tries = 0;
+	do // EAGAIN: a rename or mount raced with a RESOLVE_BENEATH lookup
+		ret = LINUX_SYSCALL_C(cancelable, __NR_openat2, dfd, path, &how, sizeof(how));
+	while (ret == -LINUX_EAGAIN && ++tries < 8);
+	// no openat2() (Linux before 5.6, or a seccomp filter): the lookup's answer stands, and only a final link put
+	// there since is refused
+	if (ret == -LINUX_ENOSYS || ret == -LINUX_EPERM)
+		ret = LINUX_SYSCALL_C(cancelable, __NR_openat, dfd, path, linux_flags | LINUX_O_NOFOLLOW, mode);
+	return ret;
+}
+
+// O_EXEC and O_SEARCH ask for execute (search) permission and nothing else, on a regular file or, with O_DIRECTORY,
+// a directory (XNU's vn_authorize_open_existing). `pfd` is an O_PATH descriptor, which checks neither. Returns it,
+// or a Linux error after closing it.
+static int check_exec_only(int pfd, int flags)
+{
+	struct linux_stat st;
+	int ret = host_file_stat(pfd, &st);
+	if (ret == 0)
+	{
+		unsigned int fmt = st.st_mode & 0170000;
+		if (fmt == 0120000 && !(flags & BSD_O_SYMLINK)) // S_IFLNK
+			ret = -LINUX_ELOOP;
+		else if (fmt == 0040000) // S_IFDIR
+			ret = (flags & BSD_O_DIRECTORY) ? 0 : -LINUX_EISDIR;
+		else if (fmt == 0140000) // S_IFSOCK
+			ret = -LINUX_EOPNOTSUPP;
+		else if (fmt != 0100000) // S_IFREG
+			ret = -LINUX_EACCES;
+	}
+	if (ret == 0)
+	{
+		char path[32];
+		__simple_sprintf(path, "/proc/self/fd/%d", pfd);
+		ret = LINUX_SYSCALL(__NR_faccessat, LINUX_AT_FDCWD, path, LINUX_X_OK);
+	}
+	if (ret < 0)
+	{
+		LINUX_SYSCALL(__NR_close, pfd);
+		return ret;
+	}
+	return pfd;
+}
+
+// O_EXLOCK and O_SHLOCK: open() takes the lock of flock(2), waiting for it unless O_NONBLOCK is given, and truncates only
+// once it has it. O_EXLOCK wins if both are given. Test: darling/tests/open-lock.c
+static long lock_opened(int fd, int flags, bool cancelable)
+{
+	int op = ((flags & BSD_O_EXLOCK) ? LINUX_LOCK_EX : LINUX_LOCK_SH) | ((flags & BSD_O_NONBLOCK) ? LINUX_LOCK_NB : 0);
+	long ret = LINUX_SYSCALL_C(cancelable, __NR_flock, fd, op);
+	if (ret == -LINUX_EBADF) // an O_PATH descriptor, i.e. a symbolic link itself (O_SYMLINK)
+		ret = -LINUX_EOPNOTSUPP;
+	if (ret == 0 && (flags & BSD_O_TRUNC))
+	{
+		ret = LINUX_SYSCALL(__NR_ftruncate, fd, 0);
+		if (ret == -LINUX_EINVAL) // not open for writing (macOS truncates with O_RDONLY too) or not a regular file
+		{
+			char path[32];
+			__simple_sprintf(path, "/proc/self/fd/%d", fd);
+			ret = LINUX_SYSCALL(__NR_truncate, path, 0);
+			if (ret == -LINUX_EINVAL) // not a regular file: O_TRUNC has no effect
+				ret = 0;
+		}
+	}
+	if (ret < 0)
+	{
+		LINUX_SYSCALL(__NR_close, fd);
+		return errno_linux_to_bsd(ret);
+	}
+	return fd;
+}
+
 long sys_openat(int fd, const char* filename, int flags, unsigned int mode)
 {
 	CANCELATION_POINT();
@@ -82,15 +185,6 @@ long sys_openat(int fd, const char* filename, int flags, unsigned int mode)
 long sys_openat_nocancel(int fd, const char* filename, int flags, unsigned int mode)
 {
 	return sys_openat_common(fd, filename, flags, mode, false);
-}
-
-static int host_file_stat(int fd, struct linux_stat* status)
-{
-#ifdef __NR_fstat64
-	return LINUX_SYSCALL(__NR_fstat64, fd, status);
-#else
-	return LINUX_SYSCALL(__NR_fstat, fd, status);
-#endif
 }
 
 long sys_openat_dprotected_np(int fd, const char* path, int flags, int protection_class,
@@ -142,7 +236,27 @@ static long native_openat_common(int fd, const char* filename, int flags, unsign
 	if (!filename)
 		return -EFAULT;
 
+	if ((flags & BSD_O_NOFOLLOW_ANY) && (flags & BSD_O_NOFOLLOW))
+		return -EINVAL;
+	// XNU takes O_EXEC (and so O_SEARCH) without an access mode only
+	if ((flags & BSD_O_EXEC) && (flags & (BSD_O_WRONLY | BSD_O_RDWR)))
+		return -EINVAL;
+	// a file being created or truncated is opened as without O_EXEC
+	if (flags & (BSD_O_CREAT | BSD_O_TRUNC))
+	{
+		if ((flags & BSD_O_EXEC) && (flags & BSD_O_CREAT) && (flags & BSD_O_DIRECTORY))
+			return -EINVAL;
+		flags &= ~BSD_O_EXEC;
+	}
+
 	linux_flags = oflags_bsd_to_linux(flags);
+	// O_PATH first: the object's type and permission are checked before anything is opened for reading
+	if (flags & BSD_O_EXEC)
+		linux_flags |= LINUX_O_PATH;
+
+	bool lock = flags & (BSD_O_EXLOCK | BSD_O_SHLOCK);
+	if (lock)
+		linux_flags &= ~LINUX_O_TRUNC;
 
 	if (sizeof(void*) == 4)
 	{
@@ -155,7 +269,8 @@ static long native_openat_common(int fd, const char* filename, int flags, unsign
 	// Expected by launchd and CF
 	else if (strcmp(filename, "/dev/autofs_nowait") == 0)
 		filename = "/dev/null";
-	else if (strcmp(filename, "/dev/console") == 0) {
+	// (with O_RESOLVE_BENEATH the lookup below refuses it, as any absolute path)
+	else if (strcmp(filename, "/dev/console") == 0 && !(flags & BSD_O_RESOLVE_BENEATH)) {
 		// redirect console output to darlingserver
 		int err = dserver_rpc_console_open(&ret);
 		if (err < 0) {
@@ -173,13 +288,21 @@ static long native_openat_common(int fd, const char* filename, int flags, unsign
 	// makes the call fail with EEXIST (POSIX open(2)) instead of creating or opening its target.
 	// Resolving the link here would hide it from the kernel.
 	bool exclusive_create = (flags & BSD_O_CREAT) && (flags & BSD_O_EXCL);
-	ret = vchroot_prepare(&vc, atfd(fd), filename,
-		(flags & BSD_O_SYMLINK || flags & BSD_O_NOFOLLOW || exclusive_create) ? 0 : VCHROOT_FOLLOW);
+	unsigned int lookup_flags = (flags & BSD_O_SYMLINK || flags & BSD_O_NOFOLLOW || exclusive_create) ? 0 : VCHROOT_FOLLOW;
+	if (flags & BSD_O_NOFOLLOW_ANY)
+		lookup_flags |= VCHROOT_NOFOLLOW_ANY;
+	if (flags & BSD_O_RESOLVE_BENEATH)
+		lookup_flags |= VCHROOT_RESOLVE_BENEATH;
+
+	// a strict open that meets a link the lookup did not see is looked up once more
+	bool retried = false;
+lookup:
+	ret = vchroot_prepare(&vc, atfd(fd), filename, lookup_flags);
 	if (ret < 0)
 		return errno_linux_to_bsd(ret);
 	ret = vchroot_expand(&vc);
 	if (ret < 0) {
-		return errno_linux_to_bsd(ret);
+		return errno_vchroot_to_bsd(ret);
 	}
 
 	// /dev/bpfN has no Linux counterpart; it is emulated on packet sockets.
@@ -195,13 +318,30 @@ static long native_openat_common(int fd, const char* filename, int flags, unsign
 	// that for other syscalls, we either have to check for this and use an
 	// `l` variant (e.g. `llistxattr` instead of `listxatrr`) or we're screwed
 
-	ret = LINUX_SYSCALL_C(cancelable, __NR_openat, vc.dfd, vc.path, linux_flags, mode);
+	if (vc.flags & VCHROOT_STRICT)
+	{
+		vchroot_rebase_beneath(&vc);
+		ret = open_resolved(cancelable, vc.dfd, vc.path, linux_flags, mode, vc.flags & VCHROOT_RESOLVE_BENEATH);
+		if (ret == -LINUX_ELOOP && !retried)
+		{
+			retried = true;
+			goto lookup;
+		}
+	}
+	else
+		ret = LINUX_SYSCALL_C(cancelable, __NR_openat, vc.dfd, vc.path, linux_flags, mode);
+	if (ret >= 0 && (flags & BSD_O_EXEC))
+		ret = check_exec_only(ret, flags);
 	if (ret < 0)
-		ret = errno_linux_to_bsd(ret);
+		// under O_RESOLVE_BENEATH, EXDEV is openat2() refusing to leave dfd
+		ret = (flags & BSD_O_RESOLVE_BENEATH) ? errno_vchroot_to_bsd(ret) : errno_linux_to_bsd(ret);
 	else if (linux_flags & LINUX_O_PATH)
 		ret = reopen_non_symlink(ret, linux_flags);
 
-	return nofile_limit_check_new(ret);
+	ret = nofile_limit_check_new(ret);
+	if (lock && ret >= 0)
+		ret = lock_opened(ret, flags, cancelable);
+	return ret;
 }
 
 long sys_openat_common(int fd, const char* filename, int flags, unsigned int mode, bool cancelable)

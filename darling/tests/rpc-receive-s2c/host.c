@@ -24,6 +24,7 @@ int mach_driver_get_fd(void);
 #include <darling/emulation/linux_premigration/resources/dserver-rpc-defs.h>
 
 /* A warm controlled clock selects the production adaptive-spin branch. */
+int __darling_shared_memory_possible;
 int __dserver_rpc_spin;
 struct dserver_rpc_spin_state __dserver_rpc_spin_states[DSERVER_RPC_SPIN_SLOTS];
 unsigned int dserver_rpc_spin_now_us(void) { return 0; }
@@ -92,7 +93,7 @@ static void rejected(unsigned which) {
     int file = memfd_create("s2c-receive-control", MFD_CLOEXEC);
     if (file < 0) abort();
     unsigned char bytes[sizeof(dserver_s2c_call_t) + 1] = {0};
-    dserver_s2c_call_mmap_t request = {.header = {0x52cca11, dserver_s2c_msgnum_mmap}, .fd = -1};
+    dserver_s2c_call_mmap_t request = {.header = {DSERVER_S2C_CALL_NUMBER, dserver_s2c_msgnum_mmap, 11}, .fd = -1};
     size_t size = sizeof(request), rights = 0;
     if (which == 0) { size = sizeof(request.header); rights = 1; }
     if (which == 1) { size = sizeof(bytes); }
@@ -125,9 +126,9 @@ static void accepted(bool cloexec, bool final_reply) {
     if (file < 0 || ftruncate(file, 4096) || pwrite(file, "x", 1, 0) != 1) abort();
     void* obsolete = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (obsolete == MAP_FAILED) abort();
-    dserver_s2c_call_munmap_t unmap = {.header = {0x52cca11, dserver_s2c_msgnum_munmap},
+    dserver_s2c_call_munmap_t unmap = {.header = {DSERVER_S2C_CALL_NUMBER, dserver_s2c_msgnum_munmap, 10},
         .address = (uintptr_t)obsolete, .length = 4096};
-    dserver_s2c_call_mmap_t map = {.header = {0x52cca11, dserver_s2c_msgnum_mmap},
+    dserver_s2c_call_mmap_t map = {.header = {DSERVER_S2C_CALL_NUMBER, dserver_s2c_msgnum_mmap, 11},
         .length = 4096, .protection = PROT_READ, .flags = MAP_PRIVATE, .fd = 0};
     queue(pair[1], &unmap, sizeof(unmap), -1, 0);
     queue(pair[1], &map, sizeof(map), file, 1);
@@ -142,6 +143,13 @@ static void accepted(bool cloexec, bool final_reply) {
     long result = cloexec ? dserver_rpc_hooks_receive_message_cloexec(pair[0], &message) :
         dserver_rpc_hooks_receive_message(pair[0], &message);
     check(memory_calls == 2 && mapped && *(char*)mapped == 'x', "valid S2C operations execute in order");
+    for (unsigned seq = 10; seq <= 11; ++seq) {
+        dserver_s2c_replyhdr_t reply = {0};
+        check(recv(pair[1], &reply, sizeof(reply), MSG_DONTWAIT) == sizeof(reply) &&
+            reply.call_number == DSERVER_S2C_CALL_NUMBER && reply.sequence == seq &&
+            reply.s2c_number == (seq == 10 ? dserver_s2c_msgnum_munmap : dserver_s2c_msgnum_mmap),
+            "each callback echoes its own sequence and operation");
+    }
     check(mapped_cloexec == (int)cloexec, "S2C descriptor uses selected receive flags");
     if (final_reply) {
         check(result == sizeof(ordinary_reply) && !memcmp(&data, &ordinary_reply, sizeof(ordinary_reply)),

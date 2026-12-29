@@ -44,6 +44,12 @@ long pthread_cancelable_syscall_restart(long a, long b, long c, long d, long e, 
 	return linux_syscall(a, b, c, d, e, f, number);
 }
 
+long pthread_syscall_restart(bool cancelable, long a, long b, long c, long d, long e, long f, int number)
+{
+	return cancelable ? pthread_cancelable_syscall_restart(a, b, c, d, e, f, number)
+		: linux_syscall(a, b, c, d, e, f, number);
+}
+
 bool pthread_testcancel_presyscall(void) { ++cancellation_checks; return false; }
 void sigset_bsd_to_linux(const unsigned* input, unsigned long long* output) { abort(); }
 void libsimple_lock_lock(int* lock) { abort(); }

@@ -22,7 +22,9 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/fdpath.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/nofile_limit.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/bpf/bpf_device.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/fd_confined.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/network/nosigpipe.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/route_socket.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/fstore_passthrough.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/protection_class.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/csops.h>
@@ -424,8 +426,11 @@ static long native_fcntl_common(int fd, int state_fd, int cmd, long arg, bool ca
 		case DC_F_SNAPSHOT_IMAGE:
 			return snapshot_image(fd);
 		case F_SETFD:
-			if (arg & ~FD_CLOEXEC)
-				return -EINVAL;
+			// Only FD_CLOEXEC is kept. macOS 26.7.3 accepts other bits too (FD_CLOFORK, unknown ones)
+			// without an error, but F_GETFD does not report them afterwards and F_SETCONFINED still finds
+			// the descriptor not close-on-fork after FD_CLOFORK (black-box observation; test:
+			// fcntl-confined.c).
+			arg &= FD_CLOEXEC;
 			break;
 		case F_SETFL:
 			arg = setfl_bsd_to_linux(arg);
@@ -508,6 +513,10 @@ static long native_fcntl_common(int fd, int state_fd, int cmd, long arg, bool ca
 			if (cmd == F_GETNOSIGPIPE)
 				return nosigpipe_get(state_fd);
 			return nosigpipe_set(state_fd, arg != 0);
+		case F_SETCONFINED:
+			return fd_confined_set(state_fd, arg);
+		case F_GETCONFINED:
+			return fd_confined_get(state_fd);
 		// TODO: implement remaining commands
 		default:
 			if (linux_cmd == -1)
@@ -552,6 +561,8 @@ static long native_fcntl_common(int fd, int state_fd, int cmd, long arg, bool ca
 				kqueue_dup(state_fd, ret);
 				bpf_device_dup(state_fd, ret);
 				nosigpipe_dup(state_fd, ret);
+				route_socket_dup(state_fd, ret);
+				fd_confined_dup(state_fd, ret);
 			}
 			break;
 	}

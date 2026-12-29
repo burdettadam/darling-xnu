@@ -7,6 +7,7 @@
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/nofile_limit.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/nosigpipe.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 
 struct pipe_result {
@@ -46,6 +47,9 @@ long sys_pipe(int fd[2])
 	struct pipe_result result = create_pipe(fd);
 	if (result.reader < 0)
 		return result.reader;
+
+	nosigpipe_created(fd[0]);
+	nosigpipe_created(fd[1]);
 
 #if defined(__x86_64__)
 	// The x86_64 __pipe stub stores %eax and %edx through %rdi after the

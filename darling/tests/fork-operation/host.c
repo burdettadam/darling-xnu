@@ -1,6 +1,11 @@
 /* Real sys_fork control flow. Loader callbacks, RPC and Darwin bookkeeping
  * are local seams. A real Linux child exercises the refusal exit path. */
+#define _GNU_SOURCE
 #include <assert.h>
+#include <stdlib.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/syscall.h>
 #include <errno.h>
 #include <stdio.h>
 #include <sys/wait.h>
@@ -34,7 +39,7 @@ void psynch_inproc_prefork(unsigned long long* mask) { *mask = 123; ++before; }
 void psynch_inproc_postfork_parent(const unsigned long long* mask) { assert(*mask == 123); ++parent; }
 void psynch_inproc_postfork_child(const unsigned long long* mask) { assert(*mask == 123); ++child; }
 int native_fork(void) { assert(!prepared); return fork_result; }
-int dserver_rpc_fork_wait_for_child(void) { assert(!prepared); ++waited; return 0; }
+int dserver_rpc_fork_wait_for_child(void) { abort(); }
 int dserver_rpc_checkin(bool forked, int32_t pid, void* stack, int listener)
 {
 	assert(!prepared && forked && pid == forker && stack && listener == -1);
@@ -93,7 +98,26 @@ void __darling_elf_postfork_child(void) {}
 void guard_table_postfork_child(void) {}
 void nofile_limit_postfork_child(void) {}
 void bpf_device_postfork_child(void) {}
-void workq_postfork_child(void) {}
+void workq_postfork_child(int tid) { assert(tid == forker); }
+void ksyn_block_signals(unsigned long long* mask) { *mask = 456; }
+void ksyn_restore_signals(const unsigned long long* mask) { assert(*mask == 456); }
+void kqueue_prefork(void) {}
+void kqueue_postfork(bool in_child) { assert(in_child == !!child); }
+void sigexc_kqueue_postfork_child(void) {}
+void dserver_ring_postfork_child(void) {}
+void dserver_ring_postfork_checkin(void) {}
+#ifndef DARLING_TEST_ORDINARY_FORK_OPERATIONS
+typedef pthread_mutex_t libsimple_lock_t;
+#define LIBSIMPLE_LOCK_INITIALIZER PTHREAD_MUTEX_INITIALIZER
+#define libsimple_lock_lock pthread_mutex_lock
+#define libsimple_lock_unlock pthread_mutex_unlock
+#define libsimple_lock_init(lock) pthread_mutex_init(lock, NULL)
+#define LINUX_O_CLOEXEC O_CLOEXEC
+#define LINUX_ENOMEM ENOMEM
+#define LINUX_EAGAIN EAGAIN
+#define LINUX_SYSCALL(n, ...) ((n) == __NR_read ? ++waited : 0, syscall(n, __VA_ARGS__))
+int darling_internal_fd(int fd) { assert(fd > 2); return fd; }
+#endif
 void vchroot_icase_postfork_child(void) {}
 void aio_postfork_child(void) {}
 void os_fault_with_payload_postfork_child(void) {}

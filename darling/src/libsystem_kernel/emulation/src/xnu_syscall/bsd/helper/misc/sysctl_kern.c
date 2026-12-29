@@ -6,6 +6,7 @@
 
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/sysctl_proc.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/getrlimit.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.h>
 #include <darling/emulation/linux_premigration/ext/sysinfo.h>
 #include <darling/emulation/linux_premigration/ext/syslog.h>
 #include <darling/emulation/linux_premigration/ext/sys/utsname.h>
@@ -24,11 +25,15 @@
 #include <string.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/host_platform.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/platform_identity.h>
-#include "proc_boottime.h"
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/boottime.h>
 
 #include <darling-config.h>
 
 #define _KERN_BOOTSESSIONUUID 1100
+// the number macOS 26.7.3 gives kern.iossupportversion
+#define _KERN_IOSSUPPORTVERSION 142
+// the number of threads of a task that macOS 10.14.4 reports
+#define NUM_TASKTHREADS 2048
 
 enum {
 	_KERN_MSGBUF = 1000,
@@ -41,6 +46,10 @@ enum {
 	_KERN_OSRELEASETYPE,
 	_KERN_BOOTARGS,
 	_KERN_MAX_TASK_PMEM,
+	_KERN_NUM_TASKTHREADS,
+	_KERN_WQ_MAX_THREADS,
+	_KERN_WQ_MAX_CONSTRAINED_THREADS,
+	_KERN_MEMORYSTATUS_VM_PRESSURE_LEVEL,
 
 	_KERN_SEMMNS = 1000,
 };
@@ -54,11 +63,16 @@ static sysctl_handler(handle_ostype);
 static sysctl_handler(handle_hostname);
 static sysctl_handler(handle_domainname);
 static sysctl_handler(handle_osrelease);
+static sysctl_handler(handle_iossupportversion);
 static sysctl_handler(handle_version);
 static sysctl_handler(handle_osversion);
 static sysctl_handler(handle_maxproc);
 static sysctl_handler(handle_maxprocperuid);
+static sysctl_handler(handle_num_taskthreads);
+static sysctl_handler(handle_wq_max_threads);
+static sysctl_handler(handle_wq_max_constrained_threads);
 static sysctl_handler(handle_memorystatus_level);
+static sysctl_handler(handle_memorystatus_vm_pressure_level);
 static sysctl_handler(handle_max_task_pmem);
 static sysctl_handler(handle_maxfiles);
 static sysctl_handler(handle_maxfilesperproc);
@@ -87,6 +101,7 @@ const struct known_sysctl sysctls_kern_sysv[] = {
 
 const struct known_sysctl sysctls_kern[] = {
 	{ .oid = _KERN_MEMORYSTATUS_LEVEL, .type = CTLTYPE_INT, .exttype = "I", .name = "memorystatus_level", .handler = handle_memorystatus_level },
+	{ .oid = _KERN_MEMORYSTATUS_VM_PRESSURE_LEVEL, .type = CTLTYPE_INT, .exttype = "I", .name = "memorystatus_vm_pressure_level", .handler = handle_memorystatus_vm_pressure_level },
 	{ .oid = _KERN_MAX_TASK_PMEM, .type = CTLTYPE_INT, .exttype = "I", .name = "max_task_pmem", .handler = handle_max_task_pmem },
 	{ .oid = _KERN_MSGBUF, .type = CTLTYPE_STRING, .exttype = "S", .name = "msgbuf", .handler = handle_msgbuf },
 	{ .oid = KERN_PROC, .type = CTLTYPE_STRUCT, .exttype = "", .name = "proc", .handler = handle_proc },
@@ -96,6 +111,9 @@ const struct known_sysctl sysctls_kern[] = {
 	{ .oid = KERN_MAXPROCPERUID, .type = CTLTYPE_INT, .exttype = "I", .name = "maxprocperuid", .handler = handle_maxprocperuid },
 	{ .oid = KERN_MAXFILES, .type = CTLTYPE_INT, .exttype = "I", .name = "maxfiles", .handler = handle_maxfiles },
 	{ .oid = KERN_MAXFILESPERPROC, .type = CTLTYPE_INT, .exttype = "I", .name = "maxfilesperproc", .handler = handle_maxfilesperproc },
+	{ .oid = _KERN_NUM_TASKTHREADS, .type = CTLTYPE_INT, .exttype = "I", .name = "num_taskthreads", .handler = handle_num_taskthreads },
+	{ .oid = _KERN_WQ_MAX_THREADS, .type = CTLTYPE_INT, .exttype = "I", .name = "wq_max_threads", .handler = handle_wq_max_threads },
+	{ .oid = _KERN_WQ_MAX_CONSTRAINED_THREADS, .type = CTLTYPE_INT, .exttype = "I", .name = "wq_max_constrained_threads", .handler = handle_wq_max_constrained_threads },
 	{ .oid = _KERN_NUM_FILES, .type = CTLTYPE_INT, .exttype = "I", .name = "num_files", .handler = handle_num_files },
 	{ .oid = KERN_NETBOOT, .type = CTLTYPE_INT, .exttype = "I", .name = "netboot", .handler = handle_netboot },
 	{ .oid = KERN_SAFEBOOT, .type = CTLTYPE_INT, .exttype = "I", .name = "safeboot", .handler = handle_safeboot },
@@ -109,6 +127,7 @@ const struct known_sysctl sysctls_kern[] = {
 	{ .oid = KERN_USRSTACK32, .type = CTLTYPE_INT, .exttype = "I", .name = "usrstack", .handler = handle_usrstack32 },
 	{ .oid = KERN_USRSTACK64, .type = CTLTYPE_QUAD, .exttype = "Q", .name = "usrstack64", .handler = handle_usrstack64 },
 	{ .oid = _KERN_OSPRODUCTVERSION, .type = CTLTYPE_STRING, .exttype = "S", .name = "osproductversion", .handler = handle_osproductversion },
+	{ .oid = _KERN_IOSSUPPORTVERSION, .type = CTLTYPE_STRING, .exttype = "S", .name = "iossupportversion", .handler = handle_iossupportversion },
 	{ .oid = KERN_OSREV, .type = CTLTYPE_INT, .exttype = "I", .name = "osrevision", .handler = handle_osrevision },
 	{ .oid = _KERN_HV_VMM_PRESENT, .type = CTLTYPE_INT, .exttype = "I", .name = "hv_vmm_present", .handler = handle_hv_vmm_present },
 	{ .oid = _KERN_OSVARIANT_STATUS, .type = CTLTYPE_QUAD, .exttype = "Q", .name = "osvariant_status", .handler = handle_osvariant_status },
@@ -185,69 +204,6 @@ sysctl_handler(handle_argmax)
 	return 0;
 }
 
-// Linux clock IDs (Darwin's <time.h> numbers its clocks differently).
-#define LINUX_CLOCK_REALTIME 0
-#define LINUX_CLOCK_BOOTTIME 7
-
-// Last boot time read from /proc/stat, in seconds; 0 until the first read.
-static unsigned long boottime_cache;
-
-static int read_proc_boottime(unsigned long* seconds)
-{
-	int fd = sys_open_nocancel("/proc/stat", BSD_O_RDONLY, 0);
-	if (fd < 0)
-		return fd;
-	struct rdline_buffer buffer;
-	_readline_init(&buffer);
-	const char* line;
-	*seconds = 0;
-	while ((line = _readline(fd, &buffer)) != NULL)
-	{
-		if (strncmp(line, "btime ", 6) == 0)
-		{
-			if (!parse_proc_boottime(line + 6, seconds))
-				*seconds = 0;
-			break;
-		}
-	}
-	close_internal(fd);
-	return *seconds ? 0 : -EIO;
-}
-
-// Linux derives btime from the offset between CLOCK_REALTIME and
-// CLOCK_BOOTTIME, which only moves when the wall clock is set. Libc reads
-// kern.boottime twice for every CLOCK_MONOTONIC query, so keep the last
-// btime and only go back to /proc/stat when the current offset has left
-// the second that btime describes.
-static unsigned long clock_boot_seconds(void)
-{
-	struct timespec boot, real;
-	if (LINUX_SYSCALL(__NR_clock_gettime, LINUX_CLOCK_BOOTTIME, &boot) < 0 ||
-		LINUX_SYSCALL(__NR_clock_gettime, LINUX_CLOCK_REALTIME, &real) < 0)
-		return 0;
-	long long offset = (long long)real.tv_sec - boot.tv_sec - (real.tv_nsec < boot.tv_nsec);
-	return offset > 0 ? (unsigned long)offset : 0;
-}
-
-int proc_boot_time(unsigned long* seconds)
-{
-	unsigned long cached = __atomic_load_n(&boottime_cache, __ATOMIC_RELAXED);
-	unsigned long observed = clock_boot_seconds();
-	if (!cached || cached != observed) {
-		int err = read_proc_boottime(&cached);
-		if (err < 0) {
-			// A managed filesystem may have no /proc/stat. Use the same
-			// whole-second offset that validates the cached Linux btime.
-			if (!observed || (err != -ENOENT && err != -ENOTSUP && err != -ENOTDIR))
-				return err;
-			cached = observed;
-		}
-		__atomic_store_n(&boottime_cache, cached, __ATOMIC_RELAXED);
-	}
-	*seconds = cached;
-	return 0;
-}
-
 sysctl_handler(handle_boottime)
 {
 	if (_new != NULL || newlen != 0)
@@ -261,7 +217,7 @@ sysctl_handler(handle_boottime)
 		return -EINVAL;
 
 	unsigned long seconds;
-	int err = proc_boot_time(&seconds);
+	int err = boottime_seconds(&seconds);
 	if (err < 0)
 		return err;
 
@@ -449,6 +405,38 @@ sysctl_handler(handle_maxprocperuid)
 	return 0;
 }
 
+// a fixed int that cannot be set
+static long copyout_int(int value, void* old, unsigned long* oldlen, const void* _new)
+{
+	if (_new != NULL)
+		return -EPERM;
+	if (!oldlen)
+		return -EINVAL;
+	if (old != NULL)
+	{
+		if (*oldlen < sizeof(int))
+			return -ENOMEM;
+		*(int*) old = value;
+	}
+	*oldlen = sizeof(int);
+	return 0;
+}
+
+sysctl_handler(handle_num_taskthreads)
+{
+	return copyout_int(NUM_TASKTHREADS, old, oldlen, _new);
+}
+
+sysctl_handler(handle_wq_max_threads)
+{
+	return copyout_int(WQ_MAX_THREADS, old, oldlen, _new);
+}
+
+sysctl_handler(handle_wq_max_constrained_threads)
+{
+	return copyout_int(WQ_MAX_CONSTRAINED, old, oldlen, _new);
+}
+
 sysctl_handler(handle_netboot)
 {
 	int* ovalue = (int*) old;
@@ -511,6 +499,33 @@ static sysctl_handler(handle_osproductversion) {
 		s = identity->os_product_version;
 
 	return copyout_string(s, (char*)old, oldlen);
+}
+
+// The iOSSupportVersion of SystemVersion.plist, which the build fills with the product version. macOS 26.7.3 answers
+// "26.7" for release 26.7.3 (major.minor); macOS 10.14.4, which has no iOS support, has no such sysctl (ENOENT).
+// Versions 10.x are answered like that.
+static sysctl_handler(handle_iossupportversion) {
+	const char* s = EMULATED_OSPRODUCTVERSION;
+	const dserver_platform_identity_t* identity = platform_identity();
+	if (identity != NULL && identity->os_product_version[0] != '\0')
+		s = identity->os_product_version;
+
+	if (s[0] == '1' && s[1] == '0' && s[2] == '.')
+		return -ENOENT;
+
+	char version[32];
+	int dots = 0;
+	unsigned int len = 0;
+
+	// major.minor
+	while (len < sizeof(version) - 1 && s[len] != '\0' && !(s[len] == '.' && ++dots == 2))
+	{
+		version[len] = s[len];
+		len++;
+	}
+	version[len] = '\0';
+
+	return copyout_string(version, (char*)old, oldlen);
 }
 
 // Apple no longer changes this value
@@ -586,6 +601,24 @@ static sysctl_handler(handle_memorystatus_level) {
 	sysctl_handle_size(sizeof(int));
 	return _sysctl_memorystatus_level((int*)old);
 }
+
+// NOTE_MEMORYSTATUS_PRESSURE_NORMAL of sys/event.h, which only declares it for private clients.
+#define PRESSURE_NORMAL 1
+
+static sysctl_handler(handle_memorystatus_vm_pressure_level) {
+	if (_new != NULL || newlen != 0)
+		return -EPERM;
+	if (!oldlen)
+		return -EINVAL;
+	sysctl_handle_size(sizeof(int));
+	// GUESS: always normal. On macOS XNU derives the level from the share of
+	// memory held by its compressor (osfmk/vm/vm_pageout.c, VM_PRESSURE_NORMAL_TO_WARNING and the rest), not
+	// from kern.memorystatus_level, and Linux has no equivalent count to apply those thresholds to.
+	// A caller that waits for the warning or critical level (memory_pressure -l) never sees it.
+	*(int*)old = PRESSURE_NORMAL;
+	return 0;
+}
+
 // Darling has no XNU per-task physical footprint limit. XNU reports zero
 // when that limit is disabled.
 static sysctl_handler(handle_max_task_pmem)

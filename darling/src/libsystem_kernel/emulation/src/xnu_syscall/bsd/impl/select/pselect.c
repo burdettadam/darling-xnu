@@ -122,8 +122,8 @@ static long pselect_pty_wait(int nfds, uint32_t* rfds, uint32_t* wfds,
 			exceptions[nfds / 32] &= valid;
 		}
 		fd_set_bit(ep, reads);
-		result = LINUX_SYSCALL_C(cancelable, __NR_pselect6, limit, reads, wfds ? writes : NULL,
-				exceptions, wait, mask ? mask_data : NULL);
+		result = pthread_syscall_restart(cancelable, limit, (long)reads, wfds ? (long)writes : 0,
+				(long)exceptions, (long)wait, mask ? (long)mask_data : 0, __NR_pselect6);
 		if (result < 0) goto cleanup;
 		if (fd_is_set(ep, reads)) {
 			reads[ep / 32] &= ~(1u << (ep % 32));
@@ -194,8 +194,8 @@ static long pselect_padded(int nfds, void* rfds, void* wfds, void* efds,
 		memset(set + bytes, 0, stride - bytes);
 		native[i] = set;
 	}
-	ret = LINUX_SYSCALL_C(cancelable, __NR_pselect6, nfds, native[0], native[1],
-			native[2], timeout, mask);
+	ret = pthread_syscall_restart(cancelable, nfds, (long)native[0], (long)native[1],
+			(long)native[2], (long)timeout, (long)mask, __NR_pselect6);
 	if (ret < 0) goto cleanup;
 	for (int i = 0; i < 3; ++i) {
 		if (!guest[i]) continue;
@@ -254,8 +254,9 @@ long sys_pselect_common(int nfds, void* rfds, void* wfds, void* efds, const stru
 		ret = pselect_padded(nfds, rfds, wfds, efds,
 				timeout ? &lts : NULL, mask ? data : NULL, cancelable);
 	else
-		ret = LINUX_SYSCALL_C(cancelable, __NR_pselect6, nfds, rfds, wfds, efds,
-				timeout ? &lts : NULL, mask ? data : NULL);
+		ret = pthread_syscall_restart(cancelable, nfds, (long) rfds, (long) wfds, (long) efds,
+				(timeout != NULL) ? (long) &lts : 0,
+				(mask != NULL) ? (long) data : 0, __NR_pselect6);
 
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);

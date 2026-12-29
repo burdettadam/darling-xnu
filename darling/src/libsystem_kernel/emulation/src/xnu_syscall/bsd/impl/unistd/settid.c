@@ -3,6 +3,8 @@
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/duct_errno.h>
 
+int __identity_assumed = 0;
+
 long sys_settid(int uid, int gid)
 {
 	// pthread_setugid_np changes only the calling thread's credentials; a

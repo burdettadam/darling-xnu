@@ -253,10 +253,19 @@ int main(void)
 			"legacy object ID preserves the low file ID and zero generation");
 		check(identifiers[4] == file_value.owner && identifiers[5] == file_value.group &&
 			identifiers[6] == file_value.mode, "legacy metadata follows object IDs");
-		list = attributes(0x00000040U /* ATTR_CMN_OBJPERMANENTID */, 0);
-		rejected(descriptor, path, fd, list, 0, ENOTSUP, "unimplemented permanent object ID stays rejected");
-		list = attributes(METADATA | 0x00000040U, 0);
-		rejected(descriptor, path, fd, list, 0, ENOTSUP, "unsupported ID cannot be hidden by supported metadata");
+		for (unsigned with_metadata = 0; with_metadata < 2; ++with_metadata) {
+			list = attributes(0x00000040U /* ATTR_CMN_OBJPERMANENTID */ |
+				(with_metadata ? METADATA : 0), 0);
+			uint32_t permanent[6] = {0};
+			size_t size = with_metadata ? sizeof(permanent) : 3 * sizeof(uint32_t);
+			check(query(descriptor, path, fd, &list, permanent, size, 0) == 0,
+				"permanent object ID is supported");
+			check(permanent[0] == size && permanent[1] == (uint32_t)st.st_ino &&
+				permanent[2] == 0, "permanent ID preserves inode and zero generation");
+			if (with_metadata)
+				check(permanent[3] == file_value.owner && permanent[4] == file_value.group &&
+					permanent[5] == file_value.mode, "metadata follows the permanent ID");
+		}
 		list = attributes(METADATA, 0);
 		rejected(descriptor, path, fd, list, FSOPT_PACK_INVAL_ATTRS, EINVAL,
 			"PACK_INVAL requires returned attributes");
