@@ -124,48 +124,6 @@ static void wait_for_exec_checkin(int pid, int32_t forked_version)
 // a port that dies under it. After its check-in the new image blocks its signals, tells darlingserver that it is
 // "stopped at start" and waits for SIGCONT (sigexc_setup()); a SIGCONT sent once the flag is set stays pending, so the
 // flag is enough. If the child is stopped and resumed between two polls, its "continued" event shows it.
-// How long a parent waits for the new image of a spawned child to check in (milliseconds, roughly).
-#define EXEC_CHECKIN_WAIT_MS 10000
-
-// What the forked child writes into the exec pipe: the PID version of its task just before execve(), and an error
-// when the spawn fails. Nothing more arrives once execve() has closed the pipe.
-enum { spawn_record_version = 1, spawn_record_error = 2 };
-struct spawn_record { int32_t kind; int32_t value; };
-
-// XNU's posix_spawn() returns after exec_activate_image(): the parent sees the new program from then on, under its new
-// PID version, and an EVFILT_PROC watch added afterwards reports no NOTE_EXEC for it. Here the exec pipe closes at
-// execve(), before the new image checks in with darlingserver, which replaces the process' task (and its PID version)
-// at that check-in and reports NOTE_EXEC to the watchers present then. Wait until the task is no longer the one the
-// forked child had, or the child is gone. A child that never gets there (stopped or traced before its check-in) is
-// given up on after a while; the spawn still succeeded.
-static void wait_for_exec_checkin(int pid, int32_t forked_version)
-{
-	struct { long tv_sec; long tv_nsec; } pause = { 0, 50000 };
-	long waited_ns = 0;
-
-	while (waited_ns < EXEC_CHECKIN_WAIT_MS * 1000000L)
-	{
-		uint8_t uuid[16];
-		uint64_t unique_id, parent_unique_id;
-		int32_t version;
-		int exit_code;
-
-		if (dserver_rpc_get_process_unique_identifiers(pid, uuid, &unique_id, &parent_unique_id, &version) != 0)
-			return; // gone already
-		if (version != forked_version)
-			return;
-
-		char state = tracee_proc_state(pid, &exit_code);
-		if (state == 'Z' || state == 'X' || state == 0)
-			return; // the new image died before its check-in
-
-		LINUX_SYSCALL(__NR_nanosleep, &pause, NULL);
-		waited_ns += pause.tv_nsec;
-		if (pause.tv_nsec < 2000000)
-			pause.tv_nsec *= 2;
-	}
-}
-
 static long wait_for_stop_at_start(int pid)
 {
 	struct { long tv_sec; long tv_nsec; } ms = { 0, 1000000 };
