@@ -28,6 +28,7 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
 // deliver job-control stops with their original wait status and orphan rules.
 bool sigexc_direct_disposition(int linux_signum);
 
+struct linux_sigaction sigexc_action(bool restart, bool onstack);
 bool sigexc_handles_signal(int linux_signum);
 
 // Applies the application's disposition of a signal to its sigexc_handler: whether the kernel restarts

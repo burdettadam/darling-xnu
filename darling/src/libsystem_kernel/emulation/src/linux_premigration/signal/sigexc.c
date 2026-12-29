@@ -660,7 +660,7 @@ void sigrt_handler(int signum, struct linux_siginfo* info, struct linux_ucontext
 // blocking syscall that this handler interrupted, and whether it runs the handler on the
 // alternate stack, is what the application asked for with SA_RESTART and SA_ONSTACK (see
 // sigexc_set_disposition()), because the application's handler runs within this one.
-static void install_sigexc_handler(int linux_signum, bool restart, bool onstack)
+struct linux_sigaction sigexc_action(bool restart, bool onstack)
 {
 	struct linux_sigaction sa;
 	sa.sa_sigaction = (linux_sig_handler*) sigexc_handler;
@@ -672,6 +672,12 @@ static void install_sigexc_handler(int linux_signum, bool restart, bool onstack)
 	if (onstack)
 		sa.sa_flags |= LINUX_SA_ONSTACK;
 	sa.sa_restorer = sig_restorer;
+	return sa;
+}
+
+static void install_sigexc_handler(int linux_signum, bool restart, bool onstack)
+{
+	struct linux_sigaction sa = sigexc_action(restart, onstack);
 
 	LINUX_SYSCALL(__NR_rt_sigaction, linux_signum,
 			&sa, NULL,
@@ -693,7 +699,8 @@ bool sigexc_handles_signal(int linux_signum)
 
 void sigexc_set_disposition(int linux_signum, bool has_handler, int bsd_flags)
 {
-	if (!sigexc_handles_signal(linux_signum))
+	// A one-shot SIGTSTP handler resets to the observed default stop.
+	if (!sigexc_handles_signal(linux_signum) && !(linux_signum == LINUX_SIGTSTP && !has_handler))
 		return;
 	// Without an application handler, nothing but Darling's own code runs. SIGSEGV and SIGBUS may
 	// come from an overflowed stack, which has no room for sigexc_handler: it runs on the alternate
@@ -714,13 +721,13 @@ void darling_sigexc_self(void)
 	// Keep kernel dispositions that must survive exec.
 	for (int i = 1; i <= 31; i++)
 	{
-		if (i == LINUX_SIGSTOP || i == LINUX_SIGKILL || i == LINUX_SIGCHLD || i == LINUX_SIGTSTP)
+		if (i == LINUX_SIGSTOP || i == LINUX_SIGKILL || i == LINUX_SIGCHLD)
 			continue;
 
 		// As in sys_sigaction, the terminal driver itself needs to see SIG_IGN
 		// for background read() and tcsetpgrp(). Keep normal exception delivery
 		// for a default disposition or if the query fails.
-		if (i == LINUX_SIGTTIN || i == LINUX_SIGTTOU)
+		if (i == LINUX_SIGTTIN || i == LINUX_SIGTTOU || i == LINUX_SIGTSTP)
 		{
 			struct linux_sigaction old;
 			if (LINUX_SYSCALL(__NR_rt_sigaction, i, NULL, &old, sizeof(old.sa_mask)) == 0 &&

@@ -245,6 +245,11 @@ static int install_native_action(int linux_signum, struct linux_sigaction* old)
 				sa.sa_flags |= LINUX_SA_RESTART | LINUX_SA_ONSTACK;
 		}
 
+		// A default terminal stop must notify kqueue before sigexc re-raises
+		// SIGTSTP for Linux job control. Keep SIG_IGN visible across exec.
+		if (linux_signum == LINUX_SIGTSTP && handler == XNU_SIG_DFL)
+			sa = sigexc_action(true, true);
+
 		ret = LINUX_SYSCALL(__NR_rt_sigaction, linux_signum, &sa, old, sizeof(sa.sa_mask));
 		old = NULL;
 		__atomic_thread_fence(__ATOMIC_SEQ_CST);
