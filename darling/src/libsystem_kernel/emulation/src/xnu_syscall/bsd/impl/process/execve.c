@@ -232,8 +232,8 @@ static int capture_standard_descriptors(int descriptors[3], uint32_t flags[3]) {
 	return 0;
 }
 
-long sys_execve_with_spawn_options(const char* fname, const char** argvp, const char** envp,
-		const bool* materialize, uint64_t ports_ticket, const void* requirement, size_t requirement_size, bool disclaim)
+static long execve_impl(const char* fname, const char** argvp, const char** envp,
+		const bool* materialize, uint64_t ports_ticket, const void* requirement, size_t requirement_size, bool disclaim, bool spawn)
 {
 	int ret;
 	static const char* empty_envp[] = { NULL };
@@ -310,7 +310,7 @@ long sys_execve_with_spawn_options(const char* fname, const char** argvp, const 
 			close_internal(fd);
 			return errno_linux_to_bsd(ret);
 		}
-		// Preparation admits only the ordinary, direct thin x86_64 image.
+		// Preparation selects a direct thin x86_64 image. Checkout determines admission.
 		// Carry its sealed source through the existing loader handoff; neither
 		// pathname expansion nor a public descriptor read may reopen it.
 		selected_exec = true;
@@ -763,6 +763,9 @@ long sys_execve_with_spawn_options(const char* fname, const char** argvp, const 
 		return -EPROTO;
 	}
 	if (selected_exec) {
+		// Keep the exact checkout reply local. Neither argv nor an environment
+		// variable can request restricted startup or change the bound attempt.
+		const int checkout_status = ret;
 		char runtime_root[DSERVER_EXEC_STARTUP_ROOT_CAPACITY];
 		uint32_t version = 0, disposition = 0, root_length = 0;
 		uint32_t plan_kind = 0, plan_mask = 0;
@@ -794,9 +797,9 @@ long sys_execve_with_spawn_options(const char* fname, const char** argvp, const 
 				if (plan[later] == plan[slot]) plan[later] = -1;
 			close_internal(plan[slot]);
 		}
-		if (ret < 0 || version != DSERVER_EXEC_STARTUP_CONTRACT_VERSION ||
+		if (ret != 0 || version != DSERVER_EXEC_STARTUP_CONTRACT_VERSION ||
 			unexpected_plan ||
-			disposition != dserver_exec_startup_ordinary_restore ||
+			!dserver_exec_bind_matches_checkout(checkout_status, spawn, disposition) ||
 			root_length != selected_root_length || root_length >= sizeof(runtime_root) ||
 			!dserver_exec_startup_root_valid((const uint8_t*)runtime_root, root_length) ||
 			memcmp(runtime_root, mldr_path, root_length) != 0) {
@@ -913,7 +916,15 @@ exec_failed:
 	return ret;
 }
 
+long sys_execve_with_spawn_options(const char* fname, const char** argvp, const char** envp,
+		const bool* materialize, uint64_t ports_ticket, const void* requirement, size_t requirement_size, bool disclaim)
+{
+	// A spawn without optional actions is still a spawn, even though it
+	// shares the direct checkout RPC.
+	return execve_impl(fname, argvp, envp, materialize, ports_ticket, requirement, requirement_size, disclaim, true);
+}
+
 long sys_execve(const char* fname, const char** argvp, const char** envp)
 {
-	return sys_execve_with_spawn_options(fname, argvp, envp, NULL, 0, NULL, 0, false);
+	return execve_impl(fname, argvp, envp, NULL, 0, NULL, 0, false, false);
 }
