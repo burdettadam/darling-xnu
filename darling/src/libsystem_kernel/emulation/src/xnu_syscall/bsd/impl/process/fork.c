@@ -4,6 +4,15 @@
 #if defined(DARLING_TEST_SELECTED_FORK_CHANNELS) && !defined(DARLING_TEST_SELECTED_FORK_BINDING_READY)
 #error Selected fork channels require completed Server child binding
 #endif
+#if defined(DARLING_SUPERVISED_FORK) && (!defined(DARLING_TEST_SELECTED_FORK_BINDING_READY) || !defined(DARLING_TEST_PUBLIC_PATH_QUERIES) || !defined(DARLING_TEST_ORDINARY_FORK_OPERATIONS))
+#error Supervised fork requires composed path queries, native fork operations and completed Server child binding
+#endif
+#if defined(DARLING_SUPERVISED_FORK) && defined(DARLING_TEST_SELECTED_FORK_CHANNELS)
+#error Select only one managed fork authority
+#endif
+#if (defined(DARLING_SUPERVISED_FORK) || defined(DARLING_TEST_SELECTED_FORK_CHANNELS)) && !defined(VARIANT_DYLD)
+#define SELECTED_FORK_OPERATIONS 1
+#endif
 #ifdef DARLING_TEST_SELECTED_FORK_CHANNELS
 #include <fcntl.h>
 #include <sys/socket.h>
@@ -118,7 +127,7 @@ long sys_fork(void)
 	 * owner and installation completion. Refuse before native creation while
 	 * that contract is unavailable, before taking any fork bookkeeping lock. */
 	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE
-#ifdef DARLING_TEST_SELECTED_FORK_CHANNELS
+#ifdef SELECTED_FORK_OPERATIONS
 			&& route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED
 #endif
 			)
@@ -138,11 +147,16 @@ long sys_fork(void)
 		return errno_linux_to_bsd(-LINUX_ENOSYS);
 	uint64_t operation = 0;
 	int parent_channel = -1;
-#ifdef DARLING_TEST_SELECTED_FORK_CHANNELS
+#ifdef SELECTED_FORK_OPERATIONS
 	int selected = route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
+#ifndef DARLING_SUPERVISED_FORK
 	int selected_fds[2] = {-1, -1};
+#endif
 	int reservation_fd = -1;
 	if (selected) {
+#ifdef DARLING_SUPERVISED_FORK
+		ret = dserver_rpc_fork_prepare_supervised(&operation, &reservation_fd);
+#else
 		loader = native_selected_fork_operations();
 		if (!loader) {
 			__simple_printf("Selected fork refused: loader operations unavailable\n");
@@ -168,15 +182,19 @@ long sys_fork(void)
 			__simple_printf("Selected fork refused: Server prepare error=%d\n", ret);
 		close_internal(selected_fds[0]);
 		close_internal(selected_fds[1]);
+#endif
 	} else
 #endif
 	ret = dserver_rpc_fork_prepare(&operation);
 	if (ret || !operation
-#ifdef DARLING_TEST_SELECTED_FORK_CHANNELS
+#ifdef DARLING_SUPERVISED_FORK
+			|| (selected && !(operation & (UINT64_C(1) << 63)))
+#endif
+#ifdef SELECTED_FORK_OPERATIONS
 			|| (selected && reservation_fd < 0)
 #endif
 			) {
-#ifdef DARLING_TEST_SELECTED_FORK_CHANNELS
+#ifdef SELECTED_FORK_OPERATIONS
 		if (selected && reservation_fd >= 0) close_internal(reservation_fd);
 		if (selected && operation) dserver_rpc_fork_cancel(operation);
 #endif
@@ -245,7 +263,7 @@ long sys_fork(void)
 		kqueue_postfork(false);
 		ksyn_restore_signals(&kqueue_sigmask);
 	}
-#ifdef DARLING_TEST_SELECTED_FORK_CHANNELS
+#ifdef SELECTED_FORK_OPERATIONS
 	if (selected && ret != 0)
 		close_internal(reservation_fd);
 #endif
@@ -319,13 +337,13 @@ long sys_fork(void)
 		int dummy_stack_variable;
 #ifdef ORDINARY_FORK_OPERATIONS
 		int checkin =
-#ifdef DARLING_TEST_SELECTED_FORK_CHANNELS
+#ifdef SELECTED_FORK_OPERATIONS
 			selected ? dserver_rpc_fork_checkin_selected(forker_pid, operation, reservation_fd,
 				(uint64_t)(uintptr_t)&dummy_stack_variable, newReadFd) :
 #endif
 			dserver_rpc_fork_checkin(forker_pid, operation,
 				(uint64_t)(uintptr_t)&dummy_stack_variable, newReadFd);
-#ifdef DARLING_TEST_SELECTED_FORK_CHANNELS
+#ifdef SELECTED_FORK_OPERATIONS
 		if (selected) close_internal(reservation_fd);
 #endif
 		if (checkin != 0) {
@@ -372,6 +390,18 @@ long sys_fork(void)
 		// Only a fork that created a child waits: no child checks in after a
 		// failed one.
 #ifdef ORDINARY_FORK_OPERATIONS
+#ifdef DARLING_SUPERVISED_FORK
+		if (selected) {
+			int ready_status = dserver_rpc_fork_parent_ready(operation);
+			if (ready_status == 0)
+				wait_for_fork_child(loader, operation, ret, parent_channel);
+			else {
+				dserver_rpc_fork_cancel(operation);
+				ELFCALL(loader, native_fork_cancel_child_handle)(parent_channel);
+			}
+		} else
+#endif
+		{
 #ifdef DARLING_TEST_FORK_BIRTH
 		int ready_status = dserver_rpc_fork_parent_ready(operation);
 		if (ready_status == 0)
@@ -384,6 +414,7 @@ long sys_fork(void)
 #else
 		wait_for_fork_child(loader, operation, ret, parent_channel);
 #endif
+		}
 #else
 		// The child inherits our special ports (e.g. the bootstrap port) and
 		// becomes visible in darlingserver's process registry when it checks in,

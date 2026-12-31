@@ -517,6 +517,15 @@ option(DARLING_TEST_PUBLIC_PATH_QUERIES "Exercise selected symlink text and expl
 option(DARLING_TEST_ORDINARY_FORK_OPERATIONS "Match ordinary fork completion to its child and issuing thread" OFF)
 option(DARLING_TEST_FORK_BIRTH "Exercise native fork parent readiness on the ordinary route in an isolated profile" OFF)
 option(DARLING_TEST_SELECTED_FORK_CHANNELS "Exercise supervisor-provided selected fork channels" OFF)
+option(DARLING_SUPERVISED_FORK "Use supervisor-owned child channels for selected fork" OFF)
+if(DARLING_SUPERVISED_FORK)
+	if(NOT (DARLING_TEST_PUBLIC_PATH_QUERIES OR DARLING_MANAGED_READONLY_IO) OR NOT DARLING_SELECTED_FORK_BINDING_READY)
+		message(FATAL_ERROR "Supervised fork requires composed public path queries and completed Server child binding")
+	endif()
+	if(DARLING_TEST_SELECTED_FORK_CHANNELS)
+		message(FATAL_ERROR "Select only one managed fork authority")
+	endif()
+endif()
 # The existing wrappers share descriptor ownership and routing. Select them
 # together, including the path-query guard that refuses unbound managed fork.
 set(readonly_dispatch_features
@@ -593,6 +602,12 @@ foreach(feature IN LISTS readonly_dispatch_features)
 endforeach()
 if(DARLING_TEST_ORDINARY_FORK_OPERATIONS)
 	target_compile_definitions(emulation PRIVATE DARLING_TEST_ORDINARY_FORK_OPERATIONS=1)
+endif()
+if(DARLING_SUPERVISED_FORK)
+	# Reuse the existing loader's native child-handle operations. The ordinary
+	# and selected fixture observers remain separate from supervisor ownership.
+	target_compile_definitions(emulation PRIVATE DARLING_SUPERVISED_FORK=1
+		DARLING_TEST_ORDINARY_FORK_OPERATIONS=1 DARLING_TEST_SELECTED_FORK_BINDING_READY=1)
 endif()
 if(DARLING_TEST_FORK_BIRTH)
 	target_compile_definitions(emulation PRIVATE DARLING_TEST_FORK_BIRTH=1)
