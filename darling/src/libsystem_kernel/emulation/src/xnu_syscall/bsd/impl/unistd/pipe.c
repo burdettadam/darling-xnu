@@ -10,6 +10,10 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/network/nosigpipe.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 
+#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
+#endif
+
 struct pipe_result {
 	int reader;
 	int writer;
@@ -17,15 +21,26 @@ struct pipe_result {
 
 // Keep the temporary array and its stack protector in a separate frame.
 // The guest stub needs both return registers intact after the C epilogue.
-static __attribute__((noinline)) struct pipe_result create_pipe(int fd[2])
+static __attribute__((noinline)) struct pipe_result create_pipe(int fd[2], int guest)
 {
 	int ret, ends[2];
 
-	#if defined(__NR_pipe)
+#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
+	uint32_t route = DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE;
+	ret = guest ? darling_readonly_create_pipe(ends, &route) : 0;
+	if (ret < 0)
+		return (struct pipe_result){ errno_linux_to_bsd(ret), -1 };
+	if (route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE)
+#else
+	(void)guest;
+#endif
+	{
+#if defined(__NR_pipe)
 		ret = LINUX_SYSCALL(__NR_pipe, ends);
-	#else
+#else
 		ret = LINUX_SYSCALL(__NR_pipe2, ends, 0);
-	#endif
+#endif
+	}
 	if (ret < 0)
 		return (struct pipe_result){ errno_linux_to_bsd(ret), -1 };
 
@@ -39,17 +54,21 @@ static __attribute__((noinline)) struct pipe_result create_pipe(int fd[2])
 		close_internal(ends[1]);
 		return (struct pipe_result){ ret, -1 };
 	}
+	nosigpipe_created(ends[0]);
+	nosigpipe_created(ends[1]);
 	return (struct pipe_result){ ends[0], ends[1] };
+}
+
+long sys_pipe_native(int fd[2])
+{
+	return create_pipe(fd, 0).reader;
 }
 
 long sys_pipe(int fd[2])
 {
-	struct pipe_result result = create_pipe(fd);
+	struct pipe_result result = create_pipe(fd, 1);
 	if (result.reader < 0)
 		return result.reader;
-
-	nosigpipe_created(fd[0]);
-	nosigpipe_created(fd[1]);
 
 #if defined(__x86_64__)
 	// The x86_64 __pipe stub stores %eax and %edx through %rdi after the

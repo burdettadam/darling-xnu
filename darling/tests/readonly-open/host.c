@@ -31,6 +31,7 @@
 #include <darling/emulation/linux_premigration/vchroot_expand.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/fdpath.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/network/nosigpipe.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_guest_file.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/openat.h>
@@ -61,6 +62,9 @@
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/pwritev.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/network/sendmsg.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/network/sendto.h>
+#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
+#include <darlingserver/rpc.h>
+#endif
 
 static unsigned checks, failures, captures, routes, opens, acquisitions, releases, native_calls;
 static uint32_t namespace_route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
@@ -122,14 +126,25 @@ void _pthread_setspecific_direct(unsigned long key, void* value)
 { if (key == __PTK_DARLING_PERTHREAD_WD_FD) thread_wd = value; }
 long native_sysconf(int name) { return name == 30 ? 4096 : -1; }
 int pthread_testcancel_presyscall(void) { return cancellation; }
+static int fail_setfd = -1;
 long linux_syscall(long a, long b, long c, long d, long e, long f, int number)
 {
     ++native_calls;
+    if (number == SYS_fcntl && a == fail_setfd && fail_setfd >= 0 && b == F_SETFD) return -EIO;
     long result = syscall(number, a, b, c, d, e, f);
     return result < 0 ? -errno : result;
 }
-long pthread_cancelable_syscall_restart(long a, long b, long c, long d, long e, long f, int number)
+long pthread_syscall_restart(bool cancelable, long a, long b, long c, long d, long e, long f, int number)
 { return linux_syscall(a, b, c, d, e, f, number); }
+/* No route sockets, confined descriptors or path cache in this fixture. */
+void route_socket_written(int fd) { }
+void route_socket_close(int fd) { }
+void route_socket_dup(int from, int to) { }
+void fd_confined_close(int fd) { }
+void fd_confined_dup(int from, int to) { }
+long fd_confined_set(int fd, long arg) { abort(); }
+long fd_confined_get(int fd) { abort(); }
+void darling_id_paths_note(uint64_t dev, uint64_t ino, const char* host_path) { }
 int guard_table_check(int fd, guard_flags_t flags) { return 0; }
 void bpf_device_close(int fd) { }
 void bpf_device_dup(int oldfd, int newfd) { }
@@ -143,14 +158,16 @@ int bpf_device_stat(int fd, unsigned* mode, int* device) { return 0; }
 int bpf_device_minor(const char* path) { return -1; }
 long bpf_device_open(int minor, int flags) { abort(); }
 void nosigpipe_close(int fd) { }
-static int socket_creations, created_pair[2];
+static int pair_creations, created_pair[2];
 void nosigpipe_created(int fd)
 {
-    if (socket_creations < 2) created_pair[socket_creations] = fd;
-    ++socket_creations;
+    if (pair_creations < 2) created_pair[pair_creations] = fd;
+    ++pair_creations;
 }
 void nosigpipe_dup(int from, int to) { }
 int nosigpipe_get(int fd) { return 0; }
+void nosigpipe_guard_begin(struct nosigpipe_guard* guard) { abort(); }
+void nosigpipe_guard_end(const struct nosigpipe_guard* guard, bool may_have_raised) { abort(); }
 long nosigpipe_set(int fd, int on) { return 0; }
 /* No kqueue objects are installed in these descriptor-authority controls. */
 int kqueue_close(int fd) { return 0; }
@@ -451,6 +468,36 @@ static void register_pipe(int fd)
     owned_pipes[owned_pipe_count].device = status.st_dev;
     owned_pipes[owned_pipe_count++].inode = status.st_ino;
 }
+
+static unsigned pipe_probes, pipe_requests;
+static uint32_t pipe_caps = DSERVER_READONLY_FILESYSTEM_CAP_OPEN_DISPATCH;
+static int received_pair[2], fail_writer;
+int dserver_rpc_readonly_filesystem_status(uint32_t* version, uint32_t* capacity,
+    uint32_t* limit, uint32_t* capabilities)
+{
+    ++pipe_probes;
+    *version = DSERVER_READONLY_FILESYSTEM_PROTOCOL_VERSION;
+    *capacity = DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY;
+    *limit = DSERVER_READONLY_FILESYSTEM_READ_LIMIT;
+    *capabilities = pipe_caps;
+    return 0;
+}
+int dserver_rpc_readonly_filesystem_cwd(uint32_t operation, uint32_t length,
+    const uint8_t* path, uint32_t* route)
+{
+    if (operation != DSERVER_READONLY_FILESYSTEM_CWD_ROUTE_QUERY || length || path) return -EINVAL;
+    return darling_readonly_file_route(route);
+}
+int dserver_rpc_native_pipe_create(int* reader, int* writer)
+{
+    ++pipe_requests;
+    if (pipe2(received_pair, O_CLOEXEC)) return -errno;
+    *reader = received_pair[0];
+    *writer = received_pair[1];
+    if (fail_writer) fail_setfd = *writer;
+    register_pipe(*reader);
+    return 0;
+}
 #endif
 int darling_readonly_classify_owned_pipe(int fd, uint32_t* route, uint32_t* access)
 {
@@ -653,9 +700,10 @@ static long local_socketpair(int ends[2])
     return sys_socketpair(PF_LOCAL, SOCK_STREAM, 0, ends);
 }
 
-static void native_pair_creation(bool sockets)
+static void pair_creation(bool sockets)
 {
     long (*create)(int*) = sockets ? local_socketpair : sys_pipe;
+    pair_creations = 0;
     int slots[2];
     if (pipe(slots) || close(slots[0]) || close(slots[1])) abort();
     for (int i = 0; i < 2; ++i) {
@@ -677,19 +725,38 @@ static void native_pair_creation(bool sockets)
         "a partial descriptor pair output closes both ends even when a prefix was delivered");
     copy_limit = -1;
     ends[0] = ends[1] = -1;
-    if (sockets) {
-        check(socket_creations == 0, "failed socket pairs do not publish socket state");
-        check(create(ends) == 0 && socket_creations == 2 &&
-            created_pair[0] == ends[0] && created_pair[1] == ends[1],
-            "socketpair registers exactly the two returned sockets");
-    } else {
+    check(pair_creations == 0, "failed pairs do not publish descriptor state");
+    if (sockets)
+        check(create(ends) == 0, "socketpair returns zero on success");
+    else
         check(pipe_registers_match(ends), "pipe returns the pair in eax/edx and preserves rdi");
-    }
+    check(pair_creations == 2 && created_pair[0] == ends[0] && created_pair[1] == ends[1],
+        "the pair registers exactly the two returned descriptors");
     descriptor_limit = -1;
     check(ends[0] == slots[0] && ends[1] == slots[1] &&
         fcntl(ends[0], F_GETFD) == 0 && fcntl(ends[1], F_GETFD) == 0,
         "an immediate retry at the exact limit returns both reusable descriptor slots");
     if (ends[0] < 0 || ends[1] < 0) return;
+#if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
+    if (!sockets && namespace_route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED) {
+        check(ends[0] == received_pair[0] && ends[1] == received_pair[1],
+            "managed pipe publishes the two received endpoints");
+        for (int i = 0; i < 2; ++i)
+            check(sys_fcntl_nocancel(ends[i], F_SETFD, FD_CLOEXEC) == 0,
+                "each managed endpoint accepts close-on-exec");
+        check(sys_fcntl_nocancel(ends[0], F_SETFD, FD_CLOEXEC | 8) == bsd(-EINVAL) &&
+            fcntl(ends[0], F_GETFD) == FD_CLOEXEC,
+            "managed descriptor flags reject extra bits without changing the slot");
+        for (int i = 0; i < 2; ++i) {
+            long flags = sys_fcntl_nocancel(ends[i], F_GETFL, 0);
+            check(flags == (i ? BSD_O_WRONLY : BSD_O_RDONLY) &&
+                sys_fcntl_nocancel(ends[i], F_SETFL, flags | BSD_O_NONBLOCK) == 0 &&
+                fcntl(ends[i], F_GETFL) == ((i ? O_WRONLY : O_RDONLY) | O_NONBLOCK) &&
+                fcntl(ends[i], F_GETFD) == FD_CLOEXEC,
+                "nonblocking pipe setup retains direction and close-on-exec");
+        }
+    }
+#endif
     char byte = 0;
     check(write(ends[1], "x", 1) == 1 && read(ends[0], &byte, 1) == 1 && byte == 'x',
         "the first end receives data from the second");
@@ -884,6 +951,32 @@ static void native_parity(int fd)
 }
 
 #if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
+static void managed_pipe_creation(void)
+{
+    int ends[2] = { -1, -1 };
+    route_error = -ESTALE;
+    check(sys_pipe(ends) == bsd(-ESTALE) && ends[0] == -1 && ends[1] == -1 && !pipe_requests,
+        "a pipe route failure never falls back to native creation");
+    unsigned probes = pipe_probes, queries = routes;
+    check(sys_pipe_native(ends) >= 0 && pipe_probes == probes && routes == queries && !pipe_requests,
+        "the internal RPC pipe can be created without requesting a route or contacting the peer");
+    close(ends[0]); close(ends[1]);
+    route_error = 0;
+    ends[0] = ends[1] = -1;
+    check(sys_pipe(ends) == bsd(-EOPNOTSUPP) && !pipe_requests && ends[0] == -1 && ends[1] == -1,
+        "a managed peer without pipe creation support receives no create request");
+    pipe_caps |= DSERVER_READONLY_FILESYSTEM_CAP_NATIVE_PIPE_CREATE |
+        DSERVER_READONLY_FILESYSTEM_CAP_OWNED_PIPE_DISPATCH;
+    fail_writer = 1;
+    check(sys_pipe(ends) == bsd(-EIO) && pipe_requests == 1 && ends[0] == -1 && ends[1] == -1 &&
+        fcntl(received_pair[0], F_GETFD) == -1 && errno == EBADF &&
+        fcntl(received_pair[1], F_GETFD) == -1 && errno == EBADF,
+        "failure restoring the second descriptor flag closes both unpublished endpoints");
+    fail_writer = 0; fail_setfd = -1;
+    pair_creation(false);
+    owned_pipe_count = 0;
+}
+
 /* Only the child owns these pipe ends. An extra inherited writer prevents
  * EOF, so the replacement checks both the surviving reader and retirement. */
 static int pipe_replacement(void)
@@ -1355,6 +1448,7 @@ int main(int argc, char** argv)
     struct iovec vector = { bytes, 8 };
 #if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
     (void)vector;
+    managed_pipe_creation();
     startup_pipe_controls(native);
 #if defined(DARLING_TEST_PUBLIC_FILE_READ)
     regular_file_controls(native);
@@ -1489,8 +1583,8 @@ int main(int argc, char** argv)
     native_ofd_locks(native);
     native_sync_flags(native);
     native_async_flags();
-    native_pair_creation(false);
-    native_pair_creation(true);
+    pair_creation(false);
+    pair_creation(true);
     int base = open("/dev", O_RDONLY | O_DIRECTORY);
     if (base < 0) abort();
     set_perthread_wd(base);
@@ -1506,9 +1600,11 @@ int main(int argc, char** argv)
         sys_fstatat64(-1, "/dev/null", &native_at64, 0) == 0 && S_ISCHR(native_at64.st_mode) &&
         sys_fchdir(-1) == bsd(-EBADF), "Legacy fstatat layouts and fchdir preserve their native callbacks");
     check(sys_fcntl_nocancel(native, F_SETFD, FD_CLOEXEC) == 0 &&
-        sys_fcntl_nocancel(native, F_SETFD, FD_CLOEXEC | 8) == bsd(-EINVAL) &&
+        fcntl(native, F_GETFD) == FD_CLOEXEC &&
+        sys_fcntl_nocancel(native, F_SETFD, 8) == 0 && fcntl(native, F_GETFD) == 0 &&
+        sys_fcntl_nocancel(native, F_SETFD, FD_CLOEXEC | 8) == 0 &&
         fcntl(native, F_GETFD) == FD_CLOEXEC,
-        "Native descriptor flag arguments retain the native callback contract");
+        "native F_SETFD accepts extra bits and retains only FD_CLOEXEC");
     int opened = (int)sys_open_nocancel("/dev/null", 0, 0);
     check(opened >= 0 && sys_close_nocancel(opened) == 0, "native open retains its ordinary flag contract");
     unsigned before_cancel = native_calls;

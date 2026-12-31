@@ -73,6 +73,11 @@ with tempfile.TemporaryDirectory(prefix="darling-readonly-open-") as temporary:
     override = work / "override/darling/emulation/linux_premigration"
     override.mkdir(parents=True)
     (override / "elfcalls_wrapper.h").write_text("long native_sysconf(int name);\n")
+    (override / "signal").mkdir()
+    (override / "signal/sigexc.h").write_text(
+        "#include <stdint.h>\n#include <stdbool.h>\n"
+        "static inline uintptr_t sigexc_interruptions(void) { return 0; }\n"
+        "static inline bool sigexc_only_unseen_since(uintptr_t count) { return false; }\n")
     # fcntl uses the private monotonic clock, without calling Mach traps.
     mach = work / "include/mach"
     mach.mkdir()
@@ -88,10 +93,12 @@ with tempfile.TemporaryDirectory(prefix="darling-readonly-open-") as temporary:
         str(work / "generated/darlingserver/rpc.h"), str(work / "rpc-internal.h"),
         str(work / "rpc.c"), "darlingserver/rpc.h"], check=True)
     # Import the actual Darwin definitions absent from the native fixture's headers.
-    extra = []
+    # Load the host sigset_t before duct_signals.h suppresses its declaration.
+    extra = ["#include <signal.h>", "#undef __sigset_t_defined",
+             "#include <darling/emulation/conversion/signal/duct_signals.h>"]
     for relative, names in (("bsd/sys/fcntl.h", {"O_DP_AUTHENTICATE", "AUTH_OPEN_NOAUTHFD",
                                                 "F_GETPATH", "F_GETPATH_NOFIRMLINK"}),
-                            ("bsd/sys/errno.h", {"EAUTH"})):
+                            ("bsd/sys/errno.h", {"EAUTH", "ENOTCAPABLE"})):
         for line in (xnu / relative).read_text().splitlines():
             fields = line.split()
             if len(fields) >= 3 and fields[0] == "#define" and fields[1] in names:
@@ -140,6 +147,14 @@ with tempfile.TemporaryDirectory(prefix="darling-readonly-open-") as temporary:
                  "-DDARLING_TEST_PATH_STAT_DISPATCH=1"]
     pipes = ["-DDARLING_TEST_STARTUP_PIPE_STREAMS=1", "-DDARLING_TEST_CWD_DISPATCH=1",
              "-DDARLING_TEST_PATH_STAT_DISPATCH=1"]
+    # Exercise the real pipe adapter, keeping the other admission seams in
+    # host.c. Localize the adapter's other entry points before section GC.
+    pipe_adapter = work / "pipe-adapter.o"
+    subprocess.run([compiler] + flags + pipes + ["-c",
+        str(emulation / "src/xnu_syscall/bsd/helper/misc/readonly_descriptor.c"),
+        "-o", str(pipe_adapter)], check=True)
+    subprocess.run(["objcopy", "--keep-global-symbol=darling_readonly_create_pipe",
+        str(pipe_adapter)], check=True)
     files = candidate + pipes + ["-DDARLING_TEST_PUBLIC_FILE_READ=1"]
     directories = files + ["-DDARLING_TEST_PUBLIC_DIRECTORY=1"]
     enumeration = directories + ["-DDARLING_TEST_PUBLIC_ENUMERATION=1"]
@@ -155,6 +170,7 @@ with tempfile.TemporaryDirectory(prefix="darling-readonly-open-") as temporary:
             ("enumeration", enumeration), ("paths", enumeration + ["-DDARLING_TEST_PUBLIC_PATH_QUERIES=1"])):
         binary = work / name
         print("public open wrapper variant: " + name, flush=True)
-        subprocess.run([compiler] + flags + defines + [str(source) for source in sources] +
+        extra = [str(pipe_adapter)] if pipes[0] in defines and "-DVARIANT_DYLD=1" not in defines else []
+        subprocess.run([compiler] + flags + defines + extra + [str(source) for source in sources] +
             [str(here / "host.c"), str(errno_object), "-Wl,--gc-sections", "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True)

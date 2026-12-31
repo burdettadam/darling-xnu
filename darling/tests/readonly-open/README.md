@@ -108,6 +108,14 @@ retains the original native callback; selected pipe operations retain their
 actual endpoint through the native operation. Both stat layouts reuse the
 existing projection and counted-copyout path.
 
+The managed pipe creation fixture uses the production descriptor adapter and
+a controlled RPC peer that supplies blocking, close-on-exec Linux pipes. The
+host runner uses `objcopy` to expose only the pipe adapter entry point. It
+checks the inheritable Darwin pair, nonblocking setup, failed delivery and
+flag restoration, and independent native creation for RPC synchronization.
+Managed `F_SETFD` rejects unknown bits. The native callback accepts them and
+retains only `FD_CLOEXEC`.
+
 The pipe variant covers scalar/vector reads and writes, native nonseekable
 positional-operation errors, metadata, access/status flags, per-alias CLOEXEC,
 `dup`, `F_DUPFD`, `F_DUPFD_CLOEXEC`, and same-slot/replacement `dup2`. Duplication

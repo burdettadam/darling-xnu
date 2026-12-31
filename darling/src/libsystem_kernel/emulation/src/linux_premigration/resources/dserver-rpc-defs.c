@@ -6,7 +6,6 @@
 #include <darling/emulation/conversion/iovec.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/unistd/pipe.h>
-#include <darling/emulation/xnu_syscall/bsd/impl/unistd/read.h>
 #include <darling/emulation/linux_premigration/ext/sys/linux_time.h>
 
 #include <darlingserver/rpc.h>
@@ -192,7 +191,7 @@ void __dserver_rpc_hooks_push_reply(int socket, const dserver_rpc_hooks_msghdr_t
 	// copy over the FDs from the reply
 	memcpy(fds, DSERVER_RPC_HOOKS_CMSG_DATA((dserver_rpc_hooks_cmsghdr_t*)reply->msg_control), sizeof(int) * fd_count);
 
-	long_status = sys_pipe(pipe_ends);
+	long_status = sys_pipe_native(pipe_ends);
 	if (long_status < 0) {
 		dserver_rpc_hooks_printf("*** sys_pipe failed: %ld ***\n", long_status);
 		__simple_abort();
@@ -216,10 +215,14 @@ void __dserver_rpc_hooks_push_reply(int socket, const dserver_rpc_hooks_msghdr_t
 	// close the write end
 	close_internal(pipe_ends[1]);
 
-	// and wait for a byte from the server
-	sys_read_nocancel(pipe_ends[0], &tmp, sizeof(tmp));
-
+	// Keep the borrowed reply alive until the server copies it. This
+	// transport pipe cannot use descriptor dispatch while inside RPC.
+	do {
+		long_status = LINUX_SYSCALL(__NR_read, pipe_ends[0], &tmp, sizeof(tmp));
+	} while (long_status == -LINUX_EINTR);
 	close_internal(pipe_ends[0]);
+	if (long_status != sizeof(tmp) || tmp != 1)
+		__simple_abort();
 }
 
 #if !defined(VARIANT_DYLD) && DSERVER_RPC_USE_LOG_FILE

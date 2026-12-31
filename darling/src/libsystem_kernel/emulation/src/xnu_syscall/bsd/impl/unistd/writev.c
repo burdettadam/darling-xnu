@@ -67,7 +67,7 @@ long iovec_write_rest(int fd, const struct iovec* iov, long count, long done, in
 				return done;
 			done += written;
 			skip += written;
-			if (written < left && !sigexc_only_unseen_since(interruptions))
+			if ((size_t)written < left && !sigexc_only_unseen_since(interruptions))
 				return done;
 		}
 		skip -= iov[i].iov_len;

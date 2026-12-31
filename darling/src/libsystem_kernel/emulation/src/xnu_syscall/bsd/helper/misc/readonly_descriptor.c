@@ -1372,6 +1372,45 @@ int darling_readonly_file_route(uint32_t* route)
 	return darling_readonly_cwd(DSERVER_READONLY_FILESYSTEM_CWD_ROUTE_QUERY, NULL, 0, route);
 }
 
+int darling_readonly_create_pipe(int ends[2], uint32_t* route)
+{
+	if (!ends || !route)
+		return -LINUX_EFAULT;
+	uint32_t selected;
+	int error = darling_readonly_file_route(&selected);
+	if (error)
+		return error;
+	if (selected == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE) {
+		*route = selected;
+		return 0;
+	}
+	error = probe_required_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_NATIVE_PIPE_CREATE |
+		DSERVER_READONLY_FILESYSTEM_CAP_OWNED_PIPE_DISPATCH);
+	if (error)
+		return error;
+
+	/* The RPC validates the complete pair and receives it atomically
+	 * CLOEXEC. Darwin pipe() returns two inheritable descriptors. */
+	int reader = -1, writer = -1;
+	error = dserver_rpc_native_pipe_create(&reader, &writer);
+	if (error || reader < 0 || writer < 0 || reader == writer)
+		error = error < 0 ? error : -LINUX_EBADMSG;
+	else {
+		error = (int)native_fcntl(reader, LINUX_F_SETFD, 0);
+		if (!error)
+			error = (int)native_fcntl(writer, LINUX_F_SETFD, 0);
+	}
+	if (error) {
+		if (reader >= 0) native_close(reader);
+		if (writer >= 0 && reader != writer) native_close(writer);
+		return error < 0 ? error : -LINUX_EBADMSG;
+	}
+	ends[0] = reader;
+	ends[1] = writer;
+	*route = selected;
+	return 0;
+}
+
 int darling_readonly_get_status_flags(const struct darling_readonly_operand* operand,
 	int* flags)
 {

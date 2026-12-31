@@ -264,6 +264,9 @@ int darling_readonly_native_path(void);
 /* Select a namespace without changing cwd. Requires OPEN_DISPATCH, including
  * for an authenticated Legacy route; refusal never implies Native. */
 int darling_readonly_file_route(uint32_t* route);
+/* Only a managed success publishes endpoints. An explicit native route
+ * leaves ends untouched for the caller's Linux pipe implementation. */
+int darling_readonly_create_pipe(int ends[2], uint32_t* route);
 
 int darling_readonly_get_status_flags(const struct darling_readonly_operand* operand,
 	int* flags);

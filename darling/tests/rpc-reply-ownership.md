@@ -32,9 +32,11 @@ in the buffer. Such stale values do not transfer ownership to the generator.
 
 The push hook borrows the received reply descriptors for forwarding; its local
 synchronization pipe is separate. The companion generator must release its
-original received descriptors after that hook returns. This component does not
-change the existing unchecked acknowledgement-read result or establish that
-an interrupted acknowledgement wait preserves the pointed-to reply lifetime.
+original received descriptors after that hook returns. The synchronization pipe
+uses native operations so that an interrupted RPC cannot recursively ask the
+server to create or classify its own pipe. The hook keeps the reply buffer
+live across interrupted reads and requires the server's one-byte acknowledgement
+before returning. EOF or an unexpected byte fails the interrupted call.
 
 S2C full-message/truncation checks and ancillary-data disposal are handled at
 the [receive-hook boundary](rpc-receive-s2c/README.md). It shares the generated
