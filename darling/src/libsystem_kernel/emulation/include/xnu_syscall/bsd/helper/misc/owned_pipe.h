@@ -14,6 +14,7 @@ enum darling_owned_pipe_operation {
 	DARLING_OWNED_PIPE_WRITE,
 	DARLING_OWNED_PIPE_MANAGED_ONLY,
 	DARLING_OWNED_PIPE_READ,
+	DARLING_SESSION_RECORD_LOCK,
 };
 
 /* Legacy invokes the original callback before allocating an alias. Selected

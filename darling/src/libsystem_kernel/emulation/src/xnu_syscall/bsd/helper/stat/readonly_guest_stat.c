@@ -320,14 +320,14 @@ int darling_readonly_fstat64_dispatch(int fd, darling_stat64_t* output,
 enum descriptor_stat_profile { STAT_OPEN, STAT_PIPE, STAT_FILES };
 
 static int acquire_stat_operand(int fd, enum descriptor_stat_profile profile,
-	struct darling_readonly_operand* operand, struct linux_stat* terminal, bool* is_terminal)
+	struct darling_readonly_operand* operand, struct linux_stat* native_status_out, bool* has_native_status)
 {
 #if defined(DARLING_SUPERVISED_FORK) && defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
-	if (profile == STAT_FILES && terminal)
-		return darling_readonly_stat_node(fd, operand, terminal, is_terminal);
+	if (profile == STAT_FILES && native_status_out)
+		return darling_readonly_stat_node(fd, operand, native_status_out, has_native_status);
 #else
-	(void)terminal;
-	(void)is_terminal;
+	(void)native_status_out;
+	(void)has_native_status;
 #endif
 #if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
 	if (profile == STAT_FILES)
@@ -396,14 +396,14 @@ static long fstat_dispatch_bsd(int fd, struct stat* output,
 	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
 		return errno_linux_to_bsd(-LINUX_EBADMSG);
 	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
-	struct linux_stat terminal;
-	bool is_terminal = false;
-	error = acquire_stat_operand(fd, profile, &operand, &terminal, &is_terminal);
+	struct linux_stat native_status_out;
+	bool has_native_status = false;
+	error = acquire_stat_operand(fd, profile, &operand, &native_status_out, &has_native_status);
 	if (error)
 		return errno_linux_to_bsd(error);
-	if (is_terminal) {
+	if (has_native_status) {
 		struct stat candidate;
-		stat_linux_to_bsd(&terminal, &candidate);
+		stat_linux_to_bsd(&native_status_out, &candidate);
 		return errno_linux_to_bsd(copy_stat(output, &candidate, sizeof(candidate)));
 	}
 	long result;
@@ -456,14 +456,14 @@ static long fstat64_dispatch_bsd(int fd, darling_stat64_t* output,
 	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
 		return errno_linux_to_bsd(-LINUX_EBADMSG);
 	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
-	struct linux_stat terminal;
-	bool is_terminal = false;
-	error = acquire_stat_operand(fd, profile, &operand, &terminal, &is_terminal);
+	struct linux_stat native_status_out;
+	bool has_native_status = false;
+	error = acquire_stat_operand(fd, profile, &operand, &native_status_out, &has_native_status);
 	if (error)
 		return errno_linux_to_bsd(error);
-	if (is_terminal) {
+	if (has_native_status) {
 		darling_stat64_t candidate;
-		stat_linux_to_bsd64(&terminal, &candidate);
+		stat_linux_to_bsd64(&native_status_out, &candidate);
 		return errno_linux_to_bsd(copy_stat(output, &candidate, sizeof(candidate)));
 	}
 	long result;

@@ -153,6 +153,13 @@ long darling_readonly_open_dispatch_bsd(int directory, const char* path, size_t 
 	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
 #if defined(DARLING_SUPERVISED_FORK) && defined(DARLING_TEST_PUBLIC_FILE_READ) && !defined(VARIANT_DYLD)
 	uint32_t number;
+	const int session_flags = flags & ~(BSD_O_CLOEXEC | BSD_O_NOFOLLOW);
+	if ((session_flags == BSD_O_RDONLY || session_flags == BSD_O_RDWR) &&
+			(!__builtin_strcmp(captured, "/var/run/utmpx") ||
+			 !__builtin_strcmp(captured, "/private/var/run/utmpx"))) {
+		error = darling_session_accounting_open(session_flags == BSD_O_RDWR, &operand);
+		goto publish;
+	}
 	if ((flags & ~BSD_O_CLOEXEC) == (BSD_O_RDWR | BSD_O_NOCTTY) &&
 			darling_session_pty_number(captured, &number)) {
 		error = darling_session_pty_open(number, false, &operand);

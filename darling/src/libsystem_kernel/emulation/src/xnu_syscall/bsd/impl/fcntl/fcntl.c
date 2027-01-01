@@ -582,6 +582,16 @@ static long native_fcntl_callback(int descriptor, void* opaque)
 static long managed_fcntl_callback(const struct darling_readonly_operand* operand, void* opaque)
 {
 	struct fcntl_context* context = opaque;
+#if defined(DARLING_SUPERVISED_FORK)
+	if (operand->route == DSERVER_READONLY_FILESYSTEM_ROUTE_SESSION_ACCOUNTING &&
+			(context->command == F_SETLK || context->command == F_SETLKW)) {
+		/* Temporary RPC aliases must not release the accounting stream's
+		 * lock. Bind it to the open file description shared by the aliases. */
+		return native_fcntl_common(operand->fd, operand->fd,
+			context->command == F_SETLKW ? F_OFD_SETLKW : F_OFD_SETLK,
+			context->argument, context->cancelable);
+	}
+#endif
 	if (context->command == F_GETFL) {
 		int flags = 0;
 #if defined(DARLING_TEST_PUBLIC_DIRECTORY)
@@ -615,6 +625,10 @@ static long sys_fcntl_common(int fd, int cmd, long arg, bool cancelable)
 #if defined(DARLING_TEST_STARTUP_PIPE_STREAMS) && !defined(VARIANT_DYLD)
 	enum darling_owned_pipe_operation operation = DARLING_OWNED_PIPE_UNSUPPORTED;
 	switch (cmd) {
+#if defined(DARLING_SUPERVISED_FORK) && defined(DARLING_TEST_PUBLIC_FILE_READ)
+		case F_SETLK:
+		case F_SETLKW: operation = DARLING_SESSION_RECORD_LOCK; break;
+#endif
 		case F_GETFL:
 		case F_SETFL: operation = DARLING_OWNED_PIPE_OBJECT; break;
 		case F_GETFD: operation = DARLING_OWNED_PIPE_GET_DESCRIPTOR_FLAGS; break;

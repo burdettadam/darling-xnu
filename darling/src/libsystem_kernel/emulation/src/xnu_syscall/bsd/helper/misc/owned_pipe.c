@@ -25,6 +25,7 @@ static int select_namespace(uint32_t* route)
 static bool admitted_route(uint32_t route, bool regular)
 {
 	return route == DSERVER_READONLY_FILESYSTEM_ROUTE_OWNED_PIPE ||
+		(regular && route == DSERVER_READONLY_FILESYSTEM_ROUTE_SESSION_ACCOUNTING) ||
 		(regular && route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED);
 }
 
@@ -100,7 +101,10 @@ static long descriptor_dispatch_bsd(int fd, enum darling_owned_pipe_operation op
 	if (error)
 		return errno_linux_to_bsd(error);
 	long result;
-	if (duplicate) {
+	if (operation == DARLING_SESSION_RECORD_LOCK) {
+		result = operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_SESSION_ACCOUNTING && managed ?
+			managed(&operand, context) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
+	} else if (duplicate) {
 		/* The capture itself is the lowest available alias. A second dup
 		 * would change allocation order and need another free descriptor. */
 		error = nofile_limit_exceeded(operand.fd) ? -LINUX_EMFILE :

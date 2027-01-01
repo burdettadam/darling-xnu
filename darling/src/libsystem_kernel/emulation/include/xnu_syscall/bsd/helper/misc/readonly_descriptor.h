@@ -268,9 +268,10 @@ int darling_readonly_file_route(uint32_t* route);
 struct linux_stat;
 int darling_session_pty_metadata(uint32_t number, struct linux_stat* status);
 int darling_readonly_stat_node(int fd, struct darling_readonly_operand* operand,
-	struct linux_stat* terminal, bool* is_terminal);
+	struct linux_stat* native_status_out, bool* has_native_status);
 bool darling_session_pty_number(const char* captured, uint32_t* number);
 int darling_session_pty_open(uint32_t number, bool metadata_only, struct darling_readonly_operand* operand);
+int darling_session_accounting_open(bool writable, struct darling_readonly_operand* operand);
 /* Only a managed success publishes endpoints. An explicit native route
  * leaves ends untouched for the caller's Linux pipe implementation. */
 int darling_readonly_create_pipe(int ends[2], uint32_t* route);

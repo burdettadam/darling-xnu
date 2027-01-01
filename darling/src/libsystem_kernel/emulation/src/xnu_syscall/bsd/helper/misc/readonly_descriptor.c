@@ -213,6 +213,14 @@ int darling_readonly_classify_node(int fd, uint32_t* route, uint32_t* kind, uint
 	result = dserver_rpc_readonly_filesystem_classify_node(fd, &selected, &type, &direction);
 	if (result)
 		return result < 0 ? result : -LINUX_EBADMSG;
+#if defined(DARLING_SUPERVISED_FORK) && !defined(VARIANT_DYLD)
+	if (selected == DSERVER_READONLY_FILESYSTEM_ROUTE_SESSION_ACCOUNTING) {
+		if (type != DSERVER_READONLY_FILESYSTEM_KIND_REGULAR ||
+				(direction != DSERVER_READONLY_FILESYSTEM_ACCESS_READ &&
+				direction != (DSERVER_READONLY_FILESYSTEM_ACCESS_READ | DSERVER_READONLY_FILESYSTEM_ACCESS_WRITE)))
+			return -LINUX_EBADMSG;
+	} else
+#endif
 	if (selected == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED) {
 		if ((type != DSERVER_READONLY_FILESYSTEM_KIND_REGULAR &&
 			type != DSERVER_READONLY_FILESYSTEM_KIND_DIRECTORY) ||
@@ -273,7 +281,7 @@ static int session_replica(int retained, const struct linux_stat* status, uint32
 #endif
 
 static int acquire_node(int fd, int minimum, struct darling_readonly_operand* operand,
-	uint32_t* output_kind, struct linux_stat* terminal, bool* is_terminal)
+	uint32_t* output_kind, struct linux_stat* native_status_out, bool* has_native_status)
 {
 	int result = empty_operand(operand);
 	if (result)
@@ -285,26 +293,33 @@ static int acquire_node(int fd, int minimum, struct darling_readonly_operand* op
 		return (int)retained;
 	uint32_t route = UINT32_MAX, kind = UINT32_MAX, access = UINT32_MAX;
 #if defined(DARLING_SUPERVISED_FORK) && !defined(VARIANT_DYLD)
-	if (terminal) {
-		*is_terminal = false;
-		result = native_status((int)retained, terminal);
-		if (result || (terminal->st_mode & 0170000) == 0020000) {
+	if (native_status_out) {
+		*has_native_status = false;
+		result = native_status((int)retained, native_status_out);
+		if (result || (native_status_out->st_mode & 0170000) == 0020000) {
 			uint32_t number;
-			if (!result) result = session_replica((int)retained, terminal, &number);
+			if (!result) result = session_replica((int)retained, native_status_out, &number);
 			native_close((int)retained);
-			*is_terminal = !result;
+			*has_native_status = !result;
 			return result;
 		}
 	}
 #else
-	(void)terminal;
-	(void)is_terminal;
+	(void)native_status_out;
+	(void)has_native_status;
 #endif
 	result = darling_readonly_classify_node((int)retained, &route, &kind, &access);
 	if (result) {
 		native_close((int)retained);
 		return result;
 	}
+#if defined(DARLING_SUPERVISED_FORK) && !defined(VARIANT_DYLD)
+	if (native_status_out && route == DSERVER_READONLY_FILESYSTEM_ROUTE_SESSION_ACCOUNTING) {
+		native_close((int)retained);
+		*has_native_status = true;
+		return 0;
+	}
+#endif
 	operand->fd = (int)retained;
 	operand->route = route;
 	if (output_kind)
@@ -319,9 +334,9 @@ int darling_readonly_acquire_node(int fd, int minimum, struct darling_readonly_o
 }
 
 int darling_readonly_stat_node(int fd, struct darling_readonly_operand* operand,
-	struct linux_stat* terminal, bool* is_terminal)
+	struct linux_stat* native_status_out, bool* has_native_status)
 {
-	return acquire_node(fd, 0, operand, NULL, terminal, is_terminal);
+	return acquire_node(fd, 0, operand, NULL, native_status_out, has_native_status);
 }
 
 static int open_arguments(uint32_t final_symlink,
@@ -1474,6 +1489,21 @@ int darling_readonly_file_route(uint32_t* route)
 }
 
 #if defined(DARLING_SUPERVISED_FORK) && !defined(VARIANT_DYLD)
+int darling_session_accounting_open(bool writable, struct darling_readonly_operand* operand)
+{
+	int error = probe_required_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_SESSION_ACCOUNTING);
+	if (error) return error;
+	int fd = -1;
+	error = dserver_rpc_session_accounting_open(writable, &fd);
+	if (error || fd < 0) {
+		if (fd >= 0) native_close(fd);
+		return error < 0 ? error : -LINUX_EBADMSG;
+	}
+	operand->fd = fd;
+	operand->route = DSERVER_READONLY_FILESYSTEM_ROUTE_SESSION_ACCOUNTING;
+	return 0;
+}
+
 bool darling_session_pty_number(const char* captured, uint32_t* number)
 {
 	const char* prefix = "/dev/pt";
