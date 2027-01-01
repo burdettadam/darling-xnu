@@ -28,6 +28,7 @@ struct wq_kevent_data
 struct timespec;
 
 long sys_workq_kernreturn(int options, void* item, int affinity, int prio);
+void workq_reset_sigmask(void);
 
 #if !defined(VARIANT_DYLD) && !defined(__ppc__)
 void workq_enqueue_workloop(struct wq_kevent_data* delivery, int priority);

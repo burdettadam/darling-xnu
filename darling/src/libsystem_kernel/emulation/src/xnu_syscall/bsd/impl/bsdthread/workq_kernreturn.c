@@ -14,6 +14,7 @@
 
 #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/bsdthread_create.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/signal/sigprocmask.h>
 #include <darling/emulation/xnu_syscall/bsd/impl/misc/sysctl.h>
 #include <darling/emulation/common/base.h>
 #include <darling/emulation/conversion/errno.h>
@@ -263,6 +264,18 @@ static void untake_request_locked(const struct wq_assignment* a)
 		wq_pending[qos_bucket(a->flags)][pool_of(a->flags)]++;
 }
 
+// XNU's private workq_threadmask (bsd/sys/signal.h) applies at birth and
+// on return. Change only mapped Darwin signals, preserving host-only bits.
+void workq_reset_sigmask(void)
+{
+	const sigset_t allowed = sigmask(SIGILL) | sigmask(SIGTRAP) | sigmask(SIGEMT) |
+		sigmask(SIGFPE) | sigmask(SIGBUS) | sigmask(SIGSEGV) | sigmask(SIGSYS) |
+		sigmask(SIGPIPE) | sigmask(SIGPROF) | sigmask(SIGKILL) | sigmask(SIGSTOP);
+	const sigset_t blocked = ~allowed;
+	sys_sigprocmask(SIG_BLOCK, &blocked, NULL);
+	sys_sigprocmask(SIG_UNBLOCK, &allowed, NULL);
+}
+
 // Entry point of a newly created workqueue thread. For a kevent delivery,
 // `item` is the wq_kevent_data; everything else gets no item.
 static void workq_thread_start(void* self, int thread_port, void* stackaddr,
@@ -270,6 +283,7 @@ static void workq_thread_start(void* self, int thread_port, void* stackaddr,
 {
 	struct wq_kevent_data* ev = NULL;
 
+	workq_reset_sigmask();
 	if (flags & WQ_FLAG_THREAD_KEVENT)
 	{
 		ev = (struct wq_kevent_data*) item;
@@ -457,6 +471,7 @@ static void __attribute__((noreturn)) resume_worker(int flags, struct wq_kevent_
 // or park until one arrives, or exit after WQ_PARK_TIMEOUT idle seconds.
 static void __attribute__((noreturn)) worker_return(void)
 {
+	workq_reset_sigmask();
 	int my_flags = (int) (uintptr_t) _pthread_getspecific_direct(__PTK_DARLING_WORKQ_FLAGS);
 	struct wq_assignment next;
 	struct parked_thread me;
