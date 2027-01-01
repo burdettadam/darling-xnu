@@ -47,6 +47,9 @@ extract "$sysctl_proc" next_stat_elem skip_stat_elems > "$work/parser.inc"
 if grep -q '^bool proc_stat_tty(' "$sysctl_proc"; then
     extract "$sysctl_proc" proc_stat_tty >> "$work/parser.inc"
 fi
+if grep -q '^bool proc_tty_foreground(' "$sysctl_proc"; then
+    extract "$sysctl_proc" proc_tty_foreground >> "$work/parser.inc"
+fi
 set -- -std=c11 -g -O1 -Wall -Wextra -Werror -Wno-unused-function -Wno-sign-compare \
     -I"$server/include" -DPARSER_INC=\""$work/parser.inc"\" \
     -DSHORT_INFO_INC=\""$work/short.inc"\" -DSYSCTL_INFO_INC=\""$work/sysctl.inc"\" \

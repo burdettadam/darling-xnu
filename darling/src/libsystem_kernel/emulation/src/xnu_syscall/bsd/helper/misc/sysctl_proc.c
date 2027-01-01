@@ -417,6 +417,20 @@ bool proc_stat_tty(char** buf, uint32_t* device, uint32_t* foreground)
 	return true;
 }
 
+// A device number alone cannot identify a terminal across devpts mounts.
+// On a replica Linux checks controlling-terminal membership for TIOCGPGRP.
+bool proc_tty_foreground(int fd, uint32_t device, uint32_t* foreground)
+{
+	unsigned int number;
+	int group;
+	if (fd < 0 || __real_ioctl(fd, LINUX_TIOCGDEV, &number) ||
+			dev_linux_to_bsd(number) != device ||
+			__real_ioctl(fd, LINUX_TIOCGPGRP, &group) || group <= 0)
+		return false;
+	*foreground = group;
+	return true;
+}
+
 // A managed guest need not expose procfs. For the calling process only,
 // sample Linux's own fixed metadata file into private storage. Its numeric
 // IDs may use the procfs mount's namespace and must not become guest IDs.
@@ -564,18 +578,13 @@ static struct kinfo_proc_chain* load_proc(const char* name, int what, int flag, 
 	if (self && foreground && __simple_atoi(stat, NULL) != flag) {
 		int fd = sys_open_nocancel("/dev/tty", BSD_O_RDONLY | BSD_O_NOCTTY |
 			BSD_O_NONBLOCK | BSD_O_NOFOLLOW | BSD_O_CLOEXEC, 0);
-		unsigned int number;
-		int group;
-		bool valid = fd >= 0 && __real_ioctl(fd, LINUX_TIOCGDEV, &number) == 0 &&
-			dev_linux_to_bsd(number) == device &&
-			__real_ioctl(fd, LINUX_TIOCGPGRP, &group) == 0 && group > 0;
+		bool valid = proc_tty_foreground(fd, device, &foreground);
 		if (fd >= 0)
 			sys_close_nocancel(fd);
 		if (!valid) {
 			*error = -ENOTSUP;
 			goto retnull;
 		}
-		foreground = group;
 	}
 	kinfo->kinfo.kp_eproc.e_tpgid = foreground;
 	if (device != (uint32_t)-1)

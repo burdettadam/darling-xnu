@@ -5,6 +5,7 @@
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/nofile_limit.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_guest_file.h>
 #include <darling/emulation/xnu_syscall/bsd/helper/misc/readonly_descriptor.h>
+#include <darling/emulation/xnu_syscall/bsd/helper/misc/sysctl_proc.h>
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/conversion/duct_errno.h>
 #include <darling/emulation/conversion/fcntl/fcntl.h>
@@ -154,6 +155,23 @@ long darling_readonly_open_dispatch_bsd(int directory, const char* path, size_t 
 #if defined(DARLING_SUPERVISED_FORK) && defined(DARLING_TEST_PUBLIC_FILE_READ) && !defined(VARIANT_DYLD)
 	uint32_t number;
 	const int session_flags = flags & ~(BSD_O_CLOEXEC | BSD_O_NOFOLLOW);
+	if ((session_flags & ~BSD_O_NOCTTY) == BSD_O_RDWR && !__builtin_strcmp(captured, "/dev/tty")) {
+		// Use tty_nr only as a lookup hint. The session broker opens a
+		// private replica with O_NOCTTY, even with redirected stdio.
+		char stat[1024], *fields = stat;
+		long status = proc_read_self_stat(stat, sizeof(stat));
+		if (status < 0) return status; // already a Darwin error
+		skip_stat_elems(&fields, 6);
+		uint32_t device, foreground;
+		if (!proc_stat_tty(&fields, &device, &foreground) || device == UINT32_MAX)
+			return errno_linux_to_bsd(-LINUX_ENXIO);
+		error = darling_session_pty_open(device & 0xffffff, false, &operand);
+		if (!error && !proc_tty_foreground(operand.fd, device, &foreground)) {
+			darling_readonly_release(&operand);
+			return errno_linux_to_bsd(-LINUX_ENXIO);
+		}
+		goto publish;
+	}
 	if ((session_flags == BSD_O_RDONLY || session_flags == BSD_O_RDWR) &&
 			(!__builtin_strcmp(captured, "/var/run/utmpx") ||
 			 !__builtin_strcmp(captured, "/private/var/run/utmpx"))) {
