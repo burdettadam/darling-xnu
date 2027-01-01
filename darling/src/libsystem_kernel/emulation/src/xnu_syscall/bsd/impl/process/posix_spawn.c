@@ -99,9 +99,9 @@ struct spawn_record { int32_t kind; int32_t value; };
 static void wait_for_exec_checkin(int pid, int32_t forked_version)
 {
 	struct { long tv_sec; long tv_nsec; } pause = { 0, 50000 };
-	long waited_ns = 0;
+	int64_t waited_ns = 0;
 
-	while (waited_ns < EXEC_CHECKIN_WAIT_MS * 1000000L)
+	while (waited_ns < EXEC_CHECKIN_WAIT_MS * 1000000LL)
 	{
 		uint8_t uuid[16];
 		uint64_t unique_id, parent_unique_id;
