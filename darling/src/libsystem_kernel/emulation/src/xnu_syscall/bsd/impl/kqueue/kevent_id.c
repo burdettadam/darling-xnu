@@ -189,6 +189,7 @@ static int workloop_prepare_locked(struct workloop* loop)
 static void* workloop_poll(void* arg)
 {
 	int pollfd = (int)(intptr_t)arg;
+	workq_reset_sigmask();
 	sigexc_setup2();
 	for (;;) {
 		struct epoll_event event;

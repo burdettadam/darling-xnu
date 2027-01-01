@@ -204,6 +204,7 @@ static void* workq_event_manager(void* argument)
 	struct kevent_qos_s events[KEVENT_STACK_BATCH];
 
 	// pthread_create can inherit the emulated syscall's signal mask.
+	workq_reset_sigmask();
 	sigexc_setup2();
 	for (;;) {
 		struct workq_receive_area* area = reserve_workq_receive_area();

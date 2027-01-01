@@ -36,6 +36,7 @@ void workq_event_postfork_child(struct wq_kevent_data* current_delivery);
 void workloop_postfork_child(struct wq_kevent_data* current_delivery, int forker_tid);
 #endif
 
+void workq_reset_sigmask(void);
 void workq_postfork_child(int forker_tid);
 
 int sem_down(int* sem, int timeout);
