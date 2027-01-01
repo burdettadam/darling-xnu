@@ -45,10 +45,17 @@ static int admitted_slot(int fd, bool regular)
 }
 
 static int acquire_descriptor(int fd, int minimum, struct darling_readonly_operand* operand,
-	bool regular, uint32_t* kind)
+	bool regular, uint32_t* kind, bool duplicate)
 {
 	int error;
 	*kind = 0;
+#if defined(DARLING_SUPERVISED_FORK) && defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
+	if (regular && duplicate)
+		error = darling_session_dup_source(fd, minimum, operand);
+	else
+#else
+	(void)duplicate;
+#endif
 #if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
 	error = regular ? darling_readonly_acquire_node(fd, minimum, operand, kind) :
 		darling_readonly_acquire_owned_pipe(fd, minimum, operand);
@@ -97,7 +104,7 @@ static long descriptor_dispatch_bsd(int fd, enum darling_owned_pipe_operation op
 		return errno_linux_to_bsd(-LINUX_EINVAL);
 	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
 	uint32_t kind = 0;
-	error = acquire_descriptor(fd, duplicate ? (int)argument : 0, &operand, regular, &kind);
+	error = acquire_descriptor(fd, duplicate ? (int)argument : 0, &operand, regular, &kind, duplicate);
 	if (error)
 		return errno_linux_to_bsd(error);
 	long result;
@@ -154,7 +161,7 @@ static long descriptor_dup2_bsd(int source, int destination,
 	}
 	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
 	uint32_t kind = 0;
-	error = acquire_descriptor(source, 0, &operand, regular, &kind);
+	error = acquire_descriptor(source, 0, &operand, regular, &kind, true);
 	if (error)
 		return errno_linux_to_bsd(error);
 	/* When destination was free, capture can already own that exact slot.
@@ -197,7 +204,7 @@ static long long descriptor_seek_bsd(int fd, long long offset, int origin,
 		return callback ? callback(fd, offset, origin) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
 	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
 	uint32_t kind = 0;
-	error = acquire_descriptor(fd, 0, &operand, regular, &kind);
+	error = acquire_descriptor(fd, 0, &operand, regular, &kind, false);
 	if (error)
 		return errno_linux_to_bsd(error);
 	long long result;

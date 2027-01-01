@@ -281,7 +281,7 @@ static int session_replica(int retained, const struct linux_stat* status, uint32
 #endif
 
 static int acquire_node(int fd, int minimum, struct darling_readonly_operand* operand,
-	uint32_t* output_kind, struct linux_stat* native_status_out, bool* has_native_status)
+	uint32_t* output_kind, struct linux_stat* native_status_out, bool* has_native_status, bool duplicate)
 {
 	int result = empty_operand(operand);
 	if (result)
@@ -293,20 +293,30 @@ static int acquire_node(int fd, int minimum, struct darling_readonly_operand* op
 		return (int)retained;
 	uint32_t route = UINT32_MAX, kind = UINT32_MAX, access = UINT32_MAX;
 #if defined(DARLING_SUPERVISED_FORK) && !defined(VARIANT_DYLD)
-	if (native_status_out) {
-		*has_native_status = false;
-		result = native_status((int)retained, native_status_out);
-		if (result || (native_status_out->st_mode & 0170000) == 0020000) {
+	if (native_status_out || duplicate) {
+		struct linux_stat local;
+		struct linux_stat* status = native_status_out ? native_status_out : &local;
+		if (has_native_status) *has_native_status = false;
+		result = native_status((int)retained, status);
+		if (result || (status->st_mode & 0170000) == 0020000) {
 			uint32_t number;
-			if (!result) result = session_replica((int)retained, native_status_out, &number);
+			if (!result) result = session_replica((int)retained, status, &number);
+			if (!result && duplicate) {
+				/* Publish only the alias whose session membership was checked.
+				 * Reopening the replica would change the file description. */
+				operand->fd = (int)retained;
+				operand->route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
+				return 0;
+			}
 			native_close((int)retained);
-			*has_native_status = !result;
+			if (has_native_status) *has_native_status = !result;
 			return result;
 		}
 	}
 #else
 	(void)native_status_out;
 	(void)has_native_status;
+	(void)duplicate;
 #endif
 	result = darling_readonly_classify_node((int)retained, &route, &kind, &access);
 	if (result) {
@@ -330,13 +340,20 @@ static int acquire_node(int fd, int minimum, struct darling_readonly_operand* op
 int darling_readonly_acquire_node(int fd, int minimum, struct darling_readonly_operand* operand,
 	uint32_t* output_kind)
 {
-	return acquire_node(fd, minimum, operand, output_kind, NULL, NULL);
+	return acquire_node(fd, minimum, operand, output_kind, NULL, NULL, false);
 }
+
+#if defined(DARLING_SUPERVISED_FORK) && !defined(VARIANT_DYLD)
+int darling_session_dup_source(int fd, int minimum, struct darling_readonly_operand* operand)
+{
+	return acquire_node(fd, minimum, operand, NULL, NULL, NULL, true);
+}
+#endif
 
 int darling_readonly_stat_node(int fd, struct darling_readonly_operand* operand,
 	struct linux_stat* native_status_out, bool* has_native_status)
 {
-	return acquire_node(fd, 0, operand, NULL, native_status_out, has_native_status);
+	return acquire_node(fd, 0, operand, NULL, native_status_out, has_native_status, false);
 }
 
 static int open_arguments(uint32_t final_symlink,

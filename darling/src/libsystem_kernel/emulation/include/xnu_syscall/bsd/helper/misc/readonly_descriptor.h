@@ -267,6 +267,7 @@ int darling_readonly_native_path(void);
 int darling_readonly_file_route(uint32_t* route);
 struct linux_stat;
 int darling_session_pty_metadata(uint32_t number, struct linux_stat* status);
+int darling_session_dup_source(int fd, int minimum, struct darling_readonly_operand* operand);
 int darling_readonly_stat_node(int fd, struct darling_readonly_operand* operand,
 	struct linux_stat* native_status_out, bool* has_native_status);
 bool darling_session_pty_number(const char* captured, uint32_t* number);
