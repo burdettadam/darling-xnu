@@ -265,9 +265,26 @@ int darling_readonly_native_path(void);
 /* Select a namespace without changing cwd. Requires OPEN_DISPATCH, including
  * for an authenticated Legacy route; refusal never implies Native. */
 int darling_readonly_file_route(uint32_t* route);
+int darling_supervised_fork_route(uint32_t* route, bool* terminal);
+int darling_validate_fork_terminals(const uint32_t slots[3], int reservation);
+/* Only while the fork owner has exclusive descriptor-table access.
+ * A failure after replacement begins requires retirement, never return
+ * to guest code. The caller owns the anchor and incoming descriptors. */
+int darling_park_fork_terminals(const uint32_t slots[3], int reservation, int* anchor);
+/* On failure the caller must exit the native task without further guest calls. */
+int darling_finish_fork_terminals(const uint32_t slots[3], int anchor, uint64_t operation, bool close_anchor_only);
+int darling_install_command_terminal(const uint32_t slots[3], int received);
+int darling_restore_fork_terminals(const uint32_t slots[3], int anchor, const int received[3]);
 struct linux_stat;
 int darling_session_pty_metadata(uint32_t number, struct linux_stat* status);
 int darling_session_pty_master_slot(int fd, bool* master);
+int darling_pair_cloexec_set(int fd, bool* handled);
+bool darling_pair_read_matches(int fd, int retained);
+int darling_acquire_read_node(int fd, struct darling_readonly_operand* operand, uint32_t* kind);
+
+int darling_assigned_terminal_available(bool* assigned);
+int darling_terminal_owner(uint32_t rdev, uint64_t device, uint64_t inode,
+	uint32_t requested_uid, uint32_t requested_gid, uint32_t* guest_uid);
 int darling_session_dup_source(int fd, int minimum, struct darling_readonly_operand* operand);
 int darling_readonly_stat_node(int fd, struct darling_readonly_operand* operand,
 	struct linux_stat* native_status_out, bool* has_native_status);

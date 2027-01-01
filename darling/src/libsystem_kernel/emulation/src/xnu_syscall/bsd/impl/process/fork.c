@@ -69,7 +69,7 @@ static int selected_child_endpoint(int fd)
 #if defined(DARLING_TEST_ORDINARY_FORK_OPERATIONS) && !defined(VARIANT_DYLD)
 #define ORDINARY_FORK_OPERATIONS 1
 
-static void wait_for_fork_child(const struct elf_calls* loader, uint64_t operation,
+static bool wait_for_fork_child(const struct elf_calls* loader, uint64_t operation,
 		int child, int channel)
 {
 	// The loader consumes the channel. Keep the resulting child reference
@@ -85,13 +85,22 @@ static void wait_for_fork_child(const struct elf_calls* loader, uint64_t operati
 		}
 		close_internal(pidfd);
 		if (result == 0)
-			return;
+			return true;
 	}
 	// Native creation succeeded. Preserve the real PID for waitpid even
 	// when registration failed or the child exited before checking in.
 	dserver_rpc_fork_cancel(operation);
+	return false;
 }
 #endif
+
+// The descriptor table or child registration is no longer usable.
+// Guest signal RPCs and cleanup handlers are unsafe at this point.
+static __attribute__((noreturn)) void retire_unusable_fork(void)
+{
+	LINUX_SYSCALL1(__NR_exit_group, 127);
+	__builtin_trap();
+}
 
 extern void ksyn_block_signals(unsigned long long* old);
 extern void ksyn_restore_signals(const unsigned long long* old);
@@ -120,7 +129,14 @@ long sys_fork(void)
 	int ret;
 #if (defined(DARLING_TEST_PUBLIC_PATH_QUERIES) || defined(DARLING_TEST_FORK_BIRTH)) && !defined(VARIANT_DYLD)
 	uint32_t route = UINT32_MAX;
+#ifdef DARLING_SUPERVISED_FORK
+	bool terminal = false;
+	int terminal_anchor = -1;
+	uint32_t slots[3] = {0};
+	ret = darling_supervised_fork_route(&route, &terminal);
+#else
 	ret = darling_readonly_file_route(&route);
+#endif
 	if (ret)
 		return errno_linux_to_bsd(ret);
 	/* Selected child admission needs its own native birth binding, memory
@@ -155,7 +171,16 @@ long sys_fork(void)
 	int reservation_fd = -1;
 	if (selected) {
 #ifdef DARLING_SUPERVISED_FORK
-		ret = dserver_rpc_fork_prepare_supervised(&operation, &reservation_fd);
+		if (terminal) {
+			ret = dserver_rpc_fork_prepare_terminal(&operation, &reservation_fd,
+					&slots[0], &slots[1], &slots[2]);
+			if (!ret) ret = darling_validate_fork_terminals(slots, reservation_fd);
+#if defined(LINUX_ABI_GUEST_BIG_ENDIAN) || defined(__NR_socketcall)
+			if (!ret) ret = -LINUX_EOPNOTSUPP;
+#endif
+		} else {
+			ret = dserver_rpc_fork_prepare_supervised(&operation, &reservation_fd);
+		}
 #else
 		loader = native_selected_fork_operations();
 		if (!loader) {
@@ -208,7 +233,19 @@ long sys_fork(void)
 	psynch_inproc_prefork(&psynch_sigmask);
 
 #ifdef ORDINARY_FORK_OPERATIONS
-	ret = ELFCALL(loader, native_fork_with_child_handle)(&parent_channel);
+#ifdef DARLING_SUPERVISED_FORK
+	if (terminal) {
+		ret = darling_park_fork_terminals(slots, reservation_fd, &terminal_anchor);
+		if (ret && terminal_anchor >= 0) retire_unusable_fork();
+	}
+	if (!terminal || !ret)
+#endif
+		ret = ELFCALL(loader, native_fork_with_child_handle)(&parent_channel);
+#ifdef DARLING_SUPERVISED_FORK
+	if (terminal_anchor >= 0 && (ret < 0 ||
+			(!ret && darling_finish_fork_terminals(slots, terminal_anchor, operation, true))))
+		retire_unusable_fork();
+#endif
 #else
 	int sync_pipe[2] = { -1, -1 };
 	struct fork_sync_node sync_node = { -1, NULL };
@@ -261,6 +298,26 @@ long sys_fork(void)
 #endif
 		psynch_inproc_postfork_parent(&psynch_sigmask);
 		kqueue_postfork(false);
+#if defined(DARLING_SUPERVISED_FORK) && defined(ORDINARY_FORK_OPERATIONS)
+		if (terminal_anchor >= 0) {
+			/* Close the anchor while the three parked slots still prove its identity.
+			 * No code after the wait may close a reused anchor number. */
+			if (ret <= 0 || !selected || !terminal || parent_channel < 3 ||
+					reservation_fd < 3 || parent_channel == reservation_fd ||
+					terminal_anchor == reservation_fd || terminal_anchor == parent_channel ||
+					darling_finish_fork_terminals(slots, terminal_anchor, operation, true))
+				retire_unusable_fork();
+			terminal_anchor = -1;
+			const long waited = LINUX_SYSCALL(__NR_close, -1L, operation, 0x42575431UL);
+			/* A wakeup alone cannot certify the descriptors. The bound supervisor
+			 * receipt and ParentReady are separate, synchronous operations. */
+			if (waited != 0 || darling_validate_fork_terminals(slots, reservation_fd) ||
+					dserver_rpc_fork_confirm_restoration(operation) ||
+					darling_validate_fork_terminals(slots, reservation_fd) ||
+					dserver_rpc_fork_parent_ready(operation))
+				retire_unusable_fork();
+		}
+#endif
 		ksyn_restore_signals(&kqueue_sigmask);
 	}
 #ifdef SELECTED_FORK_OPERATIONS
@@ -353,8 +410,7 @@ long sys_fork(void)
 #endif
 			// Registration was refused. The normal abort path uses guest signal
 			// RPCs, which require a registered task. Exit the native child directly.
-			LINUX_SYSCALL1(__NR_exit_group, 127);
-			__builtin_trap();
+			retire_unusable_fork();
 		}
 #ifndef ORDINARY_FORK_OPERATIONS
 		if (checkin < 0) {
@@ -362,6 +418,18 @@ long sys_fork(void)
 			__simple_printf("Failed to checkin with darlingserver after fork\n");
 			__simple_abort();
 		}
+#endif
+#if defined(DARLING_SUPERVISED_FORK) && defined(ORDINARY_FORK_OPERATIONS)
+        if (selected && terminal) {
+            unsigned long long terminal_mask;
+            ksyn_block_signals(&terminal_mask);
+            int follower = -1;
+            if (dserver_rpc_fork_command_terminal(operation,&follower) || follower < 3 ||
+                    darling_install_command_terminal(slots,follower) ||
+                    LINUX_SYSCALL(__NR_close,follower))
+                retire_unusable_fork();
+            ksyn_restore_signals(&terminal_mask);
+        }
 #endif
 		dserver_ring_postfork_checkin();
 #ifndef ORDINARY_FORK_OPERATIONS
@@ -392,10 +460,11 @@ long sys_fork(void)
 #ifdef ORDINARY_FORK_OPERATIONS
 #ifdef DARLING_SUPERVISED_FORK
 		if (selected) {
-			int ready_status = dserver_rpc_fork_parent_ready(operation);
-			if (ready_status == 0)
-				wait_for_fork_child(loader, operation, ret, parent_channel);
-			else {
+			// Terminal parents already reported readiness while signals were blocked.
+			if (terminal || dserver_rpc_fork_parent_ready(operation) == 0) {
+				if (!wait_for_fork_child(loader, operation, ret, parent_channel) && terminal)
+					retire_unusable_fork();
+			} else {
 				dserver_rpc_fork_cancel(operation);
 				ELFCALL(loader, native_fork_cancel_child_handle)(parent_channel);
 			}

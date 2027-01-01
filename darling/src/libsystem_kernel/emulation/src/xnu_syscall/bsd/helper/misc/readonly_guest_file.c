@@ -165,7 +165,11 @@ long darling_readonly_open_dispatch_bsd(int directory, const char* path, size_t 
 		uint32_t device, foreground;
 		if (!proc_stat_tty(&fields, &device, &foreground) || device == UINT32_MAX)
 			return errno_linux_to_bsd(-LINUX_ENXIO);
-		error = darling_session_pty_open(device & 0xffffff, false, &operand);
+		bool assigned=false;
+        error=darling_assigned_terminal_available(&assigned);
+        if (error) return errno_linux_to_bsd(error);
+        error=darling_session_pty_open(assigned ? DSERVER_SESSION_PTY_ASSIGNED : device & 0xffffff, false, &operand);
+        if (assigned) flags |= BSD_O_CLOEXEC;
 		if (!error && !proc_tty_foreground(operand.fd, device, &foreground)) {
 			darling_readonly_release(&operand);
 			return errno_linux_to_bsd(-LINUX_ENXIO);
@@ -180,7 +184,17 @@ long darling_readonly_open_dispatch_bsd(int directory, const char* path, size_t 
 	}
 	if ((flags & ~BSD_O_CLOEXEC) == (BSD_O_RDWR | BSD_O_NOCTTY) &&
 			darling_session_pty_number(captured, &number)) {
+        bool assigned=false;
+        error=darling_assigned_terminal_available(&assigned);
+        if (error) return errno_linux_to_bsd(error);
+        if (assigned) flags |= BSD_O_CLOEXEC;
 		error = darling_session_pty_open(number, false, &operand);
+		/* Private qualification only. The slot is an observation hint,
+		 * never an authority for opening or changing a terminal. */
+		if (!error && assigned && number < DSERVER_SESSION_PTY_ASSIGNED) {
+			extern int qualification_replica_slot;
+			__atomic_store_n(&qualification_replica_slot, operand.fd, __ATOMIC_RELEASE);
+		}
 		goto publish;
 	}
 #endif

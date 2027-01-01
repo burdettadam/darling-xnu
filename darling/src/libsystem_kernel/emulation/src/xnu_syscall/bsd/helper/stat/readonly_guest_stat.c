@@ -1,3 +1,4 @@
+#include <darling/emulation/conversion/stat/dev.h>
 /* Match the existing stat converter's public ABI selection. */
 #if !defined(__aarch64__) && !defined(__arm64__)
 #define _DARWIN_NO_64_BIT_INODE
@@ -118,6 +119,19 @@ int darling_development_typed_stat64_guest(const char* path, size_t native_page_
 	return typed_stat64_guest(path, native_page_size, final_symlink, darling_development_path_stat_guest, output);
 }
 
+static int project_pty_owner(const struct linux_stat* status, uint32_t* uid)
+{
+#if defined(DARLING_SUPERVISED_FORK) && !defined(VARIANT_DYLD)
+	if ((status->st_mode & 0170000) == 0020000)
+		return darling_terminal_owner(dev_linux_to_bsd(status->st_rdev), status->st_dev,
+			status->st_ino, UINT32_MAX, UINT32_MAX, uid);
+#else
+	(void)status;
+	(void)uid;
+#endif
+	return 0;
+}
+
 static int select_path(const char* path, size_t native_page_size, uint32_t final_symlink,
 	char captured[DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY], uint32_t* route,
 	struct darling_recorded_path_stat* values, struct linux_stat* terminal, bool* is_terminal)
@@ -168,7 +182,10 @@ long darling_readonly_stat_path_dispatch_bsd(const char* path, size_t native_pag
 	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
 		return errno_linux_to_bsd(-LINUX_EBADMSG);
 	struct stat candidate = {0};
-	if (is_terminal) stat_linux_to_bsd(&terminal, &candidate);
+	if (is_terminal) {
+		stat_linux_to_bsd(&terminal, &candidate);
+		result = project_pty_owner(&terminal, &candidate.st_uid);
+	}
 	else result = darling_recorded_path_stat_project(&values, &candidate);
 	return errno_linux_to_bsd(result ? result : copy_stat(output, &candidate, sizeof(candidate)));
 }
@@ -189,7 +206,10 @@ long darling_readonly_stat64_path_dispatch_bsd(const char* path, size_t native_p
 	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
 		return errno_linux_to_bsd(-LINUX_EBADMSG);
 	darling_stat64_t candidate = {0};
-	if (is_terminal) stat_linux_to_bsd64(&terminal, &candidate);
+	if (is_terminal) {
+		stat_linux_to_bsd64(&terminal, &candidate);
+		result = project_pty_owner(&terminal, &candidate.st_uid);
+	}
 	else result = darling_recorded_path_stat_project64(&values, &candidate);
 	return errno_linux_to_bsd(result ? result : copy_stat(output, &candidate, sizeof(candidate)));
 }
@@ -257,7 +277,10 @@ long darling_readonly_stat_at_dispatch_bsd(int directory, const char* path, size
 	if (route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE)
 		return native_stat ? native_stat(directory, captured, output, flags) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
 	struct stat candidate = {0};
-	if (is_terminal) stat_linux_to_bsd(&terminal, &candidate);
+	if (is_terminal) {
+		stat_linux_to_bsd(&terminal, &candidate);
+		result = project_pty_owner(&terminal, &candidate.st_uid);
+	}
 	else result = darling_recorded_path_stat_project(&values, &candidate);
 	return errno_linux_to_bsd(result ? result : copy_stat(output, &candidate, sizeof(candidate)));
 }
@@ -280,7 +303,10 @@ long darling_readonly_stat64_at_dispatch_bsd(int directory, const char* path, si
 	if (route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE)
 		return native_stat ? native_stat(directory, captured, output, flags) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
 	darling_stat64_t candidate = {0};
-	if (is_terminal) stat_linux_to_bsd64(&terminal, &candidate);
+	if (is_terminal) {
+		stat_linux_to_bsd64(&terminal, &candidate);
+		result = project_pty_owner(&terminal, &candidate.st_uid);
+	}
 	else result = darling_recorded_path_stat_project64(&values, &candidate);
 	return errno_linux_to_bsd(result ? result : copy_stat(output, &candidate, sizeof(candidate)));
 }
@@ -429,6 +455,8 @@ static long fstat_dispatch_bsd(int fd, struct stat* output,
 	if (has_native_status) {
 		struct stat candidate;
 		stat_linux_to_bsd(&native_status_out, &candidate);
+		error = project_pty_owner(&native_status_out, &candidate.st_uid);
+		if (error) return errno_linux_to_bsd(error);
 		return errno_linux_to_bsd(copy_stat(output, &candidate, sizeof(candidate)));
 	}
 	long result;
@@ -489,6 +517,8 @@ static long fstat64_dispatch_bsd(int fd, darling_stat64_t* output,
 	if (has_native_status) {
 		darling_stat64_t candidate;
 		stat_linux_to_bsd64(&native_status_out, &candidate);
+		error = project_pty_owner(&native_status_out, &candidate.st_uid);
+		if (error) return errno_linux_to_bsd(error);
 		return errno_linux_to_bsd(copy_stat(output, &candidate, sizeof(candidate)));
 	}
 	long result;

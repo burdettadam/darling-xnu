@@ -13,6 +13,15 @@
 #include <darling/emulation/common/simple.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darlingserver/rpc.h>
+#if defined(DARLING_SUPERVISED_FORK) && !defined(VARIANT_DYLD)
+#include <darling/emulation/linux_premigration/misc/ioctl.h>
+#include <darling/emulation/conversion/network/duct.h>
+#include <darling/emulation/conversion/network/getsockopt.h>
+#include <darling/emulation/conversion/network/recvmsg.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/network/socketpair.h>
+#include <darling/emulation/xnu_syscall/bsd/impl/network/setsockopt.h>
+#include <darling/emulation/conversion/ioctl/termios.h>
+#endif
 
 extern void* memcpy(void* destination, const void* source, size_t count);
 
@@ -57,7 +66,7 @@ static int valid_metadata(const struct darling_readonly_metadata* metadata)
 		(metadata->mode & ~UINT32_C(07777)) == 0;
 }
 
-static int probe_required_capabilities(uint32_t required)
+static int probe_features(uint32_t required, uint32_t* available)
 {
 	uint32_t version = 0, capacity = 0, limit = 0, capabilities = 0;
 	int result = dserver_rpc_readonly_filesystem_status(&version, &capacity,
@@ -72,8 +81,22 @@ static int probe_required_capabilities(uint32_t required)
 		capacity != DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY ||
 		limit != DSERVER_READONLY_FILESYSTEM_READ_LIMIT ||
 		(capabilities & required) != required)
-		return -LINUX_EOPNOTSUPP;
-	return 0;
+        return -LINUX_EOPNOTSUPP;
+    if (available) *available=capabilities;
+    return 0;
+}
+
+static int probe_required_capabilities(uint32_t required)
+{
+    return probe_features(required,NULL);
+}
+
+int darling_assigned_terminal_available(bool* assigned)
+{
+    uint32_t features=0;
+    int error=probe_features(DSERVER_READONLY_FILESYSTEM_CAP_SESSION_PTY,&features);
+    if (!error) *assigned=(features & DSERVER_READONLY_FILESYSTEM_CAP_ASSIGNED_TTY)!=0;
+    return error;
 }
 
 static int probe_capabilities(uint32_t additional_capabilities)
@@ -214,7 +237,12 @@ int darling_readonly_classify_node(int fd, uint32_t* route, uint32_t* kind, uint
 	if (result)
 		return result < 0 ? result : -LINUX_EBADMSG;
 #if defined(DARLING_SUPERVISED_FORK) && !defined(VARIANT_DYLD)
-	if (selected == DSERVER_READONLY_FILESYSTEM_ROUTE_SESSION_ACCOUNTING) {
+	if (selected == DSERVER_READONLY_FILESYSTEM_ROUTE_LOCAL_STREAM_READ) {
+        if (type || direction != DSERVER_READONLY_FILESYSTEM_ACCESS_READ) return -LINUX_EBADMSG;
+    } else if (selected == DSERVER_READONLY_FILESYSTEM_ROUTE_ASSIGNED_TTY) {
+        if (type || direction != (DSERVER_READONLY_FILESYSTEM_ACCESS_READ | DSERVER_READONLY_FILESYSTEM_ACCESS_WRITE))
+            return -LINUX_EBADMSG;
+    } else if (selected == DSERVER_READONLY_FILESYSTEM_ROUTE_SESSION_ACCOUNTING) {
 		if (type != DSERVER_READONLY_FILESYSTEM_KIND_REGULAR ||
 				(direction != DSERVER_READONLY_FILESYSTEM_ACCESS_READ &&
 				direction != (DSERVER_READONLY_FILESYSTEM_ACCESS_READ | DSERVER_READONLY_FILESYSTEM_ACCESS_WRITE)))
@@ -249,6 +277,23 @@ static int native_status(int fd, struct linux_stat* status)
 }
 
 #if defined(DARLING_SUPERVISED_FORK) && !defined(VARIANT_DYLD)
+int darling_terminal_owner(uint32_t rdev, uint64_t device, uint64_t inode,
+	uint32_t requested_uid, uint32_t requested_gid, uint32_t* guest_uid)
+{
+	bool assigned = false;
+	int error = darling_assigned_terminal_available(&assigned);
+	if (error) return error;
+	if (!assigned || rdev == ((5u << 24) | 2u))
+		return (requested_uid == UINT32_MAX && requested_gid == UINT32_MAX) ? 0 : -LINUX_EOPNOTSUPP;
+	uint32_t uid = UINT32_MAX;
+	error = dserver_rpc_session_pty_owner(rdev & 0xffffff, device, inode,
+		requested_uid, requested_gid, &uid);
+	if (error) return error < 0 ? error : -LINUX_EBADMSG;
+	if (requested_uid != UINT32_MAX && requested_uid != uid) return -LINUX_EBADMSG;
+	if (uid != UINT32_MAX) *guest_uid = uid;
+	return 0;
+}
+
 int darling_session_pty_metadata(uint32_t number, struct linux_stat* status)
 {
 	struct darling_readonly_operand path = DARLING_READONLY_OPERAND_INITIALIZER;
@@ -299,7 +344,7 @@ static int session_replica(int retained, const struct linux_stat* status, uint32
 #endif
 
 static int acquire_node(int fd, int minimum, struct darling_readonly_operand* operand,
-	uint32_t* output_kind, struct linux_stat* native_status_out, bool* has_native_status, bool duplicate)
+	uint32_t* output_kind, struct linux_stat* native_status_out, bool* has_native_status, bool duplicate, bool reading)
 {
 	int result = empty_operand(operand);
 	if (result)
@@ -337,6 +382,12 @@ static int acquire_node(int fd, int minimum, struct darling_readonly_operand* op
 	(void)duplicate;
 #endif
 	result = darling_readonly_classify_node((int)retained, &route, &kind, &access);
+#if defined(DARLING_SUPERVISED_FORK) && !defined(VARIANT_DYLD)
+    if (!result && route == DSERVER_READONLY_FILESYSTEM_ROUTE_LOCAL_STREAM_READ &&
+            (!reading || !darling_pair_read_matches(fd, (int)retained))) result = -LINUX_EBADF;
+#else
+    (void)reading;
+#endif
 	if (result) {
 		native_close((int)retained);
 		return result;
@@ -358,20 +409,25 @@ static int acquire_node(int fd, int minimum, struct darling_readonly_operand* op
 int darling_readonly_acquire_node(int fd, int minimum, struct darling_readonly_operand* operand,
 	uint32_t* output_kind)
 {
-	return acquire_node(fd, minimum, operand, output_kind, NULL, NULL, false);
+	return acquire_node(fd, minimum, operand, output_kind, NULL, NULL, false, false);
 }
 
 #if defined(DARLING_SUPERVISED_FORK) && !defined(VARIANT_DYLD)
+int darling_acquire_read_node(int fd, struct darling_readonly_operand* operand, uint32_t* kind)
+{
+    return acquire_node(fd, 0, operand, kind, NULL, NULL, false, true);
+}
+
 int darling_session_dup_source(int fd, int minimum, struct darling_readonly_operand* operand)
 {
-	return acquire_node(fd, minimum, operand, NULL, NULL, NULL, true);
+	return acquire_node(fd, minimum, operand, NULL, NULL, NULL, true, false);
 }
 #endif
 
 int darling_readonly_stat_node(int fd, struct darling_readonly_operand* operand,
 	struct linux_stat* native_status_out, bool* has_native_status)
 {
-	return acquire_node(fd, 0, operand, NULL, native_status_out, has_native_status, false);
+	return acquire_node(fd, 0, operand, NULL, native_status_out, has_native_status, false, false);
 }
 
 static int open_arguments(uint32_t final_symlink,
@@ -1472,8 +1528,8 @@ int darling_readonly_path_stat_cwd(const char* path, size_t length,
 	return path_stat_dispatch(path, length, final_symlink, route, output, 1);
 }
 
-int darling_readonly_cwd(uint32_t operation, const char* path, size_t length,
-	uint32_t* route)
+static int query_cwd(uint32_t operation, const char* path, size_t length,
+	uint32_t* route, uint32_t* features)
 {
 	if (!route)
 		return -LINUX_EFAULT;
@@ -1493,8 +1549,8 @@ int darling_readonly_cwd(uint32_t operation, const char* path, size_t length,
 	} else {
 		return -LINUX_EINVAL;
 	}
-	int result = probe_required_capabilities(operation == DSERVER_READONLY_FILESYSTEM_CWD_ROUTE_QUERY ?
-		DSERVER_READONLY_FILESYSTEM_CAP_OPEN_DISPATCH : DSERVER_READONLY_FILESYSTEM_CAP_CWD);
+	int result = probe_features(operation == DSERVER_READONLY_FILESYSTEM_CWD_ROUTE_QUERY ?
+		DSERVER_READONLY_FILESYSTEM_CAP_OPEN_DISPATCH : DSERVER_READONLY_FILESYSTEM_CAP_CWD, features);
 	if (result)
 		return result;
 	uint32_t selected = UINT32_MAX;
@@ -1517,6 +1573,263 @@ int darling_readonly_native_path(void)
 	uint32_t route = UINT32_MAX;
 	return darling_readonly_cwd(DSERVER_READONLY_FILESYSTEM_CWD_NATIVE_ONLY, NULL, 0, &route);
 }
+
+int darling_readonly_cwd(uint32_t operation, const char* path, size_t length, uint32_t* route)
+{
+	return query_cwd(operation, path, length, route, NULL);
+}
+
+#if defined(DARLING_SUPERVISED_FORK) && !defined(VARIANT_DYLD)
+int darling_supervised_fork_route(uint32_t* route, bool* terminal)
+{
+	uint32_t features = 0;
+	int error = query_cwd(DSERVER_READONLY_FILESYSTEM_CWD_ROUTE_QUERY, NULL, 0, route, &features);
+	if (error) return error;
+	*terminal = false;
+	if (*route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED) return 0;
+	const uint32_t assigned = DSERVER_READONLY_FILESYSTEM_CAP_ASSIGNED_TTY;
+	const uint32_t prepare = DSERVER_READONLY_FILESYSTEM_CAP_TERMINAL_PREPARE;
+	const uint32_t required = assigned | prepare | DSERVER_READONLY_FILESYSTEM_CAP_SESSION_PTY;
+	if (!(features & (assigned | prepare))) return 0;
+	if ((features & required) != required) return -LINUX_EOPNOTSUPP;
+	*terminal = true;
+	return 0;
+}
+
+/* Validate the local layout without another RPC during fork preparation.
+ * Slot numbers alone never authorize a descriptor transfer. */
+int darling_validate_fork_terminals(const uint32_t slots[3], int reservation)
+{
+	struct linux_stat state[3];
+	if (reservation < 3) return -LINUX_EBADMSG;
+	for (unsigned i = 0; i < 3; i++) {
+		if (slots[i] < 3 || slots[i] > INT_MAX || slots[i] == (uint32_t)reservation)
+			return -LINUX_EBADMSG;
+		for (unsigned j = 0; j < i; j++)
+			if (slots[i] == slots[j]) return -LINUX_EBADMSG;
+		int fd = (int)slots[i];
+		int error = native_status(fd, &state[i]);
+		if (error) return error;
+		if ((state[i].st_mode & 0170000) != 0020000 || state[i].st_dev != state[0].st_dev ||
+				!state[i].st_nlink || native_fcntl(fd, LINUX_F_GETFD, 0) != FD_CLOEXEC)
+			return -LINUX_EBADF;
+		long flags = native_fcntl(fd, LINUX_F_GETFL, 0);
+		if (flags < 0) return (int)flags;
+		if ((flags & (LINUX_O_PATH | 3)) != LINUX_O_RDWR) return -LINUX_EBADF;
+	}
+	unsigned number;
+	if (state[0].st_rdev == state[2].st_rdev ||
+			state[1].st_rdev != dev_bsd_to_linux((5u << 24) | 2u) ||
+			__real_ioctl((int)slots[1], LINUX_TIOCGPTN, &number) ||
+			(dev_linux_to_bsd(state[2].st_rdev) & 0xffffff) != number)
+		return -LINUX_EBADF;
+	return 0;
+}
+
+/* Linux F_DUPFD_QUERY compares open descriptions, including aliases of
+ * the same pipe. This qualification profile requires kernel support. */
+static int fork_alias(int owner, int slot)
+{
+	const int query = 1027; /* F_LINUX_SPECIFIC_BASE + 3 */
+	long result = native_fcntl(owner, query, slot);
+	if (result < 0) return (int)result;
+	return result == 1 ? 0 : -LINUX_ESTALE;
+}
+
+static int fork_replace(int source, int target)
+{
+	long installed = LINUX_SYSCALL(__NR_dup3, source, target, LINUX_O_CLOEXEC);
+	if (installed < 0) return (int)installed;
+	if (installed != target || native_fcntl(target, LINUX_F_GETFD, 0) != FD_CLOEXEC)
+		return -LINUX_EBADF;
+	return fork_alias(source, target);
+}
+
+int darling_park_fork_terminals(const uint32_t slots[3], int reservation, int* anchor)
+{
+	if (!anchor || *anchor != -1) return -LINUX_EINVAL;
+	int error = darling_validate_fork_terminals(slots, reservation);
+	if (error) return error;
+
+	/* Reserve each number with an EOF-only description. No writable pipe
+	 * or extra terminal reference may survive into the child. */
+	int ends[2];
+	long status = LINUX_SYSCALL(__NR_pipe2, ends, LINUX_O_CLOEXEC | LINUX_O_NONBLOCK);
+	if (status < 0) return (int)status;
+	status = LINUX_SYSCALL(__NR_close, ends[1]);
+	if (status < 0 || ends[0] < 3 || ends[1] < 3) {
+		native_close(ends[0]);
+		return status < 0 ? (int)status : -LINUX_EBADF;
+	}
+	error = fork_alias(ends[0], ends[0]);
+	if (error) {
+		native_close(ends[0]);
+		return error;
+	}
+	*anchor = ends[0];
+	for (unsigned i = 0; i < 3; ++i) {
+		error = fork_replace(*anchor, (int)slots[i]);
+		if (error) return error;
+	}
+	return 0;
+}
+
+/* The registered-child RPC supplies one independently verified follower.
+ * A partial replacement makes the whole task unusable. The caller retires. */
+int darling_install_command_terminal(const uint32_t slots[3], int received)
+{
+    if (!slots || received < 3) return -LINUX_EINVAL;
+    struct linux_stat original, terminal;
+    for (unsigned i = 0; i < 3; ++i) {
+        if (slots[i] < 3 || slots[i] > INT_MAX || slots[i] == (uint32_t)received)
+            return -LINUX_EBADF;
+        for (unsigned j = 0; j < i; ++j)
+            if (slots[j] == slots[i]) return -LINUX_EBADF;
+        if (native_fcntl((int)slots[i],LINUX_F_GETFD,0) != FD_CLOEXEC ||
+                native_fcntl((int)slots[i],LINUX_F_GETFL,0) != (LINUX_O_RDONLY|LINUX_O_NONBLOCK))
+            return -LINUX_ESTALE;
+        if (fork_alias((int)slots[0],(int)slots[i])) return -LINUX_ESTALE;
+    }
+    int error = native_status((int)slots[0], &original);
+    if (error) return error;
+    if ((original.st_mode & 0170000) != 0010000) return -LINUX_ESTALE;
+    char byte;
+    if (LINUX_SYSCALL(__NR_read,slots[0],&byte,1) != 0) return -LINUX_ESTALE;
+    error = native_status(received, &terminal);
+    if (error) return error;
+    long flags = native_fcntl(received,LINUX_F_GETFL,0);
+    if (flags < 0) return (int)flags;
+    if ((terminal.st_mode & 0170000) != 0020000 || !terminal.st_nlink ||
+            terminal.st_rdev == dev_bsd_to_linux((5u << 24) | 2u) ||
+            (flags & (LINUX_O_PATH|3)) != LINUX_O_RDWR ||
+            native_fcntl(received,LINUX_F_GETFD,0) != FD_CLOEXEC)
+        return -LINUX_EBADF;
+    error = fork_replace(received,(int)slots[2]);
+    if (error) return error;
+    if (fork_alias((int)slots[0],(int)slots[1])) return -LINUX_ESTALE;
+    return 0;
+}
+
+int darling_restore_fork_terminals(const uint32_t slots[3], int anchor, const int received[3])
+{
+	if (anchor < 3 || native_fcntl(anchor, LINUX_F_GETFD, 0) != FD_CLOEXEC) return -LINUX_EBADF;
+	uint32_t sources[3];
+	for (unsigned i = 0; i < 3; ++i) {
+		if (slots[i] < 3 || slots[i] > INT_MAX || (int)slots[i] == anchor) return -LINUX_EBADMSG;
+		for (unsigned j = 0; j < i; ++j)
+			if (slots[i] == slots[j]) return -LINUX_EBADMSG;
+		for (unsigned j = 0; j < 3; ++j)
+			if ((int)slots[i] == received[j]) return -LINUX_EBADMSG;
+		sources[i] = (uint32_t)received[i];
+		if (native_fcntl((int)slots[i], LINUX_F_GETFD, 0) != FD_CLOEXEC) return -LINUX_EBADF;
+		int error = fork_alias(anchor, (int)slots[i]);
+		if (error) return error;
+	}
+	int error = darling_validate_fork_terminals(sources, anchor);
+	if (error) return error;
+	for (unsigned i = 0; i < 3; ++i) {
+		error = fork_replace(received[i], (int)slots[i]);
+		if (error) return error;
+	}
+	return 0;
+}
+
+#if !defined(LINUX_ABI_GUEST_BIG_ENDIAN) && !defined(__NR_socketcall)
+static int fork_receiver_cookie(int fd, uint64_t* value)
+{
+    enum { linux_so_cookie = 57 };
+    unsigned length = sizeof(*value);
+    long status = LINUX_SYSCALL(__NR_getsockopt, fd, LINUX_SOL_SOCKET, linux_so_cookie, value, &length);
+    if (status < 0) return (int)status;
+    return length == sizeof(*value) && *value ? 0 : -LINUX_EPROTO;
+}
+#endif
+
+/* Called with signals deferred after the native fork. Any failure retires
+ * the entire task, including all partially installed ancillary rights. */
+int darling_finish_fork_terminals(const uint32_t slots[3], int anchor, uint64_t operation, bool close_anchor_only)
+{
+    for (unsigned i = 0; i < 3; ++i) {
+        if (anchor < 3 || slots[i] < 3 || slots[i] > INT_MAX || slots[i] == (uint32_t)anchor ||
+                fork_alias(anchor, (int)slots[i])) return -LINUX_ESTALE;
+    }
+    if (close_anchor_only) {
+        /* Both tables retain the three reservations until their own next step. */
+        return (int)LINUX_SYSCALL(__NR_close, anchor);
+    }
+
+#if defined(LINUX_ABI_GUEST_BIG_ENDIAN) || defined(__NR_socketcall)
+    return -LINUX_EOPNOTSUPP;
+#else
+    enum { seqpacket = 5, rights = 1, credentials = 2 };
+    int ends[2], enable = 1;
+    long result = LINUX_SYSCALL(__NR_socketpair, LINUX_PF_LOCAL, seqpacket | LINUX_O_CLOEXEC, 0, ends);
+    if (result < 0) return (int)result;
+    if (ends[0] < 3 || ends[1] < 3) return -LINUX_EBADF;
+    result = LINUX_SYSCALL(__NR_setsockopt, ends[0], LINUX_SOL_SOCKET, LINUX_SO_PASSCRED,
+        &enable, sizeof(enable));
+    if (result < 0) return (int)result;
+    /* The supervisor verifies the sender PID before acknowledging the
+     * queued packet. Its outer PID is not a guest namespace identifier. */
+    struct sender_identity { int32_t pid; uint32_t uid, gid; } actual = {0};
+    uint32_t uid = 0, gid = 0;
+    uint64_t original = 0, receipt = 0, current = 0;
+    int error = fork_receiver_cookie(ends[0], &original);
+    if (error) return error;
+    error = dserver_rpc_fork_terminal_receiver(operation, ends[1], ends[0], &receipt, &uid, &gid);
+    if (error) return error;
+    error = fork_receiver_cookie(ends[0], &current);
+    if (error) return error;
+    if (receipt != original || current != original) return -LINUX_ESTALE;
+    if (LINUX_SYSCALL(__NR_close, ends[1])) return -LINUX_EPROTO;
+
+    /* The delivery receipt precedes this read. Never wait for another packet. */
+    uint64_t delivered = 0;
+    int incoming[3] = {-1, -1, -1};
+    struct iovec data = { &delivered, sizeof(delivered) };
+    union {
+        struct linux_cmsghdr align;
+        unsigned char bytes[LINUX_CMSG_SPACE(sizeof(actual)) + LINUX_CMSG_SPACE(sizeof(incoming))];
+    } control;
+    struct linux_msghdr packet = { .msg_iov = &data, .msg_iovlen = 1,
+        .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes) };
+    result = LINUX_SYSCALL(__NR_recvmsg, ends[0], &packet, LINUX_MSG_DONTWAIT | LINUX_MSG_CMSG_CLOEXEC);
+    if (result != sizeof(delivered) || delivered != operation ||
+        (packet.msg_flags & (LINUX_MSG_TRUNC | LINUX_MSG_CTRUNC)) ||
+        packet.msg_controllen != sizeof(control.bytes)) return -LINUX_EBADMSG;
+    unsigned seen = 0;
+    for (size_t offset = 0; offset < sizeof(control.bytes);) {
+        const struct linux_cmsghdr* record = (const void*)(control.bytes + offset);
+        if (record->cmsg_level != LINUX_SOL_SOCKET) return -LINUX_EBADMSG;
+        if (record->cmsg_type == credentials && record->cmsg_len == LINUX_CMSG_LEN(sizeof(actual))) {
+            memcpy(&actual, record->cmsg_data, sizeof(actual));
+            seen |= 1;
+            offset += LINUX_CMSG_SPACE(sizeof(actual));
+        } else if (record->cmsg_type == rights && record->cmsg_len == LINUX_CMSG_LEN(sizeof(incoming))) {
+            memcpy(incoming, record->cmsg_data, sizeof(incoming));
+            seen |= 2;
+            offset += LINUX_CMSG_SPACE(sizeof(incoming));
+        } else return -LINUX_EBADMSG;
+    }
+    if (seen != 3 || actual.uid != uid || actual.gid != gid)
+        return -LINUX_EPERM;
+    /* The supervisor shut down the writer before confirming delivery.
+     * Reject additional records, including empty packets with credentials. */
+    packet.msg_controllen = 0;
+    packet.msg_control = NULL;
+    packet.msg_flags = 0;
+    result = LINUX_SYSCALL(__NR_recvmsg, ends[0], &packet, LINUX_MSG_DONTWAIT | LINUX_MSG_CMSG_CLOEXEC);
+    if (result || (packet.msg_flags & (LINUX_MSG_TRUNC | LINUX_MSG_CTRUNC))) return -LINUX_EBADMSG;
+    if (LINUX_SYSCALL(__NR_close, ends[0])) return -LINUX_EBADF;
+    error = darling_restore_fork_terminals(slots, anchor, incoming);
+    if (error) return error;
+    for (unsigned i = 0; i < 3; i++)
+        if (LINUX_SYSCALL(__NR_close, incoming[i])) return -LINUX_EBADF;
+    return (int)LINUX_SYSCALL(__NR_close, anchor);
+#endif
+}
+
+#endif
 
 int darling_readonly_file_route(uint32_t* route)
 {
@@ -1551,7 +1864,7 @@ bool darling_session_pty_number(const char* captured, uint32_t* number)
 	if (*captured++ != 's' || *captured++ != '/') return false;
 	size_t length = 0;
 	while (captured[length]) ++length;
-	return decimal_index(captured, length, UINT32_MAX - 1, number);
+	return decimal_index(captured, length, DSERVER_SESSION_PTY_ASSIGNED - 1u, number);
 }
 
 int darling_session_pty_open(uint32_t number, bool metadata_only, struct darling_readonly_operand* operand)

@@ -45,13 +45,16 @@ static int admitted_slot(int fd, bool regular)
 }
 
 static int acquire_descriptor(int fd, int minimum, struct darling_readonly_operand* operand,
-	bool regular, uint32_t* kind, bool duplicate)
+	bool regular, uint32_t* kind, bool duplicate, enum darling_owned_pipe_operation operation)
 {
 	int error;
 	*kind = 0;
 #if defined(DARLING_SUPERVISED_FORK) && defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
-	if (regular && duplicate)
-		error = darling_session_dup_source(fd, minimum, operand);
+	if (regular && operation == DARLING_OWNED_PIPE_READ) {
+        error = darling_acquire_read_node(fd, operand, kind);
+        if (!error && operand->route == DSERVER_READONLY_FILESYSTEM_ROUTE_LOCAL_STREAM_READ) return 0;
+    } else if (regular && duplicate)
+        error = darling_session_dup_source(fd, minimum, operand);
 	else
 #else
 	(void)duplicate;
@@ -62,7 +65,9 @@ static int acquire_descriptor(int fd, int minimum, struct darling_readonly_opera
 #else
 	error = darling_readonly_acquire_owned_pipe(fd, minimum, operand);
 #endif
-	if (!error && !admitted_route(operand->route, regular)) {
+	if (!error && regular && (operation == DARLING_OWNED_PIPE_READ || operation == DARLING_OWNED_PIPE_WRITE) && !duplicate &&
+        operand->route==DSERVER_READONLY_FILESYSTEM_ROUTE_ASSIGNED_TTY) return 0;
+    if (!error && !admitted_route(operand->route, regular)) {
 		darling_readonly_release(operand);
 		error = -LINUX_EOPNOTSUPP;
 	}
@@ -97,6 +102,12 @@ static long descriptor_dispatch_bsd(int fd, enum darling_owned_pipe_operation op
 		/* Flags belong to the caller's slot. Do not query or change the
 		 * temporary descriptor used by an object operation. */
 #if defined(DARLING_SUPERVISED_FORK) && defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
+        if (regular && operation == DARLING_OWNED_PIPE_SET_DESCRIPTOR_FLAGS && argument == FD_CLOEXEC) {
+            bool handled = false;
+            int status = darling_pair_cloexec_set(fd, &handled);
+            if (status) return errno_linux_to_bsd(status);
+            if (handled) return 0;
+        }
 		/* A private ptmx slot may be inspected or marked close-on-exec.
 		 * This does not admit inheritance, duplication or object operations. */
 		if (regular && (operation == DARLING_OWNED_PIPE_GET_DESCRIPTOR_FLAGS || argument == FD_CLOEXEC)) {
@@ -114,7 +125,7 @@ static long descriptor_dispatch_bsd(int fd, enum darling_owned_pipe_operation op
 		return errno_linux_to_bsd(-LINUX_EINVAL);
 	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
 	uint32_t kind = 0;
-	error = acquire_descriptor(fd, duplicate ? (int)argument : 0, &operand, regular, &kind, duplicate);
+	error = acquire_descriptor(fd, duplicate ? (int)argument : 0, &operand, regular, &kind, duplicate, operation);
 	if (error)
 		return errno_linux_to_bsd(error);
 	long result;
@@ -171,7 +182,7 @@ static long descriptor_dup2_bsd(int source, int destination,
 	}
 	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
 	uint32_t kind = 0;
-	error = acquire_descriptor(source, 0, &operand, regular, &kind, true);
+	error = acquire_descriptor(source, 0, &operand, regular, &kind, true, false);
 	if (error)
 		return errno_linux_to_bsd(error);
 	/* When destination was free, capture can already own that exact slot.
@@ -214,7 +225,7 @@ static long long descriptor_seek_bsd(int fd, long long offset, int origin,
 		return callback ? callback(fd, offset, origin) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
 	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
 	uint32_t kind = 0;
-	error = acquire_descriptor(fd, 0, &operand, regular, &kind, false);
+	error = acquire_descriptor(fd, 0, &operand, regular, &kind, false, false);
 	if (error)
 		return errno_linux_to_bsd(error);
 	long long result;
