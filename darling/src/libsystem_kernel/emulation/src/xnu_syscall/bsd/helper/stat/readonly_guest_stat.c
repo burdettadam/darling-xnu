@@ -10,6 +10,9 @@
 #include <darling/emulation/conversion/errno.h>
 #include <darling/emulation/common/user_memory.h>
 #include <darling/emulation/conversion/common_at.h>
+#include <darling/emulation/conversion/stat/common.h>
+#include <darling/emulation/common/base.h>
+#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 
 static int copy_stat(void* output, const void* candidate, size_t size)
 {
@@ -119,8 +122,9 @@ int darling_development_typed_stat64_guest(const char* path, size_t native_page_
 
 static int select_path(const char* path, size_t native_page_size, uint32_t final_symlink,
 	char captured[DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY], uint32_t* route,
-	struct darling_recorded_path_stat* values)
+	struct darling_recorded_path_stat* values, struct linux_stat* terminal, bool* is_terminal)
 {
+	*is_terminal = false;
 	if (final_symlink != DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW &&
 		final_symlink != DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_RETAIN)
 		return -LINUX_EINVAL;
@@ -131,6 +135,23 @@ static int select_path(const char* path, size_t native_page_size, uint32_t final
 	if (!length)
 		return -LINUX_ENOENT;
 #if defined(DARLING_TEST_CWD_DISPATCH) && !defined(VARIANT_DYLD)
+	uint32_t number;
+	if (darling_session_pty_number(captured, &number)) {
+		int error = darling_readonly_file_route(route);
+		if (error || *route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE) return error;
+		if (*route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED) return -LINUX_EBADMSG;
+		struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+		error = darling_session_pty_open(number, true, &operand);
+		if (error) return error;
+#ifdef __NR_fstat64
+		error = (int)LINUX_SYSCALL(__NR_fstat64, operand.fd, terminal);
+#else
+		error = (int)LINUX_SYSCALL(__NR_fstat, operand.fd, terminal);
+#endif
+		darling_readonly_release(&operand);
+		*is_terminal = !error;
+		return error;
+	}
 	return darling_readonly_path_stat_cwd(captured, (size_t)length, final_symlink, route, values);
 #else
 	return darling_readonly_path_stat_dispatch(captured, (size_t)length, final_symlink, route, values);
@@ -143,15 +164,18 @@ long darling_readonly_stat_path_dispatch_bsd(const char* path, size_t native_pag
 	char captured[DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY];
 	struct darling_recorded_path_stat values;
 	uint32_t route = UINT32_MAX;
-	int result = select_path(path, native_page_size, final_symlink, captured, &route, &values);
+	struct linux_stat terminal;
+	bool is_terminal;
+	int result = select_path(path, native_page_size, final_symlink, captured, &route, &values, &terminal, &is_terminal);
 	if (result)
 		return errno_linux_to_bsd(result);
 	if (route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE)
 		return native_stat ? native_stat(captured, output) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
 	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
 		return errno_linux_to_bsd(-LINUX_EBADMSG);
-	struct stat candidate;
-	result = darling_recorded_path_stat_project(&values, &candidate);
+	struct stat candidate = {0};
+	if (is_terminal) stat_linux_to_bsd(&terminal, &candidate);
+	else result = darling_recorded_path_stat_project(&values, &candidate);
 	return errno_linux_to_bsd(result ? result : copy_stat(output, &candidate, sizeof(candidate)));
 }
 
@@ -161,15 +185,18 @@ long darling_readonly_stat64_path_dispatch_bsd(const char* path, size_t native_p
 	char captured[DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY];
 	struct darling_recorded_path_stat values;
 	uint32_t route = UINT32_MAX;
-	int result = select_path(path, native_page_size, final_symlink, captured, &route, &values);
+	struct linux_stat terminal;
+	bool is_terminal;
+	int result = select_path(path, native_page_size, final_symlink, captured, &route, &values, &terminal, &is_terminal);
 	if (result)
 		return errno_linux_to_bsd(result);
 	if (route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE)
 		return native_stat ? native_stat(captured, output) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
 	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
 		return errno_linux_to_bsd(-LINUX_EBADMSG);
-	darling_stat64_t candidate;
-	result = darling_recorded_path_stat_project64(&values, &candidate);
+	darling_stat64_t candidate = {0};
+	if (is_terminal) stat_linux_to_bsd64(&terminal, &candidate);
+	else result = darling_recorded_path_stat_project64(&values, &candidate);
 	return errno_linux_to_bsd(result ? result : copy_stat(output, &candidate, sizeof(candidate)));
 }
 

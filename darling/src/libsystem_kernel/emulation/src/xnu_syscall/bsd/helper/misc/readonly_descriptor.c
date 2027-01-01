@@ -1372,6 +1372,42 @@ int darling_readonly_file_route(uint32_t* route)
 	return darling_readonly_cwd(DSERVER_READONLY_FILESYSTEM_CWD_ROUTE_QUERY, NULL, 0, route);
 }
 
+bool darling_session_pty_number(const char* captured, uint32_t* number)
+{
+	const char* prefix = "/dev/pt";
+	while (*prefix)
+		if (*captured++ != *prefix++) return false;
+	if (captured[0] == 'm' && captured[1] == 'x' && !captured[2]) {
+		*number = DSERVER_SESSION_PTY_MASTER;
+		return true;
+	}
+	if (*captured++ != 's' || *captured++ != '/' || !*captured ||
+		(*captured == '0' && captured[1])) return false;
+	uint32_t value = 0;
+	while (*captured) {
+		unsigned digit = (unsigned)(*captured++ - '0');
+		if (digit > 9 || value > (UINT32_MAX - 1 - digit) / 10) return false;
+		value = value * 10 + digit;
+	}
+	*number = value;
+	return true;
+}
+
+int darling_session_pty_open(uint32_t number, bool metadata_only, struct darling_readonly_operand* operand)
+{
+	int error = probe_required_capabilities(DSERVER_READONLY_FILESYSTEM_CAP_SESSION_PTY);
+	if (error) return error;
+	int fd = -1;
+	error = dserver_rpc_session_pty_open(number, metadata_only, &fd);
+	if (error || fd < 0) {
+		if (fd >= 0) native_close(fd);
+		return error < 0 ? error : -LINUX_EBADMSG;
+	}
+	operand->fd = fd;
+	operand->route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
+	return 0;
+}
+
 int darling_readonly_create_pipe(int ends[2], uint32_t* route)
 {
 	if (!ends || !route)

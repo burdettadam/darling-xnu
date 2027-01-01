@@ -263,7 +263,10 @@ int darling_readonly_cwd(uint32_t operation, const char* path, size_t length,
 int darling_readonly_native_path(void);
 /* Select a namespace without changing cwd. Requires OPEN_DISPATCH, including
  * for an authenticated Legacy route; refusal never implies Native. */
+#include <stdbool.h>
 int darling_readonly_file_route(uint32_t* route);
+bool darling_session_pty_number(const char* captured, uint32_t* number);
+int darling_session_pty_open(uint32_t number, bool metadata_only, struct darling_readonly_operand* operand);
 /* Only a managed success publishes endpoints. An explicit native route
  * leaves ends untouched for the caller's Linux pipe implementation. */
 int darling_readonly_create_pipe(int ends[2], uint32_t* route);

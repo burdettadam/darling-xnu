@@ -150,6 +150,15 @@ long darling_readonly_open_dispatch_bsd(int directory, const char* path, size_t 
 			errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
 	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
 		return errno_linux_to_bsd(-LINUX_EBADMSG);
+	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
+#if defined(DARLING_TEST_PUBLIC_FILE_READ) && !defined(VARIANT_DYLD)
+	uint32_t number;
+	if ((flags & ~BSD_O_CLOEXEC) == (BSD_O_RDWR | BSD_O_NOCTTY) &&
+			darling_session_pty_number(captured, &number)) {
+		error = darling_session_pty_open(number, false, &operand);
+		goto publish;
+	}
+#endif
 #if defined(DARLING_TEST_PUBLIC_PATH_QUERIES) && !defined(VARIANT_DYLD)
 	// Match Server openNode: reject directories before read-only regular files.
 	// A single typed lookup checks traversal without acquiring a data lease.
@@ -176,7 +185,6 @@ long darling_readonly_open_dispatch_bsd(int directory, const char* path, size_t 
 	if (bsd_at_uses_dirfd(directory, captured))
 		return errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
 #endif
-	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
 	struct darling_readonly_metadata metadata;
 #if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
 	uint32_t policy = (flags & BSD_O_NOFOLLOW) ? DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT :
@@ -191,6 +199,9 @@ long darling_readonly_open_dispatch_bsd(int directory, const char* path, size_t 
 	error = darling_readonly_open_cwd(captured, (size_t)length,
 		(flags & BSD_O_NOFOLLOW) ? DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT :
 		DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW, &operand, &metadata);
+#endif
+#if defined(DARLING_TEST_PUBLIC_FILE_READ) && !defined(VARIANT_DYLD)
+publish:
 #endif
 	if (error)
 		return errno_linux_to_bsd(error);
