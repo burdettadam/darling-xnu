@@ -96,6 +96,16 @@ static long descriptor_dispatch_bsd(int fd, enum darling_owned_pipe_operation op
 			return errno_linux_to_bsd(-LINUX_EINVAL);
 		/* Flags belong to the caller's slot. Do not query or change the
 		 * temporary descriptor used by an object operation. */
+#if defined(DARLING_SUPERVISED_FORK) && defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
+		/* A private ptmx slot may be inspected or marked close-on-exec.
+		 * This does not admit inheritance, duplication or object operations. */
+		if (regular && (operation == DARLING_OWNED_PIPE_GET_DESCRIPTOR_FLAGS || argument == FD_CLOEXEC)) {
+			bool master = false;
+			error = darling_session_pty_master_slot(fd, &master);
+			if (error) return errno_linux_to_bsd(error);
+			if (master) return call_native(fd, callback, context);
+		}
+#endif
 		error = admitted_slot(fd, regular);
 		return error ? errno_linux_to_bsd(error) : call_native(fd, callback, context);
 	}

@@ -261,13 +261,12 @@ int darling_session_pty_metadata(uint32_t number, struct linux_stat* status)
 
 /* The device number is only a lookup hint. The session authority must
  * independently open the very same devpts node while the alias is held. */
-static int session_replica(int retained, const struct linux_stat* status, uint32_t* number)
+static int session_pty_identity(int retained, const struct linux_stat* status, uint32_t index)
 {
 	long flags = native_fcntl(retained, LINUX_F_GETFL, 0);
 	if (flags < 0) return (int)flags;
 	if ((status->st_mode & 0170000) != 0020000 ||
 			(flags & (LINUX_O_PATH | 3)) != LINUX_O_RDWR) return -LINUX_EBADF;
-	uint32_t index = dev_linux_to_bsd(status->st_rdev) & 0xffffff;
 	struct linux_stat expected;
 	int error = darling_session_pty_metadata(index, &expected);
 	if (error) return error;
@@ -275,8 +274,27 @@ static int session_replica(int retained, const struct linux_stat* status, uint32
 			expected.st_rdev != status->st_rdev || expected.st_mode != status->st_mode ||
 			expected.st_uid != status->st_uid || expected.st_gid != status->st_gid)
 		return -LINUX_EBADF;
-	*number = index;
 	return 0;
+}
+
+int darling_session_pty_master_slot(int fd, bool* master)
+{
+	struct linux_stat status;
+	int error = native_status(fd, &status);
+	if (error) return error;
+	/* Linux ptmx (5,2) selects the check, never the authority. Other
+	 * devices keep their existing slot classification. */
+	*master = (status.st_mode & 0170000) == 0020000 &&
+		status.st_rdev == dev_bsd_to_linux((5u << 24) | 2u);
+	return *master ? session_pty_identity(fd, &status, DSERVER_SESSION_PTY_MASTER) : 0;
+}
+
+static int session_replica(int retained, const struct linux_stat* status, uint32_t* number)
+{
+	uint32_t index = dev_linux_to_bsd(status->st_rdev) & 0xffffff;
+	int error = session_pty_identity(retained, status, index);
+	if (!error) *number = index;
+	return error;
 }
 #endif
 
