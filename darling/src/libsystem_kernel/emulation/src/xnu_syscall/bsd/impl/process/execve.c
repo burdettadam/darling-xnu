@@ -649,9 +649,9 @@ long sys_execve_with_spawn_options(const char* fname, const char** argvp, const 
 	if (ret < 0)
 		ret = errno_linux_to_bsd(ret);
 
-	// the execve failed; write to the write end of the pipe.
-	// ignore errors.
-	sys_write_nocancel(dserver_execve_pipe[1], "\x01", 1);
+	// EOF indicates successful replacement. Preserve the original exec error.
+	while (sys_write_nocancel(dserver_execve_pipe[1], "\x01", 1) == -EINTR)
+		continue;
 	close_internal(dserver_execve_pipe[1]);
 
 	LINUX_SYSCALL(__NR_rt_sigprocmask, 1 /* LINUX_SIG_UNBLOCK */,
