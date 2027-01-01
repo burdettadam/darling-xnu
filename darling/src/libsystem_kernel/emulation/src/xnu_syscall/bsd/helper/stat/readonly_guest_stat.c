@@ -212,8 +212,9 @@ int darling_managed_at_stat(int directory, const char* captured, size_t length,
 
 static int select_at_path(int directory, const char* path, size_t native_page_size, int flags,
 	char captured[DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY], uint32_t* route,
-	struct darling_recorded_path_stat* values)
+	struct darling_recorded_path_stat* values, struct linux_stat* terminal, bool* is_terminal)
 {
+	*is_terminal = false;
 	long length = darling_copyinstr(captured, path, DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY,
 		native_page_size);
 	if (length < 0)
@@ -225,6 +226,19 @@ static int select_at_path(int directory, const char* path, size_t native_page_si
 		return result;
 	if (*route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
 		return -LINUX_EBADMSG;
+#if defined(DARLING_SUPERVISED_FORK) && defined(DARLING_TEST_CWD_DISPATCH) && !defined(VARIANT_DYLD)
+	/* Absolute PTYs use the same session authority as stat, independent of dirfd. */
+	uint32_t number;
+	if (darling_session_pty_number(captured, &number)) {
+		if (flags & ~BSD_AT_SYMLINK_NOFOLLOW)
+			return -LINUX_EINVAL;
+		result = darling_session_pty_metadata(number, terminal);
+		*is_terminal = !result;
+		return result;
+	}
+#else
+	(void)terminal;
+#endif
 	return darling_managed_at_stat(directory, captured, (size_t)length, flags, values);
 }
 
@@ -234,29 +248,40 @@ long darling_readonly_stat_at_dispatch_bsd(int directory, const char* path, size
 	char captured[DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY];
 	struct darling_recorded_path_stat values;
 	uint32_t route = UINT32_MAX;
-	int result = select_at_path(directory, path, native_page_size, flags, captured, &route, &values);
+	struct linux_stat terminal;
+	bool is_terminal;
+	int result = select_at_path(directory, path, native_page_size, flags, captured, &route,
+		&values, &terminal, &is_terminal);
 	if (result)
 		return errno_linux_to_bsd(result);
 	if (route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE)
 		return native_stat ? native_stat(directory, captured, output, flags) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
-	struct stat candidate;
-	result = darling_recorded_path_stat_project(&values, &candidate);
+	struct stat candidate = {0};
+	if (is_terminal) stat_linux_to_bsd(&terminal, &candidate);
+	else result = darling_recorded_path_stat_project(&values, &candidate);
 	return errno_linux_to_bsd(result ? result : copy_stat(output, &candidate, sizeof(candidate)));
 }
 
 long darling_readonly_stat64_at_dispatch_bsd(int directory, const char* path, size_t native_page_size,
-	darling_stat64_t* output, int flags, darling_native_at_stat64_bsd_fn native_stat)
+	darling_stat64_t* output, int flags, darling_native_at_stat64_bsd_fn native_stat,
+	bool* managed_terminal)
 {
 	char captured[DSERVER_READONLY_FILESYSTEM_PATH_CAPACITY];
 	struct darling_recorded_path_stat values;
 	uint32_t route = UINT32_MAX;
-	int result = select_at_path(directory, path, native_page_size, flags, captured, &route, &values);
+	struct linux_stat terminal;
+	bool is_terminal;
+	int result = select_at_path(directory, path, native_page_size, flags, captured, &route,
+		&values, &terminal, &is_terminal);
 	if (result)
 		return errno_linux_to_bsd(result);
+	if (managed_terminal)
+		*managed_terminal = is_terminal;
 	if (route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE)
 		return native_stat ? native_stat(directory, captured, output, flags) : errno_linux_to_bsd(-LINUX_EOPNOTSUPP);
-	darling_stat64_t candidate;
-	result = darling_recorded_path_stat_project64(&values, &candidate);
+	darling_stat64_t candidate = {0};
+	if (is_terminal) stat_linux_to_bsd64(&terminal, &candidate);
+	else result = darling_recorded_path_stat_project64(&values, &candidate);
 	return errno_linux_to_bsd(result ? result : copy_stat(output, &candidate, sizeof(candidate)));
 }
 

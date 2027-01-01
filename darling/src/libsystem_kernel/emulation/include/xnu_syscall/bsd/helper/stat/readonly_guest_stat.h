@@ -2,6 +2,7 @@
 #ifndef DARLING_READONLY_GUEST_STAT_H
 #define DARLING_READONLY_GUEST_STAT_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <darling/emulation/conversion/stat/types.h>
@@ -65,7 +66,8 @@ typedef long (*darling_native_at_stat64_bsd_fn)(int directory, const char* captu
 long darling_readonly_stat_at_dispatch_bsd(int directory, const char* path, size_t native_page_size,
 	struct stat* output, int flags, darling_native_at_stat_bsd_fn native_stat);
 long darling_readonly_stat64_at_dispatch_bsd(int directory, const char* path, size_t native_page_size,
-	darling_stat64_t* output, int flags, darling_native_at_stat64_bsd_fn native_stat);
+	darling_stat64_t* output, int flags, darling_native_at_stat64_bsd_fn native_stat,
+	bool* managed_terminal);
 
 /* Dormant descriptor dispatcher for an explicitly selected caller. Capture and
  * classify the fd once, then retain it for either route. Native callbacks use

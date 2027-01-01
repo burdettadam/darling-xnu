@@ -121,10 +121,18 @@ long sys_fstatat(int fd, const char* path, struct stat* stat, int flag)
 
 long sys_fstatat64(int fd, const char* path, darling_stat64_t* stat, int flag)
 {
+	return darling_fstatat64_classified(fd, path, stat, flag, NULL);
+}
+
+long darling_fstatat64_classified(int fd, const char* path, darling_stat64_t* stat, int flag,
+	bool* managed_terminal)
+{
 #if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
 	return darling_readonly_stat64_at_dispatch_bsd(fd, path, (size_t)native_sysconf(LINUX_SC_PAGESIZE),
-		stat, flag, native_fstatat64);
+		stat, flag, native_fstatat64, managed_terminal);
 #else
+	if (managed_terminal)
+		*managed_terminal = false;
 	return native_fstatat64(fd, path, stat, flag);
 #endif
 }

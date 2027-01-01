@@ -18,10 +18,15 @@ long sys_fchownat(int fd, const char* path, int uid, int gid, int flag)
 	 * empty-path extension here; pathname access otherwise remains in stat. */
 	if (path && !path[0])
 		return -ENOENT;
-	/* Preserve target validation before the necessary owner-request check.
-	 * Discard the stat payload; guest ownership and mutation authorization
-	 * still require the shared object-authority implementation. */
-	darling_stat64_t ignored;
-	long result = sys_fstatat64(fd, path, &ignored, flag);
-	return result < 0 ? result : ownership_check_owner_request((uint32_t)uid);
+	/* Resolving a managed PTY for metadata does not provide an
+	 * authority to change its owner or group. Preserve denial precedence. */
+	darling_stat64_t target;
+	bool managed_terminal = false;
+	long result = darling_fstatat64_classified(fd, path, &target, flag, &managed_terminal);
+	if (result < 0)
+		return result;
+	result = ownership_check_owner_request((uint32_t)uid);
+	if (!result && managed_terminal)
+		return -EOPNOTSUPP;
+	return result;
 }
