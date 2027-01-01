@@ -11,8 +11,6 @@
 #include <darling/emulation/common/user_memory.h>
 #include <darling/emulation/conversion/common_at.h>
 #include <darling/emulation/conversion/stat/common.h>
-#include <darling/emulation/common/base.h>
-#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 
 static int copy_stat(void* output, const void* candidate, size_t size)
 {
@@ -134,24 +132,20 @@ static int select_path(const char* path, size_t native_page_size, uint32_t final
 		return (int)length;
 	if (!length)
 		return -LINUX_ENOENT;
-#if defined(DARLING_TEST_CWD_DISPATCH) && !defined(VARIANT_DYLD)
+#if defined(DARLING_SUPERVISED_FORK) && defined(DARLING_TEST_CWD_DISPATCH) && !defined(VARIANT_DYLD)
 	uint32_t number;
 	if (darling_session_pty_number(captured, &number)) {
 		int error = darling_readonly_file_route(route);
 		if (error || *route == DSERVER_READONLY_FILESYSTEM_ROUTE_NATIVE) return error;
 		if (*route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED) return -LINUX_EBADMSG;
-		struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
-		error = darling_session_pty_open(number, true, &operand);
-		if (error) return error;
-#ifdef __NR_fstat64
-		error = (int)LINUX_SYSCALL(__NR_fstat64, operand.fd, terminal);
-#else
-		error = (int)LINUX_SYSCALL(__NR_fstat, operand.fd, terminal);
-#endif
-		darling_readonly_release(&operand);
+		error = darling_session_pty_metadata(number, terminal);
 		*is_terminal = !error;
 		return error;
 	}
+#else
+	(void)terminal;
+#endif
+#if defined(DARLING_TEST_CWD_DISPATCH) && !defined(VARIANT_DYLD)
 	return darling_readonly_path_stat_cwd(captured, (size_t)length, final_symlink, route, values);
 #else
 	return darling_readonly_path_stat_dispatch(captured, (size_t)length, final_symlink, route, values);
@@ -326,8 +320,15 @@ int darling_readonly_fstat64_dispatch(int fd, darling_stat64_t* output,
 enum descriptor_stat_profile { STAT_OPEN, STAT_PIPE, STAT_FILES };
 
 static int acquire_stat_operand(int fd, enum descriptor_stat_profile profile,
-	struct darling_readonly_operand* operand)
+	struct darling_readonly_operand* operand, struct linux_stat* terminal, bool* is_terminal)
 {
+#if defined(DARLING_SUPERVISED_FORK) && defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
+	if (profile == STAT_FILES && terminal)
+		return darling_readonly_stat_node(fd, operand, terminal, is_terminal);
+#else
+	(void)terminal;
+	(void)is_terminal;
+#endif
 #if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
 	if (profile == STAT_FILES)
 		return darling_readonly_acquire_node(fd, 0, operand, NULL);
@@ -364,7 +365,7 @@ int darling_readonly_attribute_status(int fd, int by_path, const char* path,
 		error = darling_managed_at_stat(fd, captured, (size_t)length, at_flags, &values);
 	} else {
 		struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
-		error = acquire_stat_operand(fd, STAT_FILES, &operand);
+		error = acquire_stat_operand(fd, STAT_FILES, &operand, NULL, NULL);
 		if (error)
 			return error;
 		error = operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED ?
@@ -395,9 +396,16 @@ static long fstat_dispatch_bsd(int fd, struct stat* output,
 	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
 		return errno_linux_to_bsd(-LINUX_EBADMSG);
 	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
-	error = acquire_stat_operand(fd, profile, &operand);
+	struct linux_stat terminal;
+	bool is_terminal = false;
+	error = acquire_stat_operand(fd, profile, &operand, &terminal, &is_terminal);
 	if (error)
 		return errno_linux_to_bsd(error);
+	if (is_terminal) {
+		struct stat candidate;
+		stat_linux_to_bsd(&terminal, &candidate);
+		return errno_linux_to_bsd(copy_stat(output, &candidate, sizeof(candidate)));
+	}
 	long result;
 	if (profile != STAT_PIPE && operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED) {
 #if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)
@@ -448,9 +456,16 @@ static long fstat64_dispatch_bsd(int fd, darling_stat64_t* output,
 	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
 		return errno_linux_to_bsd(-LINUX_EBADMSG);
 	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
-	error = acquire_stat_operand(fd, profile, &operand);
+	struct linux_stat terminal;
+	bool is_terminal = false;
+	error = acquire_stat_operand(fd, profile, &operand, &terminal, &is_terminal);
 	if (error)
 		return errno_linux_to_bsd(error);
+	if (is_terminal) {
+		darling_stat64_t candidate;
+		stat_linux_to_bsd64(&terminal, &candidate);
+		return errno_linux_to_bsd(copy_stat(output, &candidate, sizeof(candidate)));
+	}
 	long result;
 	if (profile != STAT_PIPE && operand.route == DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED) {
 #if defined(DARLING_TEST_PUBLIC_DIRECTORY) && !defined(VARIANT_DYLD)

@@ -151,7 +151,7 @@ long darling_readonly_open_dispatch_bsd(int directory, const char* path, size_t 
 	if (route != DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED)
 		return errno_linux_to_bsd(-LINUX_EBADMSG);
 	struct darling_readonly_operand operand = DARLING_READONLY_OPERAND_INITIALIZER;
-#if defined(DARLING_TEST_PUBLIC_FILE_READ) && !defined(VARIANT_DYLD)
+#if defined(DARLING_SUPERVISED_FORK) && defined(DARLING_TEST_PUBLIC_FILE_READ) && !defined(VARIANT_DYLD)
 	uint32_t number;
 	if ((flags & ~BSD_O_CLOEXEC) == (BSD_O_RDWR | BSD_O_NOCTTY) &&
 			darling_session_pty_number(captured, &number)) {
@@ -200,7 +200,7 @@ long darling_readonly_open_dispatch_bsd(int directory, const char* path, size_t 
 		(flags & BSD_O_NOFOLLOW) ? DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_REJECT :
 		DSERVER_READONLY_FILESYSTEM_FINAL_SYMLINK_FOLLOW, &operand, &metadata);
 #endif
-#if defined(DARLING_TEST_PUBLIC_FILE_READ) && !defined(VARIANT_DYLD)
+#if defined(DARLING_SUPERVISED_FORK) && defined(DARLING_TEST_PUBLIC_FILE_READ) && !defined(VARIANT_DYLD)
 publish:
 #endif
 	if (error)

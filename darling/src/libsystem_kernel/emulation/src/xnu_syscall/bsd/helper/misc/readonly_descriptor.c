@@ -9,6 +9,8 @@
 #include <darling/emulation/conversion/fcntl/open.h>
 #include <darling/emulation/conversion/mman/duct_mman.h>
 #include <darling/emulation/conversion/stat/common.h>
+#include <darling/emulation/conversion/stat/dev.h>
+#include <darling/emulation/common/simple.h>
 #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
 #include <darlingserver/rpc.h>
 
@@ -229,8 +231,49 @@ int darling_readonly_classify_node(int fd, uint32_t* route, uint32_t* kind, uint
 	return 0;
 }
 
-int darling_readonly_acquire_node(int fd, int minimum, struct darling_readonly_operand* operand,
-	uint32_t* output_kind)
+static int native_status(int fd, struct linux_stat* status)
+{
+#ifdef __NR_fstat64
+	return (int)LINUX_SYSCALL(__NR_fstat64, fd, status);
+#else
+	return (int)LINUX_SYSCALL(__NR_fstat, fd, status);
+#endif
+}
+
+#if defined(DARLING_SUPERVISED_FORK) && !defined(VARIANT_DYLD)
+int darling_session_pty_metadata(uint32_t number, struct linux_stat* status)
+{
+	struct darling_readonly_operand path = DARLING_READONLY_OPERAND_INITIALIZER;
+	int error = darling_session_pty_open(number, true, &path);
+	if (error) return error;
+	error = native_status(path.fd, status);
+	darling_readonly_release(&path);
+	return error;
+}
+
+/* The device number is only a lookup hint. The session authority must
+ * independently open the very same devpts node while the alias is held. */
+static int session_replica(int retained, const struct linux_stat* status, uint32_t* number)
+{
+	long flags = native_fcntl(retained, LINUX_F_GETFL, 0);
+	if (flags < 0) return (int)flags;
+	if ((status->st_mode & 0170000) != 0020000 ||
+			(flags & (LINUX_O_PATH | 3)) != LINUX_O_RDWR) return -LINUX_EBADF;
+	uint32_t index = dev_linux_to_bsd(status->st_rdev) & 0xffffff;
+	struct linux_stat expected;
+	int error = darling_session_pty_metadata(index, &expected);
+	if (error) return error;
+	if (expected.st_dev != status->st_dev || expected.st_ino != status->st_ino ||
+			expected.st_rdev != status->st_rdev || expected.st_mode != status->st_mode ||
+			expected.st_uid != status->st_uid || expected.st_gid != status->st_gid)
+		return -LINUX_EBADF;
+	*number = index;
+	return 0;
+}
+#endif
+
+static int acquire_node(int fd, int minimum, struct darling_readonly_operand* operand,
+	uint32_t* output_kind, struct linux_stat* terminal, bool* is_terminal)
 {
 	int result = empty_operand(operand);
 	if (result)
@@ -241,6 +284,22 @@ int darling_readonly_acquire_node(int fd, int minimum, struct darling_readonly_o
 	if (retained < 0)
 		return (int)retained;
 	uint32_t route = UINT32_MAX, kind = UINT32_MAX, access = UINT32_MAX;
+#if defined(DARLING_SUPERVISED_FORK) && !defined(VARIANT_DYLD)
+	if (terminal) {
+		*is_terminal = false;
+		result = native_status((int)retained, terminal);
+		if (result || (terminal->st_mode & 0170000) == 0020000) {
+			uint32_t number;
+			if (!result) result = session_replica((int)retained, terminal, &number);
+			native_close((int)retained);
+			*is_terminal = !result;
+			return result;
+		}
+	}
+#else
+	(void)terminal;
+	(void)is_terminal;
+#endif
 	result = darling_readonly_classify_node((int)retained, &route, &kind, &access);
 	if (result) {
 		native_close((int)retained);
@@ -251,6 +310,18 @@ int darling_readonly_acquire_node(int fd, int minimum, struct darling_readonly_o
 	if (output_kind)
 		*output_kind = kind;
 	return 0;
+}
+
+int darling_readonly_acquire_node(int fd, int minimum, struct darling_readonly_operand* operand,
+	uint32_t* output_kind)
+{
+	return acquire_node(fd, minimum, operand, output_kind, NULL, NULL);
+}
+
+int darling_readonly_stat_node(int fd, struct darling_readonly_operand* operand,
+	struct linux_stat* terminal, bool* is_terminal)
+{
+	return acquire_node(fd, 0, operand, NULL, terminal, is_terminal);
 }
 
 static int open_arguments(uint32_t final_symlink,
@@ -405,11 +476,7 @@ int darling_readonly_prepare_exec(const char* path, size_t length,
 	}
 	struct linux_stat state;
 	if (!result) {
-#ifdef __NR_fstat64
-		result = (int)LINUX_SYSCALL(__NR_fstat64, received, &state);
-#else
-		result = (int)LINUX_SYSCALL(__NR_fstat, received, &state);
-#endif
+		result = native_status(received, &state);
 		if (!result && ((state.st_mode & 0170000) != 0100000 || state.st_size <= 0 ||
 			(uint64_t)state.st_size != size || size > DSERVER_READONLY_FILESYSTEM_EXEC_IMAGE_LIMIT))
 			result = -LINUX_EBADMSG;
@@ -507,6 +574,21 @@ int darling_readonly_open_node_at(int directory, const char* path, size_t length
 	return open_node(directory, 1, path, length, final_symlink, options, operand, metadata);
 }
 
+#if defined(DARLING_SUPERVISED_FORK) && !defined(VARIANT_DYLD)
+static bool decimal_index(const char* digits, size_t length, uint32_t limit, uint32_t* index)
+{
+	if (!length || (length > 1 && *digits == '0')) return false;
+	uint32_t value = 0;
+	for (size_t i = 0; i < length; ++i) {
+		unsigned digit = (unsigned)(digits[i] - '0');
+		if (digit > 9 || value > (limit - digit) / 10) return false;
+		value = value * 10 + digit;
+	}
+	*index = value;
+	return true;
+}
+#endif
+
 static long readlink_path(int directory, int anchored, const char* path, size_t length,
 	char* output, size_t count)
 {
@@ -529,6 +611,25 @@ static long readlink_path(int directory, int anchored, const char* path, size_t 
 		DSERVER_READONLY_FILESYSTEM_READLINK_LIMIT : (uint32_t)count;
 	uint32_t actual = UINT32_MAX;
 	uint8_t target[DSERVER_READONLY_FILESYSTEM_READLINK_LIMIT];
+#if defined(DARLING_SUPERVISED_FORK) && !defined(VARIANT_DYLD)
+	static const char prefix[] = "/proc/self/fd/";
+	const size_t start = sizeof(prefix) - 1;
+	uint32_t fd;
+	if (length > start && !__builtin_memcmp(path, prefix, start) &&
+			decimal_index(path + start, length - start, INT_MAX, &fd)) {
+		long retained = native_fcntl((int)fd, LINUX_F_DUPFD_CLOEXEC, 0);
+		if (retained < 0) return retained;
+		struct linux_stat status;
+		uint32_t number;
+		result = native_status((int)retained, &status);
+		if (!result) result = session_replica((int)retained, &status, &number);
+		native_close((int)retained);
+		if (result) return result;
+		int size = __simple_snprintf((char*)target, sizeof(target), "/dev/pts/%u", number);
+		if (size <= 0 || (size_t)size >= sizeof(target)) return -LINUX_EBADMSG;
+		actual = (uint32_t)size < requested ? (uint32_t)size : requested;
+	} else
+#endif
 	if (anchored)
 		result = dserver_rpc_readonly_filesystem_readlink_at(directory, (uint32_t)length,
 			(const uint8_t*)path, requested, &actual, target);
@@ -1372,6 +1473,7 @@ int darling_readonly_file_route(uint32_t* route)
 	return darling_readonly_cwd(DSERVER_READONLY_FILESYSTEM_CWD_ROUTE_QUERY, NULL, 0, route);
 }
 
+#if defined(DARLING_SUPERVISED_FORK) && !defined(VARIANT_DYLD)
 bool darling_session_pty_number(const char* captured, uint32_t* number)
 {
 	const char* prefix = "/dev/pt";
@@ -1381,16 +1483,10 @@ bool darling_session_pty_number(const char* captured, uint32_t* number)
 		*number = DSERVER_SESSION_PTY_MASTER;
 		return true;
 	}
-	if (*captured++ != 's' || *captured++ != '/' || !*captured ||
-		(*captured == '0' && captured[1])) return false;
-	uint32_t value = 0;
-	while (*captured) {
-		unsigned digit = (unsigned)(*captured++ - '0');
-		if (digit > 9 || value > (UINT32_MAX - 1 - digit) / 10) return false;
-		value = value * 10 + digit;
-	}
-	*number = value;
-	return true;
+	if (*captured++ != 's' || *captured++ != '/') return false;
+	size_t length = 0;
+	while (captured[length]) ++length;
+	return decimal_index(captured, length, UINT32_MAX - 1, number);
 }
 
 int darling_session_pty_open(uint32_t number, bool metadata_only, struct darling_readonly_operand* operand)
@@ -1407,6 +1503,8 @@ int darling_session_pty_open(uint32_t number, bool metadata_only, struct darling
 	operand->route = DSERVER_READONLY_FILESYSTEM_ROUTE_MANAGED;
 	return 0;
 }
+
+#endif
 
 int darling_readonly_create_pipe(int ends[2], uint32_t* route)
 {
